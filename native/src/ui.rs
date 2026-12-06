@@ -552,6 +552,13 @@ async fn open_remote(app: tauri::AppHandle, device: String, name: String, mode: 
     // 记下上次连接的时间（设备列表里显示）
     crate::tunnel_client::book_set(&device, &json!({ "last": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0) }));
     let mut init = format!("window.__SD_EMBED = {embed};");
+    // 全屏由这里做（macOS 简易全屏 + 藏菜单栏，Windows 无边框铺满，见下面的 fs-*），页面看到 nfs 才走这条路：
+    // 不用网页全屏，Esc 就不会被拿去退出全屏，原样发给远端（游戏里 Esc 有自己的用处）
+    #[cfg(any(target_os = "macos", windows))]
+    init.push_str("window.__SD_EMBED.nfs = true;");
+    // Windows：游戏模式接管系统按键（见 gamekeys.rs），页面看到 gk 才发 keys-*
+    #[cfg(windows)]
+    init.push_str("window.__SD_EMBED.gk = true;");
     // 自测：页面加载几秒后自己触发一次“读本机剪贴板发给远端”，再把标题栏上的几样状态报回来
     if std::env::var_os("SUPERDESK_TB_TEST").is_some() {
         init.push_str("setTimeout(()=>{location.href='sdapp://clip-get'},5000);setTimeout(()=>{document.title='TBTEST 名字='+document.getElementById('r-name').textContent+' 剪贴板列表条数='+document.querySelectorAll('#r-clip-list .clip-it').length+' 文件按钮可见='+!document.getElementById('r-ft').hidden},7500);");
@@ -605,6 +612,49 @@ async fn open_remote(app: tauri::AppHandle, device: String, name: String, mode: 
             let act = url.host_str().unwrap_or_default().to_string();
             log::info!("远控窗口的标题栏动作：{act}");
             match act.as_str() {
+                // 全屏（macOS）：“简易全屏”——窗口铺满当前屏幕，不另开桌面空间（切换没有动画，也不会把别的窗口挤走）。
+                // 锁定（游戏模式全屏默认）时把菜单栏和程序坞彻底藏起来：鼠标推到屏幕边上也不会滑出来
+                "fs-on" | "fs-on-lock" | "fs-off" | "fs-lock" | "fs-unlock" => {
+                    let (app, label) = (app2.clone(), label2.clone());
+                    let _ = app2.run_on_main_thread(move || {
+                        let Some(w) = app.get_webview_window(&label) else { return };
+                        match act.as_str() {
+                            "fs-on" | "fs-on-lock" => {
+                                #[cfg(target_os = "macos")]
+                                let _ = w.set_simple_fullscreen(true);
+                                #[cfg(not(target_os = "macos"))]
+                                let _ = w.set_fullscreen(true);
+                                SIMPLE_FS.lock().unwrap().insert(label.clone());
+                                #[cfg(target_os = "macos")]
+                                mac_menu_bar_locked(act == "fs-on-lock");
+                            }
+                            "fs-off" => {
+                                // 退出时系统的显示选项由简易全屏自己恢复成进入前的样子
+                                #[cfg(target_os = "macos")]
+                                let _ = w.set_simple_fullscreen(false);
+                                #[cfg(not(target_os = "macos"))]
+                                let _ = w.set_fullscreen(false);
+                                SIMPLE_FS.lock().unwrap().remove(&label);
+                            }
+                            #[cfg(target_os = "macos")]
+                            _ if SIMPLE_FS.lock().unwrap().contains(&label) => mac_menu_bar_locked(act == "fs-lock"),
+                            _ => {}
+                        }
+                    });
+                }
+                // 游戏模式开 / 关（Windows）：远控窗口在前台时接管系统按键，拦下的键交回页面发给远端
+                #[cfg(windows)]
+                "keys-1" | "keys-0" => {
+                    let (app, label) = (app2.clone(), label2.clone());
+                    let _ = app2.run_on_main_thread(move || {
+                        let Some(w) = app.get_webview_window(&label) else { return };
+                        let Ok(hwnd) = w.hwnd() else { return };
+                        let win = w.clone();
+                        crate::gamekeys::set(hwnd.0 as isize, act == "keys-1", move |code, down| {
+                            let _ = win.eval(&format!("window.__sdKey&&window.__sdKey('{code}',{down})"));
+                        });
+                    });
+                }
                 "drag" | "zoom" => {
                     let (app, label) = (app2.clone(), label2.clone());
                     // 窗口操作要在主线程上做
@@ -676,6 +726,23 @@ async fn open_remote(app: tauri::AppHandle, device: String, name: String, mode: 
     let builder = builder.title_bar_style(tauri::TitleBarStyle::Overlay).hidden_title(true);
     builder.build().map_err(es)?;
     Ok(())
+}
+
+/// 正处在简易全屏的远控窗口（只在它们里面改菜单栏的藏法：普通窗口时藏菜单栏会把整个系统的菜单栏藏掉）
+static SIMPLE_FS: std::sync::Mutex<std::collections::BTreeSet<String>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// 简易全屏时菜单栏和程序坞怎么藏：锁定 = 彻底藏起来（鼠标到边上也不出来），不锁 = 自动隐藏（碰到边上滑出来）。
+/// 只能在主线程、简易全屏里调：两种组合都是系统允许的（藏菜单栏必须同时藏程序坞）
+#[cfg(target_os = "macos")]
+fn mac_menu_bar_locked(lock: bool) {
+    use objc2::{class, msg_send, rc::Retained, runtime::AnyObject};
+    // NSApplicationPresentationOptions：AutoHideDock 1、HideDock 2、AutoHideMenuBar 4、HideMenuBar 8
+    let opts: usize = if lock { 2 | 8 } else { 1 | 4 };
+    unsafe {
+        let app: Retained<AnyObject> = msg_send![class!(NSApplication), sharedApplication];
+        let _: () = msg_send![&app, setPresentationOptions: opts];
+    }
+    log::info!("全屏：菜单栏和程序坞{}", if lock { "锁定隐藏" } else { "自动隐藏" });
 }
 
 /// 把网址里 %XX 这样转过码的内容还原成原文
@@ -999,13 +1066,15 @@ fn book_set(id: String, patch: Value) {
 fn auth_state() -> Value {
     crate::authz::state()
 }
-/// 改授权名单：op = mode（value 是 auto / locked）/ allow / remove（value 是控制端公钥）
+/// 改授权名单：op = mode（value 是 auto / locked）/ allow / remove（value 是控制端公钥）/
+/// scope（value 是 “公钥=view,control,…”，权限范围见 authz::Scope；allow 也可以这样带范围）
 #[tauri::command]
 async fn auth_set(op: String, value: String) -> R<()> {
     let flag = match op.as_str() {
         "mode" => "--auth-mode",
         "allow" => "--auth-allow",
         "remove" => "--auth-remove",
+        "scope" => "--auth-scope",
         _ => return Err("参数不对".into()),
     };
     tauri::async_runtime::spawn_blocking(move || {
@@ -1025,16 +1094,18 @@ async fn auth_set(op: String, value: String) -> R<()> {
                 cfg.save().map_err(es)
             }
             "allow" => Ok(crate::authz::allow_at(&p, &value)),
+            "scope" => Ok(crate::authz::set_scope_at(&p, &value)),
             _ => Ok(crate::authz::remove_at(&p, &value)),
         }
     })
     .await
     .map_err(es)?
 }
-/// 短码配对（pair.rs）：生成新的配对码（旧的作废）/ 读现在有效的那个（没有是 null）
+/// 短码配对（pair.rs）：生成新的配对码（旧的作废）/ 读现在有效的那个（没有是 null）。
+/// scope：配对进来的控制端的权限范围（名字数组），不传是全部
 #[tauri::command]
-fn pair_code_new() -> R<Value> {
-    crate::pair::new_code_at(&config::effective_path())
+fn pair_code_new(scope: Option<Value>) -> R<Value> {
+    crate::pair::new_code_at(&config::effective_path(), crate::authz::Scope::from_json(&scope.unwrap_or(Value::Null)))
 }
 #[tauri::command]
 fn pair_code_status() -> Value {

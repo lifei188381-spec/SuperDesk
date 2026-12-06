@@ -161,10 +161,10 @@ pub fn answer_data<T: serde::Serialize>(sid: &str, local: &T) -> Value {
 }
 
 /// 本机作被控端：收到控制端的 answer 时调。验它的身份签名，再按本机授权名单判定（authz.rs）。
-/// 不放行时返回给对方看的原因
-pub fn check_answer(sid: &str, d: &Value, who: &str, guest: bool) -> Result<(), String> {
+/// need：这次会话至少要的权限（authz::Scope::VIEW 等）。放行时给出这个控制端的权限范围，不放行时返回给对方看的原因
+pub fn check_answer(sid: &str, d: &Value, who: &str, guest: bool, need: u8) -> Result<crate::authz::Scope, String> {
     if d["sdp"]["type"] != "answer" {
-        return Ok(());
+        return Err("连接描述不是应答，已拒绝".into());
     }
     let (pk, sig) = (d["auth"]["pub"].as_str().unwrap_or(""), d["auth"]["sig"].as_str().unwrap_or(""));
     let key = if pk.is_empty() || sig.is_empty() {
@@ -177,7 +177,7 @@ pub fn check_answer(sid: &str, d: &Value, who: &str, guest: bool) -> Result<(), 
         }
         Some(pk)
     };
-    crate::authz::decide(crate::config::read().auth_mode == "locked", key, who, guest)
+    crate::authz::decide(crate::config::read().auth_mode == "locked", key, who, guest, need)
 }
 
 /// 发 offer 用的信令数据：{sdp, auth}。auth 是本机身份对这份 SDP 的握手签名；老控制端不认识会直接忽略

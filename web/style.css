@@ -186,6 +186,8 @@ html.extend #bar, html.extend #bar-handle { display: none !important; }
   padding: 0 18px; height: 18px; line-height: 12px; border-radius: 9px; background: rgba(23,27,34,.6); backdrop-filter: blur(8px); font-weight: 700; opacity: .5;
 }
 .fs #bar-handle:hover { opacity: 1; }
+/* 锁定顶部：小把手也藏起来（它在屏幕正上方，游戏里容易点到） */
+.fs-lock #bar-handle { display: none; }
 .bar select, .bar button { width: auto; padding: 3px 8px; font-size: 12.5px; height: 26px; border-radius: 7px; }
 .bar button.on { border-color: var(--accent); color: var(--accent); }
 .bar-title { font-weight: 600; font-size: 13.5px; padding: 0 2px 0 4px; max-width: 220px; overflow: hidden; text-overflow: ellipsis; }

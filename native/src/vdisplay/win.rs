@@ -409,6 +409,15 @@ pub fn has_physical() -> bool {
     displays().iter().any(|d| d.attached && !is_virtual(&d.desc))
 }
 
+/// 唤醒睡眠的显示器：挪一下鼠标（1 像素去、1 像素回，看不出来），等同有人碰了鼠标
+pub fn wake_display() {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_MOVE, MOUSEINPUT};
+    let mv = |dx: i32| INPUT { r#type: INPUT_MOUSE, Anonymous: INPUT_0 { mi: MOUSEINPUT { dx, dy: 0, mouseData: 0, dwFlags: MOUSEEVENTF_MOVE, time: 0, dwExtraInfo: 0 } } };
+    unsafe {
+        let _ = SendInput(&[mv(1), mv(-1)], std::mem::size_of::<INPUT>() as i32);
+    }
+}
+
 /// 虚拟屏是不是已经接在桌面上
 pub fn active() -> bool {
     vdd_display().is_some()

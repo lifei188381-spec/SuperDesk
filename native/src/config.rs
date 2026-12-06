@@ -206,6 +206,10 @@ pub fn load_at(p: &std::path::Path) -> Result<Config> {
     if let Some(v) = arg("--auth-allow") {
         crate::authz::allow_at(p, &v);
     }
+    // “公钥=view,control”：改名单里那个控制端的权限范围
+    if let Some(v) = arg("--auth-scope") {
+        crate::authz::set_scope_at(p, &v);
+    }
     if let Some(v) = arg("--auth-remove") {
         crate::authz::remove_at(p, &v);
     }

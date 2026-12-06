@@ -159,9 +159,10 @@ async fn connect_once(cfg: &mut Config, via: Option<crate::bridge::Found>) -> Re
     let platform = if cfg!(target_os = "macos") { "darwin" } else if cfg!(windows) { "win32" } else { "linux" };
     // caps：告诉服务器本机认得哪些新消息。tele1 = 诊断上报（tele）、远程调级（debug）、拉日志（logs）；
     // 配置里关了上传就不报这个能力，服务器也就不会来要
-    // pair1 = 认得短码配对消息（pair，见 pair.rs）
+    // pair1 = 认得短码配对消息（pair，见 pair.rs）；scope1 = 授权名单按权限范围放行（authz.rs，协议第 3.5 节）
     let mut caps: Vec<&str> = if cfg.no_telemetry { vec![] } else { vec!["tele1"] };
     caps.push("pair1");
+    caps.push("scope1");
     log::info!("设备身份指纹 {}", crate::identity::fingerprint(&cfg.sk).unwrap_or_default());
     out_tx.send(
         json!({ "type": "host", "key": cfg.key, "id": cfg.id, "secret": cfg.secret, "name": cfg.name, "platform": platform, "version": crate::update::VERSION,

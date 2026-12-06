@@ -233,9 +233,12 @@ pub async fn host_session(
             tokio::select! {
                 d = signals.recv() => {
                     let Some(d) = d else { break Ok(()) };
-                    if let Err(why) = crate::identity::check_answer(&sid, &d, &from, guest) {
-                        let _ = out.send(json!({ "type": "signal", "sid": sid, "data": { "denied": why } }).to_string());
-                        break Err(anyhow!("{why}"));
+                    // 带连接描述的才过授权（权限范围里要有“端口隧道”）；地址候选照常交给底层
+                    if d["sdp"].is_object() {
+                        if let Err(why) = crate::identity::check_answer(&sid, &d, &from, guest, crate::authz::Scope::TUNNEL) {
+                            let _ = out.send(json!({ "type": "signal", "sid": sid, "data": { "denied": why } }).to_string());
+                            break Err(anyhow!("{why}"));
+                        }
                     }
                     apply_signal(&pc, &d, &mut hold).await?;
                 }

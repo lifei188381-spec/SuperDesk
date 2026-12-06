@@ -285,8 +285,22 @@ mod backend {
     pub fn has_physical() -> bool {
         win::has_physical()
     }
+    /// 显示器睡眠时（尤其 DP 接口）系统会把它当成拔掉了，看起来像没接显示器，会话一来就给开了虚拟屏、当成唯一的屏
+    /// （实测：嗨皮杨-PC 接着显示器，人不在时连上去只剩一块虚拟屏）。所以先当它睡着了：
+    /// 模拟一下鼠标（挪 1 像素再挪回来，等同碰了一下鼠标）把显示器唤醒，最多等 3 秒再下结论
     pub fn has_physical_wake() -> bool {
-        win::has_physical()
+        if win::has_physical() {
+            return true;
+        }
+        win::wake_display();
+        for _ in 0..10 {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            if win::has_physical() {
+                log::info!("显示器原来在睡眠，已唤醒");
+                return true;
+            }
+        }
+        false
     }
     pub fn virt_active() -> bool {
         win::active()

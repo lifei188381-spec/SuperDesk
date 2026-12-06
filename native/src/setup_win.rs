@@ -343,7 +343,12 @@ pub fn setup_entry(silent: bool) -> Result<()> {
     }
 }
 
-fn do_uninstall() -> Result<()> {
+/// 卸载时默认留下的文件：设备身份（config.json 里的设备码、注册口令、设备密钥）和授权名单（auth.json）。
+/// 重装后设备码、指纹不变，控制端钉住的设备公钥、设备簿里的记录、锁定模式的名单都接得上
+/// （身份就在设备本机，删了服务器也找不回来）。要彻底清掉用 --uninstall --purge，或先在设置里“重置设备身份”
+const KEEP_ON_UNINSTALL: &[&str] = &["config.json", "auth.json"];
+
+fn do_uninstall(purge: bool) -> Result<()> {
     crate::service::win::uninstall()?;
     kill_others();
     let _ = Command::new("netsh").args(["advfirewall", "firewall", "delete", "rule", "name=SuperDesk"]).creation_flags(NO_WINDOW).output();
@@ -353,7 +358,19 @@ fn do_uninstall() -> Result<()> {
     if let Ok(k) = RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey_with_flags(RUN_KEY, winreg::enums::KEY_SET_VALUE) {
         let _ = k.delete_value("SuperDesk");
     }
-    let _ = std::fs::remove_dir_all(data_dir());
+    if purge {
+        let _ = std::fs::remove_dir_all(data_dir());
+    } else if let Ok(rd) = std::fs::read_dir(data_dir()) {
+        // 日志、飞行记录、插件之类都删，只留身份和授权名单
+        for e in rd.flatten() {
+            if KEEP_ON_UNINSTALL.iter().any(|k| e.file_name() == *k) {
+                continue;
+            }
+            let p = e.path();
+            let _ = if p.is_dir() { std::fs::remove_dir_all(&p) } else { std::fs::remove_file(&p) };
+        }
+        log::info!("卸载：保留了设备身份和授权名单（{}），重装后设备码不变", data_dir().display());
+    }
     // 程序删不掉正在运行的自己：留一条延时命令，等本进程退出后把安装目录删掉
     let dir = install_dir();
     if dir.exists() {
@@ -366,9 +383,14 @@ fn do_uninstall() -> Result<()> {
     Ok(())
 }
 
-/// --uninstall [--silent]
-pub fn uninstall_entry(silent: bool) -> Result<()> {
-    if !silent && !is_elevated() && !confirm("确定要卸载 SuperDesk 吗？\n卸载后这台电脑将不能再被远程控制。") {
+/// --uninstall [--silent] [--purge]：--purge 连设备身份和授权名单一起删（重装后是一台新设备）
+pub fn uninstall_entry(silent: bool, purge: bool) -> Result<()> {
+    let ask = if purge {
+        "确定要卸载 SuperDesk 吗？\n卸载后这台电脑将不能再被远程控制，设备码和授权名单也会一起删除，重装后是一台新设备。"
+    } else {
+        "确定要卸载 SuperDesk 吗？\n卸载后这台电脑将不能再被远程控制。\n设备码和授权名单会保留，以后重装还是原来的设备码。"
+    };
+    if !silent && !is_elevated() && !confirm(ask) {
         return Ok(());
     }
     if let Some(code) = elevate_self()? {
@@ -377,7 +399,7 @@ pub fn uninstall_entry(silent: bool) -> Result<()> {
         }
         std::process::exit(code as i32);
     }
-    let r = do_uninstall();
+    let r = do_uninstall(purge);
     if let Err(e) = &r {
         if !silent {
             error(&format!("卸载失败：{e:#}"));

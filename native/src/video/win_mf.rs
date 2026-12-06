@@ -1003,7 +1003,7 @@ fn hub_open(fps: u32, device: String) -> Result<Arc<Hub>> {
                             (dda_since, dda_got) = (Instant::now(), false);
                             continue;
                         }
-                        Err(e) => log::debug!("桌面复制仍不可用：{e:#}"),
+                        Err(e) => log::info!("桌面复制仍不可用：{e:#}"),
                     }
                 }
                 if g.desktop_changed {
@@ -1029,13 +1029,18 @@ fn hub_open(fps: u32, device: String) -> Result<Arc<Hub>> {
                     *h.read_ms.lock().unwrap() = (cap.timing[1] as f64 / n, (cap.timing[2] + cap.timing[3]) as f64 / n);
                     (cap.timing, cap.timed_frames) = ([0; 4], 0);
                 }
+                let size = cap.size;
                 // 建起来了却 2 秒都不出画面（没接显示器的机器停在登录界面等）：换兜底的截屏方式
                 if !dda_got && dda_since.elapsed() > Duration::from_secs(2) {
                     match GdiCapture::new(&device) {
                         Ok(g) => {
-                            log::info!("桌面复制 2 秒没有出画面，改用兼容截屏");
+                            log::info!("桌面复制 2 秒没有出画面，改用兼容截屏（之后每 15 秒再试一次桌面复制）");
                             gdi = Some(g);
                             *h.hdr.lock().unwrap() = "兼容截屏（桌面复制不出画面）".into();
+                            // 旧的桌面复制必须放掉：同一块屏一个进程只能复制一份，留着它，后面每 15 秒的重试永远建不起来，
+                            // 整场都卡在兼容截屏上（实测打游戏只有 20 多帧，换了分辨率重建采集才恢复 60 帧）
+                            dda = Err(anyhow!("桌面复制不出画面，已换兼容截屏"));
+                            dda_retry = Instant::now();
                         }
                         Err(e) => {
                             log::debug!("兼容截屏也建不起来：{e:#}");
@@ -1043,7 +1048,7 @@ fn hub_open(fps: u32, device: String) -> Result<Arc<Hub>> {
                         }
                     }
                 }
-                (f, cap.size)
+                (f, size)
             } else {
                 std::thread::sleep(Duration::from_millis(300));
                 (None, (0, 0))

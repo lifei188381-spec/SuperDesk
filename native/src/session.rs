@@ -2,6 +2,7 @@
 use crate::capture;
 use crate::video;
 use crate::files;
+use crate::authz::Scope;
 use crate::input::{Input, Job};
 use anyhow::{anyhow, Context, Result};
 use bytes::Bytes;
@@ -457,16 +458,31 @@ async fn run_inner(
     let input_stat_dc = input_dc.clone();
     // 只传文件的会话没有画面，不参与“指针怎么画”的登记
     let cursor_share = if no_video { None } else { Some(crate::cursor::Share::new(sel.clone())) };
-    tokio::spawn(input_loop(input_dc, input.clone(), cfg_tx, key_req.clone(), diag.clone(), cursor_share, audio_on.clone(), sid.to_string(), sel.clone(), Who { guest: opts["_guest"] == true, from: opts["_from"].as_str().unwrap_or("未知").to_string(), out: out.clone(), view: view_only, ext: opts["extend"] == true }));
+    // 权限范围（authz.rs，协议第 3.5 节）：收到控制端的应答、过了授权名单才知道。
+    // 各条通道的服务先等它——应答到之前 DTLS 握不上，通道里不会有消息，等待不耽误什么
+    let (grant_tx, grant_rx) = watch::channel::<Option<Scope>>(None);
+    {
+        let who = Who { guest: opts["_guest"] == true, from: opts["_from"].as_str().unwrap_or("未知").to_string(), out: out.clone(), view: view_only, ext: opts["extend"] == true, scope: Scope::ALL };
+        let (input, key_req, diag, audio_on, sid, sel, rx) = (input.clone(), key_req.clone(), diag.clone(), audio_on.clone(), sid.to_string(), sel.clone(), grant_rx.clone());
+        tokio::spawn(async move {
+            let Some(scope) = granted(rx).await else { return };
+            // 范围里没有“键鼠控制”：和只观看的会话一样，凡是改动这台电脑的操作都不执行
+            let who = Who { view: who.view || !scope.has(Scope::CONTROL), scope, ..who };
+            input_loop(input_dc, input, cfg_tx, key_req, diag, cursor_share, audio_on, sid, sel, who).await
+        });
+    }
     tokio::spawn(diag_loop(pc.clone(), diag.clone(), stop.clone()));
-    tokio::spawn(files::serve(file_dc));
+    tokio::spawn(gated(grant_rx.clone(), Scope::FILE, file_dc, |dc| files::serve(dc)));
     if let Some(dc) = clip_dc {
-        tokio::spawn(crate::clipsync::serve(dc));
+        // 剪贴板算在“键鼠控制”里：读得到对方复制的东西，也能往里写
+        tokio::spawn(gated(grant_rx.clone(), Scope::CONTROL, dc, |dc| crate::clipsync::serve(dc)));
     }
     if let Some(dc) = term_dc {
         let ctx = crate::term::Ctx { sid: sid.to_string(), out: out.clone(), guest: opts["_guest"] == true, from: opts["_from"].as_str().unwrap_or("未知").to_string() };
-        tokio::spawn(crate::term::serve(dc, ctx));
+        tokio::spawn(gated(grant_rx.clone(), Scope::TERM, dc, move |dc| crate::term::serve(dc, ctx)));
     }
+    // 这次会话至少要的权限：带画面的要“看画面”，只开终端的要“远程终端”，其余（独立的文件传输窗口）要“文件传输”
+    let need = if !no_video { Scope::VIEW } else if opts["term"] == true { Scope::TERM } else { Scope::FILE };
 
     let mut media_started = false;
     // 对端的地址先攒着，等本端打洞开始、自己的地址也收集出来之后再交给底层。
@@ -506,11 +522,19 @@ async fn run_inner(
                 if d["sdp"].is_object() {
                     diag.say("rsdp", d["sdp"]["type"].clone());
                     // 控制端身份 + 本机授权名单：不在名单里（锁定模式）或签名不对，告诉对方原因后结束
-                    if let Err(why) = crate::identity::check_answer(sid, &d, &who_name, opts["_guest"] == true) {
-                        diag.say("authz-deny", json!(why));
-                        // pair：被锁定模式拒在名单外，控制端可以改用配对码（pair.rs）
-                        let _ = out.send(json!({ "type": "signal", "sid": sid, "data": { "denied": why, "pair": why.starts_with(crate::authz::NOT_LISTED) } }).to_string());
-                        break Err(anyhow!("{why}"));
+                    match crate::identity::check_answer(sid, &d, &who_name, opts["_guest"] == true, need) {
+                        Err(why) => {
+                            diag.say("authz-deny", json!(why));
+                            // pair：被锁定模式拒在名单外，控制端可以改用配对码（pair.rs）
+                            let _ = out.send(json!({ "type": "signal", "sid": sid, "data": { "denied": why, "pair": why.starts_with(crate::authz::NOT_LISTED) } }).to_string());
+                            break Err(anyhow!("{why}"));
+                        }
+                        Ok(scope) => {
+                            if !scope.is_all() {
+                                diag.say("authz-scope", scope.to_json());
+                            }
+                            let _ = grant_tx.send(Some(scope));
+                        }
                     }
                     let desc: RTCSessionDescription = serde_json::from_value(d["sdp"].clone())?;
                     pc.set_remote_description(desc).await?;
@@ -889,6 +913,8 @@ async fn input_loop(
         match ev {
             DataChannelEvent::OnOpen => {
                 let _ = dc.send_text(&display_info(&sel, &sid, None).to_string()).await;
+                // 告诉控制端它在这台设备上的权限范围（协议第 3.5 节），界面据此收起用不了的功能；老控制端不认识会忽略
+                let _ = dc.send_text(&json!({ "t": "scope", "scope": who.scope.to_json() }).to_string()).await;
                 key_req.store(true, Ordering::Relaxed);
             }
             DataChannelEvent::OnMessage(msg) if msg.is_string => {
@@ -916,8 +942,8 @@ async fn input_loop(
                     let _ = dc.send_text(&crate::localask::notice()).await;
                 }
                 match m["t"].as_str().unwrap_or_default() {
-                    // 只观看的会话：凡是会改动这台电脑的操作一律不执行
-                    "privacy" | "draw" | "launch" | "pad" | "res" | "vd" | "fit" | "mute" | "pimg" | "wins" | "pcfg" if who.view => {}
+                    // 只观看的会话（或权限范围里没有键鼠控制）：凡是会改动这台电脑的操作一律不执行，剪贴板也不给读
+                    "privacy" | "draw" | "launch" | "pad" | "res" | "vd" | "fit" | "mute" | "pimg" | "wins" | "pcfg" | "getclip" if who.view => {}
                     // 同账号改隐私屏设置（存在被控端，之后谁开都按这个样式）；改完回一份最新的安全状态
                     "pcfg" => {
                         let (dc, who2) = (dc.clone(), who.clone());
@@ -928,7 +954,7 @@ async fn input_loop(
                             })
                             .await
                             .unwrap_or_else(|e| Err(e.to_string()));
-                            let _ = dc.send_text(&security_state(r.err(), who2.guest).to_string()).await;
+                            let _ = dc.send_text(&security_state(r.err(), &who2).to_string()).await;
                         });
                     }
                     // 上传隐私屏保图片：分块发来（base64），收齐后存到本机
@@ -956,21 +982,22 @@ async fn input_loop(
                     "mute" => {
                         let on = m["on"] == true;
                         let r = tokio::task::spawn_blocking(move || crate::localmute::set(on)).await.unwrap_or_else(|e| Err(e.to_string()));
-                        let _ = dc.send_text(&security_state(r.err(), who.guest).to_string()).await;
+                        let _ = dc.send_text(&security_state(r.err(), &who).to_string()).await;
                     }
                     "sec" => {
-                        let _ = dc.send_text(&security_state(None, who.guest).to_string()).await;
+                        let _ = dc.send_text(&security_state(None, &who).to_string()).await;
                     }
                     // 已授权的控制端替新控制端要一个配对码（pair.rs）。走的是端到端加密的数据通道，服务器看不到码。
-                    // 凭验证码来的访客、只观看的会话不给
+                    // 凭验证码来的访客、只观看的会话不给。码带的权限范围 = 要的（scope，不写是全部）和自己的交集
                     "pair-code" => {
                         let r = if who.guest || who.view {
                             json!({ "t": "pair-code", "error": "只有已授权的控制端才能生成配对码" })
                         } else {
-                            match tokio::task::spawn_blocking(|| crate::pair::new_code_at(&crate::config::path())).await.unwrap_or_else(|e| Err(e.to_string())) {
+                            let scope = who.scope.and(Scope::from_json(&m["scope"]));
+                            match tokio::task::spawn_blocking(move || crate::pair::new_code_at(&crate::config::path(), scope)).await.unwrap_or_else(|e| Err(e.to_string())) {
                                 Ok(c) => {
-                                    who.audit(&sid, "pair-code", "控制端生成了配对码");
-                                    json!({ "t": "pair-code", "code": c["code"], "exp": c["exp"] })
+                                    who.audit(&sid, "pair-code", &format!("控制端生成了配对码（权限 {}）", scope.to_json()));
+                                    json!({ "t": "pair-code", "code": c["code"], "exp": c["exp"], "scope": c["scope"] })
                                 }
                                 Err(e) => json!({ "t": "pair-code", "error": e }),
                             }
@@ -1457,6 +1484,51 @@ struct Who {
     view: bool,
     /// 无线副屏：人就在主电脑前，不自动开隐私屏（会把主电脑自己的显示器遮黑）
     ext: bool,
+    /// 这个控制端在本机授权名单里的权限范围（authz.rs）
+    scope: Scope,
+}
+
+/// 等授权结果出来（会话结束前一直没出来就是 None）
+async fn granted(mut rx: watch::Receiver<Option<Scope>>) -> Option<Scope> {
+    loop {
+        let cur = *rx.borrow_and_update();
+        if cur.is_some() {
+            return cur;
+        }
+        rx.changed().await.ok()?;
+    }
+}
+
+/// 一条数据通道的服务：权限范围里有 bit 才开，没有就按那条通道自己的格式回绝（refuse）
+async fn gated<F, Fut>(rx: watch::Receiver<Option<Scope>>, bit: u8, dc: Arc<dyn DataChannel>, serve: F)
+where
+    F: FnOnce(Arc<dyn DataChannel>) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    match granted(rx).await {
+        Some(s) if s.has(bit) => serve(dc).await,
+        Some(_) => refuse(dc, bit).await,
+        None => {}
+    }
+}
+
+/// 没有这项权限：通道照常开着，但每个请求都回“没有权限”（文件、终端用各自的出错消息，控制端现有的界面就能显示），剪贴板静默丢掉
+async fn refuse(dc: Arc<dyn DataChannel>, bit: u8) {
+    let why = format!("这台设备没有给本控制端“{}”的权限", Scope::label(bit));
+    while let Some(ev) = dc.poll().await {
+        let msg = match ev {
+            DataChannelEvent::OnMessage(m) if m.is_string => m,
+            DataChannelEvent::OnClose => break,
+            _ => continue,
+        };
+        let Ok(m) = serde_json::from_slice::<Value>(&msg.data) else { continue };
+        let reply = match bit {
+            Scope::TERM if m["t"] == "open" => json!({ "t": "error", "id": m["id"], "message": why }),
+            Scope::FILE if m["op"].is_string() => json!({ "op": "err", "id": m["id"], "rid": m["rid"], "message": why }),
+            _ => continue,
+        };
+        let _ = dc.send_text(&reply.to_string()).await;
+    }
 }
 
 impl Who {
@@ -1552,8 +1624,9 @@ fn privacy_settings(m: &Value, who: &Who) -> Result<(), String> {
     Ok(())
 }
 
-/// 发给控制端“安全状态”面板的信息。guest：这个控制端不是同账号（不能改隐私屏设置）
-fn security_state(error: Option<String>, guest: bool) -> Value {
+/// 发给控制端“安全状态”面板的信息。不是同账号的（guest）不能改隐私屏设置；只观看的、范围里没有键鼠控制的不能生成配对码
+fn security_state(error: Option<String>, who: &Who) -> Value {
+    let guest = who.guest;
     let c = crate::config::read();
     let (mode, block) = privacy_look(&c, false);
     let mut v = json!({
@@ -1570,7 +1643,9 @@ fn security_state(error: Option<String>, guest: bool) -> Value {
         "privacyText": c.privacy_text,
         "canSet": !guest,
         // 能替新控制端生成配对码（pair.rs）
-        "pair": !guest,
+        "pair": !guest && !who.view,
+        // 本控制端在这台设备上的权限范围（authz.rs）
+        "scope": who.scope.to_json(),
         "privacyImage": crate::overlay::privacy_image().is_some(),
     });
     if let Some(e) = error {

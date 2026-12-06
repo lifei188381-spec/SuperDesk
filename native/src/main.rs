@@ -62,6 +62,8 @@ mod tunnel;
 mod tunnel_client;
 #[cfg(feature = "ui")]
 mod ui;
+#[cfg(all(windows, feature = "ui"))]
+mod gamekeys;
 mod update;
 mod vdisplay;
 mod video;
@@ -159,7 +161,7 @@ fn main() -> anyhow::Result<()> {
             return setup_win::setup_entry(silent);
         }
         if has("--uninstall") {
-            return setup_win::uninstall_entry(silent);
+            return setup_win::uninstall_entry(silent, has("--purge"));
         }
         if has("--apply") {
             return setup_win::apply_entry();

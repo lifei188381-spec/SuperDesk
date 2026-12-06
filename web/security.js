@@ -1,5 +1,6 @@
 // 远控标题栏的“安全状态”面板（盾牌图标）：防窥模式、被控静音、对方的锁屏设置、本机浮窗
-// 和被控端的约定：发 {t:'sec'} 取状态，{t:'mute', on} 临时开关被控静音；被控端回 {t:'sec', muted, muteLocal, lockOnDisconnect, lockOnConnect, indicator, privacyPolicy, privacyImage, error?}
+// 和被控端的约定：发 {t:'sec'} 取状态，{t:'mute', on} 临时开关被控静音；被控端回 {t:'sec', muted, muteLocal, lockOnDisconnect, lockOnConnect, indicator, privacyPolicy, privacyImage, scope?, error?}
+// scope：本控制端在对方授权名单里的权限范围（协议第 3.5 节）；配对码可以只给一部分（{t:'pair-code', scope}，不能超过自己的）
 (() => {
   const SD = window.SD, ex = () => window.sdExtras;
   const clip = document.getElementById('r-clip');
@@ -28,6 +29,7 @@
 #r-sec-pop .it small { display: block; color: var(--muted, #8b929c); font-size: 11.5px; }
 #r-sec-pop .it button { height: 24px; padding: 0 10px; font-size: 12px; width: auto; margin: 0; }
 #r-sec.warn svg { color: #e0a400; }
+#r-sec-pop select { height: 24px; font-size: 12px; background: #0f1318; color: inherit; border: 1px solid #39414d; border-radius: 6px; margin-right: 6px; }
 #r-sec-pop .pc { display: block; font-size: 20px; letter-spacing: 3px; color: var(--fg, #e6e9ee); font-variant-numeric: tabular-nums; margin: 2px 0; }
 `;
   document.head.append(css);
@@ -43,8 +45,15 @@
       + `<div class="it"><span>被控静音<small>${yes(st.muted, '对方电脑不外放（声音照样传给你）', '对方电脑正常外放')}</small></span><button data-a="mute">${yes(st.muted, '恢复声音', '静音')}</button></div>`
       + `<div class="it"><span>自动锁屏<small>${yes(st.lockOnDisconnect, '结束远程后自动锁屏', '未开启（在对方电脑的设置里修改）')}${st.lockOnConnect ? '；连接时先锁屏' : ''}</small></span></div>`
       + `<div class="it"><span>对方本机浮窗<small>${yes(st.indicator, '对方屏幕上显示有谁在连接', '对方关掉了浮窗')}</small></span></div>`
-      + (st.pair ? `<div class="it"><span>配对码<small>${pairCode ? `<b class="pc">${pairCode.code.replace(/^(\d{3})/, '$1 ')}</b>给新的浏览器或手机输入；${pairLeft()}内有效，只能用一次` : '对方开了锁定模式时，新的控制端凭它加进授权名单'}</small></span><button data-a="pair">${pairCode ? '换一个' : '生成'}</button></div>` : '');
+      + (Array.isArray(st.scope) && st.scope.length < 5 ? `<div class="it"><span>本控制端的权限<small>${scopeText(st.scope)}（在对方电脑的“设置 → 已授权的控制端”里改）</small></span></div>` : '')
+      + (st.pair ? `<div class="it"><span>配对码<small>${pairCode ? `<b class="pc">${pairCode.code.replace(/^(\d{3})/, '$1 ')}</b>给新的浏览器或手机输入；${pairLeft()}内有效，只能用一次${Array.isArray(pairCode.scope) ? '；权限：' + scopeText(pairCode.scope) : ''}` : '对方开了锁定模式时，新的控制端凭它加进授权名单'}</small></span><span style="white-space:nowrap"><select data-a="ps" title="配对进来的控制端能做什么">${PRESETS.map((p, i) => `<option value="${i}"${i === preset ? ' selected' : ''}>${p[0]}</option>`).join('')}</select><button data-a="pair">${pairCode ? '换一个' : '生成'}</button></span></div>` : '');
   }
+  // 权限范围的名字（协议第 3.5 节）
+  const NAMES = { view: '看画面', control: '键鼠控制', term: '远程终端', file: '文件传输', tunnel: '端口隧道' };
+  const scopeText = (a) => (a.filter((x) => NAMES[x]).map((x) => NAMES[x]).join('、') || '无');
+  // 生成配对码时可选的范围；设备会再和本控制端自己的范围取交集
+  const PRESETS = [['完全控制', null], ['只看画面', ['view']], ['键鼠控制', ['view', 'control']], ['只传文件', ['file']]];
+  let preset = 0;
   // 配对码（协议第 3.4 节）：经端到端加密的数据通道向对方要，服务器看不到
   let pairCode = null;
   const pairLeft = () => { const s = Math.max(0, pairCode.exp - Date.now() / 1000); return s > 90 ? Math.round(s / 60) + ' 分钟' : Math.round(s) + ' 秒'; };
@@ -53,8 +62,9 @@
     const a = e.target.dataset && e.target.dataset.a;
     if (a === 'priv' && ex()) { ex().togglePrivacy(); setTimeout(paint, 1500); }
     if (a === 'mute' && st) SD.send({ t: 'mute', on: !st.muted });
-    if (a === 'pair') SD.send({ t: 'pair-code' });
+    if (a === 'pair') SD.send(PRESETS[preset][1] ? { t: 'pair-code', scope: PRESETS[preset][1] } : { t: 'pair-code' });
   });
+  pop.addEventListener('change', (e) => { if (e.target.dataset && e.target.dataset.a === 'ps') preset = +e.target.value || 0; });
   btn.onclick = (e) => {
     e.stopPropagation();
     pop.hidden = !pop.hidden;
@@ -66,7 +76,7 @@
     if (m.t === 'privacy') paint();
     if (m.t === 'pair-code') {
       if (m.error) { window.sdRemote && window.sdRemote.toast('生成配对码没成功：' + m.error, 5000); return; }
-      pairCode = { code: String(m.code || ''), exp: Number(m.exp) || 0 };
+      pairCode = { code: String(m.code || ''), exp: Number(m.exp) || 0, scope: m.scope };
       paint();
     }
   });

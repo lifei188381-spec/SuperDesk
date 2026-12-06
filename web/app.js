@@ -791,8 +791,10 @@ const remote = (() => {
   }
   const down = new Set();
 
-  // 观看模式：只看不动，键鼠和剪贴板都不发，只保留画质设置
-  const send = (o) => dc && dc.readyState === 'open' && !(VIEW && o.t !== 'cfg' && o.t !== 'disp' && o.t !== 'cstat' && o.t !== 'audio' && o.t !== 'kf') && dc.send(JSON.stringify(o));
+  // 观看模式：只看不动，键鼠和剪贴板都不发，只保留画质设置。
+  // noCtl：设备的授权名单没给本控制端“键鼠控制”（协议第 3.5 节，设备回 {t:'scope'}），发了对方也不执行，同样不发
+  let noCtl = false;
+  const send = (o) => dc && dc.readyState === 'open' && !((VIEW || noCtl) && o.t !== 'cfg' && o.t !== 'disp' && o.t !== 'cstat' && o.t !== 'audio' && o.t !== 'kf' && o.t !== 'sec') && dc.send(JSON.stringify(o));
   const setMsg = (t) => {
     msg.textContent = t || '';
     msg.hidden = !t;
@@ -814,6 +816,7 @@ const remote = (() => {
     $('#r-relay').classList.toggle('on', forceRelay);
     $('#r-mode').value = mode;
     syncModeSeg();
+    if (window.__sdGkSync) window.__sdGkSync();
     wcWant = canWc(device.id);
     sigSend({ type: 'connect', device: device.id, opts: { ...cfg(), clip2: true, h265: canH265(device.id), h265wc: wcWant, view: !!(PREVIEW || VIEW), extend: EXTEND }, pass: device.pass || (EMBED && EMBED.device === device.id && EMBED.pass) || (LAUNCH && LAUNCH.device === device.id && LAUNCH.pass) || '' });
   }
@@ -991,6 +994,7 @@ const remote = (() => {
       }
     };
     statTimer = setInterval(stats, 1000);
+    noCtl = false;
     SD.emit('begin', device);
   }
 
@@ -1244,6 +1248,13 @@ const remote = (() => {
       // 对方采集或编码起不来时，把原因直接显示出来，而不是只有黑屏
       if (m.err) setMsg('对方的电脑没能产生画面：' + m.err + (m.ver ? '（客户端 ' + m.ver + '）' : ''));
       else if (msg.textContent.startsWith('对方的电脑没能产生画面')) setMsg('');
+    } else if (m.t === 'scope' && Array.isArray(m.scope)) {
+      // 本控制端在这台设备上的权限范围（协议第 3.5 节）；全部权限时不打扰
+      const names = { view: '看画面', control: '键鼠控制', term: '远程终端', file: '文件传输', tunnel: '端口隧道' };
+      const got = m.scope.filter((x) => names[x]);
+      noCtl = !got.includes('control');
+      if (got.length < 5) toast('这台设备只给了你：' + (got.map((x) => names[x]).join('、') || '无') + '。要更多权限，请在那台电脑的“设置 → 已授权的控制端”里勾选', 6000);
+      tele('log', 'authz.scope', { scope: got.join(',') });
     } else if (m.t === 'clip') {
       clip.fromRemote(m.s);
     } else if (['privacy', 'draw', 'pimg', 'sec'].includes(m.t) && window.sdExtras) {
@@ -1302,6 +1313,8 @@ const remote = (() => {
     SD.emit('close');
     if (document.pointerLockElement) document.exitPointerLock();
     if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+    if (window.__sdFsExit) window.__sdFsExit();
+    if (window.__sdGkSync) window.__sdGkSync(false);
     if (!pendingReconnect) failRetry = 0;
     // 手机切到后台时浏览器会掐掉连接：连上过的就留在远控画面，回到前台自动重连（见 tryResume），不退回设备列表
     if (!pendingReconnect && bgCaused() && connectedAt && lastDev && !kicked) {
@@ -1809,6 +1822,8 @@ const remote = (() => {
     video.classList.toggle('nocursor', locked());
   });
   $('#r-full').onclick = async () => {
+    // Mac 客户端：全屏交给本机程序（见下面的 fsNative）
+    if (NFS) return fsNative(!nativeFs);
     if (document.fullscreenElement) return document.exitFullscreen();
     try {
       await $('#v-remote').requestFullscreen();
@@ -2270,7 +2285,11 @@ const remote = (() => {
   $('#r-more').onclick = (e) => { e.stopPropagation(); $('#r-clip-pop').hidden = true; $('#r-set-pop').hidden = true; $('#r-pop').hidden = !$('#r-pop').hidden; };
   document.addEventListener('click', () => { $('#r-pop').hidden = true; });
   const TB = (EMBED && EMBED.tb) || '';
-  const native = (act) => { if (TB) location.href = 'sdapp://' + act; };
+  // 交给本机程序做的事：跳转到 sdapp://动作（ui.rs 拦下）。连着跳两次前一次会被顶掉，所以排队、隔 60 毫秒一个
+  const nq = [];
+  let nqT = 0;
+  const nPump = () => { const a = nq.shift(); if (!a) { nqT = 0; return; } location.href = 'sdapp://' + a; nqT = setTimeout(nPump, 60); };
+  const native = (act) => { if (!TB) return; nq.push(act); if (!nqT) nPump(); };
   document.documentElement.classList.toggle('tb-mac', TB === 'mac');
   $('#r-ft').hidden = !TB;
   $('#r-ft').onclick = () => native('files');
@@ -2280,12 +2299,72 @@ const remote = (() => {
   if (TB) $('#r-close').hidden = true;   // 关窗口就是断开，不用另一个按钮
   bar.addEventListener('mousedown', (e) => { if (TB === 'mac' && e.button === 0 && (e.target === bar || e.target.classList.contains('tb-drag') || e.target.id === 'r-name')) native('drag'); });
   bar.addEventListener('dblclick', (e) => { if (TB === 'mac' && (e.target === bar || e.target.classList.contains('tb-drag') || e.target.id === 'r-name')) native('zoom'); });
-  // 全屏时标题栏收起，鼠标移到屏幕最上沿再滑出来；离开后收回
-  document.addEventListener('fullscreenchange', () => { document.documentElement.classList.toggle('fs', !!document.fullscreenElement); bar.classList.toggle('hide', !!document.fullscreenElement); });
-  document.addEventListener('mousemove', (e) => { if (document.fullscreenElement && !locked()) { if (e.clientY <= 2) bar.classList.remove('hide'); else if (e.clientY > 90 && !bar.matches(':hover')) bar.classList.add('hide'); } });
+  // 全屏时标题栏收起，鼠标移到屏幕最上沿再滑出来；离开后收回。
+  // 游戏模式全屏时锁定顶部：鼠标碰到最上沿不弹标题栏，中间的小把手也藏起来
+  // （LoL 这类游戏要把鼠标推到屏幕边上移视角，一推就弹标题栏、点到小把手很烦）。锁着时按 Ctrl+Alt+Shift 呼出 / 收起标题栏；
+  // 切回办公模式就解锁。
+  // Mac 客户端（EMBED.nfs）：全屏由本机程序做“简易全屏”（不另开桌面空间），锁着时连系统菜单栏和程序坞也不让它从边上滑出来（ui.rs 的 fs-*）
+  const NFS = !!TB && !!(EMBED && EMBED.nfs);
+  let nativeFs = false, fsWas = false;
+  const isFs = () => !!document.fullscreenElement || nativeFs;
+  const fsLocked = () => isFs() && $('#r-mode').value === 'game';
+  const fsTip = () => toast('游戏模式：鼠标到屏幕最上沿不会弹出标题栏，按 Ctrl+Alt+Shift 呼出', 4500);
+  function fsApply() {
+    const on = isFs(), lock = fsLocked(), entered = on && !fsWas;
+    fsWas = on;
+    document.documentElement.classList.toggle('fs', on);
+    document.documentElement.classList.toggle('fs-lock', lock);
+    if (entered || !on) bar.classList.toggle('hide', on);
+    if (entered && lock) fsTip();
+  }
+  function fsNative(on) {
+    nativeFs = on;
+    // 一次跳转把“开 / 关”和“锁不锁”一起带过去（连着跳两次，前一次会被后一次顶掉）
+    native(on ? (fsLocked() ? 'fs-on-lock' : 'fs-on') : 'fs-off');
+    tele('log', 'ui.fs', { native: true, on, lock: fsLocked() });
+    fsApply();
+  }
+  window.__sdFsExit = () => { if (nativeFs) fsNative(false); };
+  // 全屏中切换办公 / 游戏：跟着锁 / 解锁，同步给本机程序（菜单栏藏不藏）
+  $('#r-mode').addEventListener('change', () => {
+    fsApply();
+    if (!isFs()) return;
+    if (nativeFs) native(fsLocked() ? 'fs-lock' : 'fs-unlock');
+    if (fsLocked()) { bar.classList.add('hide'); fsTip(); }
+  });
+  document.addEventListener('fullscreenchange', fsApply);
+  document.addEventListener('mousemove', (e) => {
+    if (!isFs() || locked()) return;
+    if (e.clientY <= 2) { if (!fsLocked()) bar.classList.remove('hide'); }
+    else if (e.clientY > 90 && !bar.matches(':hover')) bar.classList.add('hide');
+  });
+  // Windows 客户端的游戏模式（EMBED.gk）：远控窗口在前台时，本机程序接管 Win、Alt、F10、Alt+Tab、Alt+F4、Ctrl+Esc 这些
+  // 会被本机系统抢走的键（gamekeys.rs），拦下来交给这里的 __sdKey，当普通按键发给远端。办公模式交还本机
+  const GK = !!(EMBED && EMBED.gk);
+  let gkOn = false, synAlt = false, realCtrl = false, realShift = false;
+  window.__sdGkSync = (want) => {
+    const on = GK && want !== false && $('#r-mode').value === 'game';
+    if (on === gkOn) return;
+    gkOn = on;
+    native(on ? 'keys-1' : 'keys-0');
+  };
+  window.__sdKey = (code, down) => {
+    if (code === 'AltLeft' || code === 'AltRight') synAlt = down;
+    const key = { AltLeft: 'Alt', AltRight: 'Alt', MetaLeft: 'Meta', MetaRight: 'Meta', Space: ' ' }[code] || code;
+    window.dispatchEvent(new KeyboardEvent(down ? 'keydown' : 'keyup', { code, key, altKey: synAlt, ctrlKey: realCtrl, shiftKey: realShift, cancelable: true }));
+  };
+  $('#r-mode').addEventListener('change', () => window.__sdGkSync());
+  // Ctrl+Alt+Shift 三个一起按下：呼出 / 收起标题栏（锁着时唯一的呼出办法；按键照常发给远端，单按这三个修饰键没有作用）。
+  // 游戏模式下 Alt 被本机程序接管、页面收到的是转过来的（synAlt），所以 Alt 按没按另记
+  window.addEventListener('keydown', (e) => {
+    if (e.isTrusted) { realCtrl = e.ctrlKey; realShift = e.shiftKey; }
+    if (!isFs() || e.repeat || !(e.ctrlKey && (e.altKey || synAlt) && e.shiftKey) || !['Control', 'Alt', 'Shift'].includes(e.key)) return;
+    bar.classList.toggle('hide');
+  }, true);
+  window.addEventListener('keyup', (e) => { if (e.isTrusted) { realCtrl = e.ctrlKey; realShift = e.shiftKey; } }, true);
 
   // 给 annotate.js（隐私屏、画笔）用
-  window.sdRemote = { send: (o) => send(o), video, stage, toast, viewOnly: () => PREVIEW || VIEW };
+  window.sdRemote = { send: (o) => send(o), video, stage, toast, viewOnly: () => PREVIEW || VIEW || noCtl };
   // 用属性描述符复制：Object.assign 会把 get sid() 之类当场求值成定值
   Object.defineProperties(SD, Object.getOwnPropertyDescriptors({ send, norm, flush, video, stage, bar, cursor: remoteCursor, releaseAll, get sid() { return sid; }, get open() { return !!dc && dc.readyState === 'open'; }, get dev() { return lastDev; }, get swap() { return swapMeta; } }));
   function cancelResume() { resume = null; }
