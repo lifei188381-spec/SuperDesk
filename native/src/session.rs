@@ -358,6 +358,13 @@ async fn run_inner(
         let mut media = MediaEngine::default();
         media.register_codec(codec.clone(), RtpCodecKind::Video)?;
         media.register_codec(crate::audio::codec(), RtpCodecKind::Audio)?;
+        // 播放延迟扩展：每个视频包里带“最小 0、最大 0”，浏览器（Chrome 和 Safari 的 WebKit 都认）就不再为了平滑攒缓冲，
+        // 解出来马上显示。实测 Mac 客户端不带它时接收缓冲 55~90 毫秒，鼠标、镜头明显拖手；线路很稳（直连、零丢包）时这是大头
+        media.register_header_extension(
+            rtc::rtp_transceiver::rtp_sender::RTCRtpHeaderExtensionCapability { uri: PLAYOUT_DELAY_URI.to_owned() },
+            RtpCodecKind::Video,
+            None,
+        )?;
         if std::env::var_os("SUPERDESK_NO_FEC").is_none() {
             crate::netq::register_fec(&mut media)?;
         }
@@ -1241,6 +1248,16 @@ async fn input_loop(
     drop(cursor);
 }
 
+const PLAYOUT_DELAY_URI: &str = "http://www.webrtc.org/experiments/rtp-hdrext/playout-delay";
+
+/// 请浏览器用的播放延迟（10 毫秒为单位）。默认 0~0：不攒缓冲，解出来就显示。
+/// SUPERDESK_PLAYOUT_MAX=<毫秒> 可以放宽上限（对比测试、线路抖得厉害时用）
+fn playout_delay() -> rtc::rtp::extension::HeaderExtension {
+    static MAX: std::sync::OnceLock<u16> = std::sync::OnceLock::new();
+    let max = *MAX.get_or_init(|| std::env::var("SUPERDESK_PLAYOUT_MAX").ok().and_then(|v| v.parse::<u16>().ok()).map(|ms| (ms / 10).min(400)).unwrap_or(0));
+    rtc::rtp::extension::HeaderExtension::PlayoutDelay(rtc::rtp::extension::playout_delay_extension::PlayoutDelayExtension { min_delay: 0, max_delay: max })
+}
+
 /// 视频流水线：采集 + 编码放在独立线程（都是阻塞的 CPU 活），编码结果交给异步任务写进 WebRTC
 fn start_video(
     track: Arc<TrackLocalStaticSample>,
@@ -1273,7 +1290,7 @@ fn start_video(
             }
             let sample = Sample { data: Bytes::from(data), duration: Duration::ZERO, ..Sample::new(now) };
             let started = Instant::now();
-            let r = track.sample_writer(ssrc, pt).write_sample(&sample).await;
+            let r = track.sample_writer(ssrc, pt).with_extension(playout_delay()).write_sample(&sample).await;
             if started.elapsed() > Duration::from_millis(50) {
                 log::debug!("写一帧（{} 字节）用了 {} 毫秒", sample.data.len(), started.elapsed().as_millis());
             }

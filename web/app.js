@@ -1680,6 +1680,10 @@ const remote = (() => {
   });
   video.addEventListener('mousedown', (e) => {
     e.preventDefault();
+    // 上面这句会让焦点留在原处：焦点要是停在屏幕键盘的输入框（#soft-kb）或工具栏按钮上，点画面也拿不回来，
+    // 按键一直进那个框（还会被本机输入法接管、弹出候选框），远端收不到，看着像“键盘锁死了”。点画面就放掉它
+    const fa = document.activeElement;
+    if (fa && fa !== document.body && fa.blur && !(fa.closest && fa.closest('#term-panel'))) fa.blur();
     if (!locked()) { const p = norm(e.clientX, e.clientY); if (p) send({ t: 'm', ...p }); }
     send({ t: 'd', b: e.button });
   });
@@ -1696,8 +1700,18 @@ const remote = (() => {
   // ---------- 键盘 ----------
   const active = () => sid && !$('#v-remote').hidden;
   const inTerm = (e) => e.target && e.target.closest && e.target.closest('#term-panel');
+  // 手机 / 平板上屏幕键盘是唯一的打字办法，不拦（判断和 mobile.js 的 MOBILE 一致）
+  const touchOnly = matchMedia('(pointer: coarse)').matches && navigator.maxTouchPoints > 0;
+  const gameKeys = () => !touchOnly && $('#r-mode').value === 'game';
+  // 屏幕键盘的输入框抢到了焦点，但现在是游戏模式：放掉它，这一下照常发给远端
+  const kbGrab = (e) => {
+    if (e.target.id !== 'soft-kb') return false;
+    if (!gameKeys()) return true;
+    e.target.blur();
+    return false;
+  };
   window.addEventListener('keydown', (e) => {
-    if (!active() || e.target.id === 'soft-kb' || inTerm(e)) return;
+    if (!active() || kbGrab(e) || inTerm(e)) return;
     const raw = keyName(e.code);
     if (!raw) return;
     e.preventDefault();
@@ -1722,7 +1736,7 @@ const remote = (() => {
     send({ t: 'k', k, d: 1 });
   });
   window.addEventListener('keyup', (e) => {
-    if (!active() || e.target.id === 'soft-kb' || inTerm(e)) return;
+    if (!active() || kbGrab(e) || inTerm(e)) return;
     const raw = keyName(e.code);
     if (!raw) return;
     const k = mapKey(raw);
@@ -1738,6 +1752,11 @@ const remote = (() => {
 
   // ---------- 工具栏 ----------
   $('#bar-handle').onclick = () => bar.classList.toggle('hide');   // 只在全屏时看得见
+  // 工具栏的按钮、下拉框点完放掉焦点：留着的话，之后在画面上按空格 / 回车会再“点”它一次
+  // （比如“键盘”按钮被再点一次，焦点进了屏幕键盘的输入框，远端就收不到按键了）。按钮自己把焦点挪走的不管
+  const dropFocus = (e) => { const t = e.target.closest && e.target.closest('button, select'); if (t && document.activeElement === t) t.blur(); };
+  bar.addEventListener('click', dropFocus);
+  bar.addEventListener('change', dropFocus);
   // 标题栏上“画面设置”按钮显示当前的选择（办公 · 高清 10M · 60 帧 · 最高 2K）
   // 画质整体拉满（码率、帧率、分辨率三项都在最高档：原画 + 最高帧率 + 原生分辨率）时，
   // 按钮上画质那一段换成暗金色并带流光（样式见 style.css 的 q-max）；刚拉满的那一下再划过一道光
