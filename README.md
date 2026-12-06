@@ -4,21 +4,31 @@
 
 # SuperDesk
 
-**自建开源远程桌面 + 无线副屏 + 内网穿透 + SSH 网关**  
-**Self-hosted Open-Source Remote Desktop, Virtual Display, P2P Tunnel & SSH Gateway**
+**自建开源远程桌面 · 弱中心化架构 · 标准开放协议**  
+**Self-hosted Open-Source Remote Desktop · Weak-Centralized · Open Protocol**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Protocol](https://img.shields.io/badge/Protocol-Open%20Spec-gold.svg)](docs/protocol.md)
 [![Rust](https://img.shields.io/badge/Host-Rust%20%2B%20Tauri-orange.svg)](native/)
 [![Node.js](https://img.shields.io/badge/Server-Node.js-green.svg)](server/)
 [![WebRTC](https://img.shields.io/badge/Transport-WebRTC%20%2F%20H.265-purple.svg)](docs/protocol.md)
 
-[简体中文](README.md) · [English](README_EN.md)
+[简体中文](README.md) · [English](README_EN.md) · [开放协议规范 (Protocol Spec)](docs/protocol.md)
 
 </div>
 
 ---
 
-**SuperDesk** 是一套完全由你掌控的自建远程控制与生产力套件。所有信令、媒体协商与中继流量只经过你自己的服务器——**没有第三方账号、没有设备数量限制、没有订阅费**。
+**SuperDesk** 是一套**弱中心化、基于标准开放协议**的自建远程控制与生产力套件。**身份与加密完全留在设备两端，服务器只是可随时替换的“不可信邮差”**——没有第三方账号绑定、没有设备数量限制、没有订阅费。
+
+## 🏛️ 弱中心化与开放协议设计
+
+不同于把账号体系、设备身份和路由强绑定在厂商云端的传统远控工具，SuperDesk 将核心信任收敛到两端设备（详见 [开放远控协议规范](docs/protocol.md)）：
+
+- **🔐 身份主权在两端（Ed25519 + TOFU 公钥钉扎）**：每台设备本机生成并保存 Ed25519 私钥，**私钥永不上传**；公钥即设备身份，每次 WebRTC 握手签名绑定会话号与 DTLS 证书指纹，彻底防止中间人替换证书或冒充设备。
+- **📮 服务器只是“不可信邮差”**：会合（信令）服务与中继服务（标准 **TURN, RFC 8656**）只负责牵线与转发密文——**不能冒充身份，也无法偷看画面与数据**；可随时替换、自建，或同时接入多个提供商。
+- **📜 标准开放协议，跨实现互通**：信令格式（`sd1-register` / `sd1-handshake`）、媒体传输（WebRTC / H.265 / H.264）与授权模型完全公开，任何按 [docs/protocol.md](docs/protocol.md) 实现的客户端均可互相连接。
+- **🛡️ 本机决定“谁能控我”**：支持锁定模式（Locked Mode），授权名单仅存于被控端本地，服务器完全不参与授权判定。
 
 ## ✨ 核心特性
 

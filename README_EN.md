@@ -4,20 +4,30 @@
 
 # SuperDesk
 
-**Self-hosted Open-Source Remote Desktop, Virtual Display, P2P Tunnel & SSH Gateway**
+**Self-hosted Open-Source Remote Desktop · Weak-Centralized · Open Protocol**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Protocol](https://img.shields.io/badge/Protocol-Open%20Spec-gold.svg)](docs/protocol.md)
 [![Rust](https://img.shields.io/badge/Host-Rust%20%2B%20Tauri-orange.svg)](native/)
 [![Node.js](https://img.shields.io/badge/Server-Node.js-green.svg)](server/)
 [![WebRTC](https://img.shields.io/badge/Transport-WebRTC%20%2F%20H.265-purple.svg)](docs/protocol.md)
 
-[简体中文](README.md) · [English](README_EN.md)
+[简体中文](README.md) · [English](README_EN.md) · [Protocol Spec](docs/protocol.md)
 
 </div>
 
 ---
 
-**SuperDesk** is a self-hosted remote desktop and productivity suite that runs entirely on your own infrastructure. All signaling, media negotiation, and relay traffic stay on your own server — **no third-party accounts, no device limits, and no subscription fees**.
+**SuperDesk** is a **weak-centralized, open-protocol** remote desktop and productivity suite. **Identity and encryption stay strictly on the endpoints; servers are replaceable, untrusted couriers** — no vendor lock-in, no device limits, and no subscription fees.
+
+## 🏛️ Weak Centralization & Open Protocol
+
+Unlike traditional remote desktop tools that lock identity and routing into a proprietary cloud, SuperDesk keeps trust at the edges (see [docs/protocol.md](docs/protocol.md)):
+
+- **🔐 Endpoint-Owned Identity (Ed25519 + TOFU Pinning)**: Each device generates and keeps its Ed25519 private key locally (**never uploaded**). Handshake signatures bind the session ID and DTLS certificate fingerprints so no relay can impersonate a device or swap certificates.
+- **📮 Servers as Replaceable "Untrusted Couriers"**: Rendezvous (signaling) and standard **TURN (RFC 8656)** relays only forward encrypted traffic — they cannot impersonate endpoints or inspect media, and you can swap or combine providers freely.
+- **📜 Open Standard Protocol**: Signaling (`sd1-register` / `sd1-handshake`), WebRTC media transport, and authorization rules are openly documented so any compliant client can interoperate.
+- **🛡️ Local Authorization Sovereignty**: In locked mode, only the host's local allowlist decides who can connect — the server is out of the trust loop.
 
 ## ✨ Key Features
 
