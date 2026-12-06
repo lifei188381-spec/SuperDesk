@@ -758,7 +758,19 @@ async fn rate_control(
             })
             .max_by_key(|s| s.received_rtp_stream_stats.packets_received)
             .map(|s| (s.fraction_lost, s.round_trip_time, s.round_trip_time_measurements));
+        // 接收报告里的往返时间在浏览器对端上实测一直是 0（没算出来），自动码率的“快车道”和“排队”判断都靠它，
+        // 一直没生效。拿正在用的那条打洞线路自己测的往返时间顶上（连通检查每几秒一次，够用）
+        let ice_rtt = report
+            .iter()
+            .filter_map(|e| match e {
+                RTCStatsReportEntry::IceCandidatePair(p) if p.nominated && p.current_round_trip_time > 0.0 => Some(p),
+                _ => None,
+            })
+            .max_by_key(|p| p.bytes_sent)
+            .map(|p| p.current_round_trip_time)
+            .unwrap_or(0.0);
         if let Some((loss, rtt, n)) = remote {
+            let rtt = if rtt > 0.0 { rtt } else { ice_rtt };
             // 只有来了新的接收报告才动，不拿旧数据反复调（决策规则见 netq::RateCtl）
             if n != last_reports {
                 last_reports = n;
