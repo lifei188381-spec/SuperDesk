@@ -1537,8 +1537,10 @@ const remote = (() => {
     if (!vw || !vh) return null;
     const s = Math.min(r.width / vw, r.height / vh);
     const w = vw * s, h = vh * s;
-    const x = (cx - r.left - (r.width - w) / 2) / w;
-    const y = (cy - r.top - (r.height - h) / 2) / h;
+    // 分母减 1：画面最右 / 最下那一列像素要换算成正好 1（被控端按 宽-1 换算），
+    // 以前最多只到 0.999，远端指针差一两个像素到不了屏幕边，游戏里推屏幕边缘滚动镜头就不灵
+    const x = (cx - r.left - (r.width - w) / 2) / Math.max(1, w - 1);
+    const y = (cy - r.top - (r.height - h) / 2) / Math.max(1, h - 1);
     return { x: Math.min(1, Math.max(0, x)), y: Math.min(1, Math.max(0, y)) };
   }
 
@@ -1665,6 +1667,16 @@ const remote = (() => {
     if (locked()) { pendDx += e.movementX; pendDy += e.movementY; }
     else pendAbs = norm(e.clientX, e.clientY);
     queue();
+  });
+  // 鼠标甩出画面：最后一个移动事件可能还停在离边几十像素的地方，按离开的位置（换算时会夹到边上）补发一次，
+  // 让远端指针贴到屏幕边（游戏边缘滚动镜头、自动隐藏的任务栏都靠这个）
+  video.addEventListener('mouseleave', (e) => {
+    if (locked() || !sid) return;
+    const p = norm(e.clientX, e.clientY);
+    if (!p) return;
+    if (raf) { cancelAnimationFrame(raf); raf = 0; }
+    pendAbs = null; pendDx = pendDy = 0;
+    send({ t: 'm', ...p });
   });
   video.addEventListener('mousedown', (e) => {
     e.preventDefault();

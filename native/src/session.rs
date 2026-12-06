@@ -1317,6 +1317,10 @@ fn video_thread(
         let mut detail_at = Instant::now();
         // 主屏换了（虚拟屏接上/拿掉）或分辨率变了都要重建
         let (native0, mut size_at) = (crate::vdisplay::screen_key(), Instant::now());
+        // 实际采的是哪块屏：选的是“主屏”（空编号）时，主屏本身可能换人。Windows 上没有活动显示器时主屏是占位的
+        // “WinDisc”，几秒后虚拟屏接上成了新主屏，尺寸一样（都是 1920×1080），上面的分辨率检查看不出来，
+        // 结果采集一直绑在已经不存在的 WinDisc 上，整场停在兼容截屏（实测 22 帧）
+        let target0 = crate::displays::capture_target().id;
         // macOS：画面里带不带指针是建采集时定的，“指针怎么画”变了（控制端改成自己画指针，或反过来）要重建一次
         #[cfg(target_os = "macos")]
         let cursor_gen = crate::cursor::generation();
@@ -1363,6 +1367,10 @@ fn video_thread(
                 size_at = Instant::now();
                 if crate::vdisplay::screen_key() != native0 {
                     log::info!("屏幕分辨率变了，重建视频流水线");
+                    break;
+                }
+                if crate::displays::capture_target().id != target0 {
+                    log::info!("要采的屏幕换了（{target0} → {}），重建视频流水线", crate::displays::capture_target().id);
                     break;
                 }
             }
