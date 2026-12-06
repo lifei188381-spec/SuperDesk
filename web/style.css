@@ -302,10 +302,13 @@ html.extend #bar, html.extend #bar-handle { display: none !important; }
 #tp-body .tpp .xterm { height: 100%; }
 #tp-body .tpn { position: absolute; left: 8px; right: 8px; bottom: 8px; z-index: 2; background: rgba(224,164,0,.15); border: 1px solid rgba(224,164,0,.5); color: #f0c75a; border-radius: 8px; padding: 6px 10px; font-size: 12px; }
 
-/* 屏幕标签页：标题栏左边，像 Chrome 的标签页——标签贴着标题栏底边，选中的那页和下面的画面区连成一片（底角有向外的弧），
-   没选中的之间有细竖线，悬停时浅浅亮一下；标题是屏幕名称 + 分辨率，虚拟屏的标签有 ×，末尾的圆形 ＋ 新建虚拟屏 */
-.bar #r-scr { display: flex; align-items: flex-end; align-self: stretch; flex: 0 1 auto; min-width: 0; }
-#r-tabs { display: flex; align-items: flex-end; align-self: stretch; min-width: 0; margin-bottom: -1px; padding: 0 8px; }
+/* 屏幕标签页：标题栏左边，像 Chrome 的标签页——标签贴着标题栏底边，选中的那页和底下的横线连成一片（底角有向外的弧），
+   没选中的是淡底色的一页页，悬停时亮一点；标题是屏幕名称 + 分辨率，虚拟屏的标签有 ×，末尾的圆形 ＋ 新建虚拟屏 */
+.bar #r-scr { position: relative; display: flex; align-items: flex-end; align-self: stretch; flex: 0 1 auto; min-width: 0; }
+/* 选中的标签页比标题栏亮一档，底下一条同色的线把它接住（像 Chrome 的标签页和下面的地址栏连成一体），一眼看得出是标签页 */
+:root { --tab: #2e3542; }
+html:not(.mobile) .bar:has(#r-tabs:not([hidden])) { border-bottom: 2px solid var(--tab); }
+#r-tabs { display: flex; align-items: flex-end; align-self: stretch; min-width: 0; margin-bottom: -2px; padding: 0 8px; }
 #r-tabs[hidden] { display: none; }
 #r-tabs button {
   position: relative; display: flex; align-items: center; gap: 6px; flex: 0 1 auto; min-width: 64px; max-width: 240px;
@@ -313,16 +316,18 @@ html.extend #bar, html.extend #bar-handle { display: none !important; }
   color: var(--muted); font-size: 12.5px; line-height: 1; cursor: pointer; transition: background-color .12s, color .12s;
 }
 /* 没选中的标签之间的细竖线；挨着选中 / 悬停的那页就不画 */
-#r-tabs button + button { background: linear-gradient(var(--line), var(--line)) left center / 1px 16px no-repeat; }
-#r-tabs button.on + button, #r-tabs button:not(.on):hover + button { background-image: none; }
-#r-tabs button:not(.on):hover { background: rgba(255,255,255,.055); color: var(--text); }
-#r-tabs button.on { z-index: 1; background: var(--bg); color: var(--text); box-shadow: inset 0 1px 0 rgba(255,255,255,.06); }
+/* 没选中的标签：淡淡的底色、之间留一道缝，看得出是一页一页的 */
+#r-tabs button:not(.add):not(.on) { background: rgba(255,255,255,.045); }
+#r-tabs button:not(.add) + button:not(.add) { margin-left: 3px; }
+#r-tabs button:not(.on):not(.add):hover { background: rgba(255,255,255,.09); color: var(--text); }
+#r-tabs button.on { z-index: 1; background: var(--tab); color: #fff; box-shadow: inset 0 1px 0 rgba(255,255,255,.08); }
 #r-tabs button.on::before, #r-tabs button.on::after { content: ''; position: absolute; bottom: 0; width: 9px; height: 9px; pointer-events: none; }
-#r-tabs button.on::before { left: -9px; background: radial-gradient(circle at 0 0, transparent 8.5px, var(--bg) 9px); }
-#r-tabs button.on::after { right: -9px; background: radial-gradient(circle at 100% 0, transparent 8.5px, var(--bg) 9px); }
+#r-tabs button.on::before { left: -9px; background: radial-gradient(circle at 0 0, transparent 8.5px, var(--tab) 9px); }
+#r-tabs button.on::after { right: -9px; background: radial-gradient(circle at 100% 0, transparent 8.5px, var(--tab) 9px); }
 #r-tabs .in { display: flex; align-items: center; gap: 7px; min-width: 0; overflow: hidden; }
 #r-tabs .ic { flex: none; width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; opacity: .8; }
 #r-tabs button.on .ic { color: #e8c98e; opacity: 1; }
+#r-tabs button.on .res { color: #aab3c2; }
 #r-tabs .t { flex: 0 1 auto; min-width: 2.6em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }
 /* 地方不够时先缩分辨率，再缩名称（名称至少留两三个字） */
 #r-tabs .res { flex: 0 1000 auto; min-width: 0; overflow: hidden; color: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; letter-spacing: -.1px; }
@@ -335,6 +340,19 @@ html.extend #bar, html.extend #bar-handle { display: none !important; }
 #r-tabs button.add.armed { color: var(--gold); }
 #r-tabs button.add.busy { cursor: default; }
 #r-tabs button.vd-only { color: var(--text); }
+/* 虚拟屏标签上的分辨率：能点，弹出分辨率菜单 */
+#r-tabs .res.pick { cursor: pointer; padding: 2px 5px; margin: 0 -3px 0 -5px; border-radius: 5px; }
+#r-tabs .res.pick::after { content: '▾'; margin-left: 3px; font-size: 9px; opacity: .8; }
+#r-tabs .res.pick:hover { background: rgba(255,255,255,.12); color: var(--text); }
+.bar .tb-pop.res-pop { min-width: 190px; gap: 1px; padding: 6px; max-height: 70vh; overflow-y: auto; }
+.res-pop .cap { padding: 6px 8px 3px; font-size: 11px; color: var(--muted); }
+.res-pop .cap:first-child { padding-top: 2px; color: var(--text); font-weight: 500; }
+.bar .res-pop button { display: flex; justify-content: space-between; align-items: center; gap: 14px; margin: 0; padding: 5px 8px; border: 0; border-radius: 6px;
+  background: transparent; font-size: 12.5px; font-variant-numeric: tabular-nums; }
+.bar .res-pop button:hover { background: #232a34; }
+.bar .res-pop button.on { color: var(--gold); }
+.bar .res-pop button.on::after { content: '✓'; }
+.res-pop button .k { color: var(--muted); font-size: 11px; }
 .bar .bar-title { max-width: 160px; margin-right: 2px; }
 /* 手机上标题栏是下拉的面板、会折行：标签改回普通的圆角块 */
 .mobile #r-tabs { margin-bottom: 0; padding: 0; gap: 2px; }

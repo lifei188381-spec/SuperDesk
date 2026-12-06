@@ -6,7 +6,7 @@ use screencapturekit::cm::CMTime as SckTime;
 use screencapturekit::prelude::*;
 use std::collections::VecDeque;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -162,6 +162,8 @@ impl Drop for RetainedBuffer {
 struct Output {
     queue: Mutex<VecDeque<Encoded>>,
     cv: Condvar,
+    /// 送进编码器、还没编完的帧数（见 `MAX_INFLIGHT`）
+    inflight: Arc<AtomicU32>,
     /// 编出来的是 H.265（参数集要按 HEVC 的取法：VPS/SPS/PPS）
     hevc: bool,
 }
@@ -185,7 +187,14 @@ struct Encoder {
     /// 编码会话已失效（流水线在释放）。采集回调线程可能晚一步还送帧进来，拿着编码锁看到它就直接丢帧，
     /// 不再碰已经失效、释放掉的会话
     dead: AtomicBool,
+    /// 和 Output 里的是同一个计数
+    inflight: Arc<AtomicU32>,
 }
+
+/// 编码器里最多同时压着几帧。编码器跟不上（120 帧、4K、或者别的程序也在用硬件编码器）时，
+/// 再送的帧会在编码器里排队，延迟一路涨上去（实测排到 80 多毫秒）。超过这个数，新画面先扣着（只留最新一幅），
+/// 等前面的编完再送：帧率降下来，但延迟不涨
+const MAX_INFLIGHT: u32 = 2;
 unsafe impl Send for Encoder {}
 unsafe impl Sync for Encoder {}
 
@@ -195,11 +204,17 @@ impl Encoder {
         if self.dead.load(Ordering::Relaxed) {
             return;
         }
+        let busy = self.inflight.load(Ordering::Relaxed) >= MAX_INFLIGHT;
+        // 拿旧画面重编（补清晰、静止时重发）可有可无：编码器忙就不编
+        if busy && !keep {
+            return;
+        }
         if keep {
-            // 限帧率：离上一帧新画面太近就先不编，只记下这幅画面，到点由 next() 补编（画面停下来时也不会丢掉最后一幅）
+            // 限帧率：离上一帧新画面太近就先不编，只记下这幅画面，到点由 next() 补编（画面停下来时也不会丢掉最后一幅）。
+            // 编码器里已经压着好几帧（跟不上）时也一样先扣着，编完一帧由 next() 补上
             let gap = self.min_gap_us.load(Ordering::Relaxed);
             let mut lf = self.last_fresh.lock().unwrap();
-            if gap > 0 && (lf.elapsed().as_micros() as u64) < gap {
+            if busy || (gap > 0 && (lf.elapsed().as_micros() as u64) < gap) {
                 unsafe { CFRetain(buffer as CFTypeRef) };
                 *self.last_buffer.lock().unwrap() = Some(RetainedBuffer(buffer));
                 self.held.store(true, Ordering::Relaxed);
@@ -217,6 +232,7 @@ impl Encoder {
         } else {
             None
         };
+        self.inflight.fetch_add(1, Ordering::Relaxed);
         let status = unsafe {
             VTCompressionSessionEncodeFrame(
                 self.session,
@@ -230,6 +246,7 @@ impl Encoder {
         };
         if status != 0 {
             log::warn!("VideoToolbox 编码失败：{status}");
+            dec_inflight(&self.inflight);
         }
         *self.last_encode.lock().unwrap() = Instant::now();
         if keep {
@@ -270,11 +287,18 @@ impl Encoder {
 }
 
 /// VideoToolbox 编码完成回调：AVCC（4 字节长度前缀）转 Annex-B，关键帧前补 SPS/PPS
+fn dec_inflight(n: &AtomicU32) {
+    let _ = n.try_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_sub(1));
+}
+
 extern "C" fn on_encoded(refcon: *mut c_void, _src: *mut c_void, status: OSStatus, _flags: u32, sbuf: CFTypeRef) {
+    let out = unsafe { &*(refcon as *const Output) };
+    // 编完一帧（成功、出错、被编码器丢掉都算）：腾出一个位置，叫醒 next() 把扣着的新画面送进来
+    dec_inflight(&out.inflight);
     if status != 0 || sbuf.is_null() {
+        out.cv.notify_all();
         return;
     }
-    let out = unsafe { &*(refcon as *const Output) };
     unsafe {
         let mut key = true;
         let atts = CMSampleBufferGetSampleAttachmentsArray(sbuf, 0);
@@ -409,6 +433,7 @@ impl VtPipeline {
             last_fresh: Mutex::new(Instant::now() - Duration::from_secs(1)),
             held: AtomicBool::new(false),
             dead: AtomicBool::new(false),
+            inflight: unsafe { (*out).inflight.clone() },
         });
 
         let synth_stop = Arc::new(AtomicBool::new(false));
@@ -564,7 +589,9 @@ impl Pipeline for VtPipeline {
         if q.is_empty() {
             let mut wait = timeout.min(idle_wait);
             if self.enc.held.load(Ordering::Relaxed) {
-                wait = wait.min(gap.saturating_sub(self.enc.last_fresh.lock().unwrap().elapsed()).max(Duration::from_millis(1)));
+                // 因编码器忙扣着的：编完一帧回调会叫醒这里，不用 1 毫秒一轮地空转
+                let floor = if self.enc.inflight.load(Ordering::Relaxed) >= MAX_INFLIGHT { Duration::from_millis(8) } else { Duration::from_millis(1) };
+                wait = wait.min(gap.saturating_sub(self.enc.last_fresh.lock().unwrap().elapsed()).max(floor));
             }
             q = out.cv.wait_timeout(q, wait).unwrap().0;
         }

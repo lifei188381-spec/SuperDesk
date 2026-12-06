@@ -1031,6 +1031,15 @@ async fn auth_set(op: String, value: String) -> R<()> {
     .await
     .map_err(es)?
 }
+/// 短码配对（pair.rs）：生成新的配对码（旧的作废）/ 读现在有效的那个（没有是 null）
+#[tauri::command]
+fn pair_code_new() -> R<Value> {
+    crate::pair::new_code_at(&config::effective_path())
+}
+#[tauri::command]
+fn pair_code_status() -> Value {
+    crate::pair::status_at(&config::effective_path())
+}
 /// 忘掉钉住的这台设备的身份公钥（对方重装 / 重置后，核对过新指纹再点）
 #[tauri::command]
 fn ident_forget(id: String) {
@@ -1208,7 +1217,7 @@ pub fn run() -> anyhow::Result<()> {
         })
         .invoke_handler(tauri::generate_handler![
             get_state, open_console, open_browser, latest_version, save_settings, install_agent, uninstall_agent, open_perm, net_diagnose, tunnel_state, tunnel_login, tunnel_logout, tunnel_add, tunnel_remove, open_remote, book_set, book_remove, tunnel_register, set_access, refresh_code, net_quick, set_tunnel_policy, server_call, restart_if_updated, tunnel_rename, embed_params, set_control, tunnel_open, wall_get, plugins_list, plugin_install, plugin_remove, plugin_open,
-            ident_forget, auth_state, auth_set, open_files, ft_state, ft_ls, ft_mkdir, ft_send, ft_cancel, ft_pause, ft_clear, ft_test_report, ft_places,
+            ident_forget, auth_state, auth_set, pair_code_new, pair_code_status, open_files, ft_state, ft_ls, ft_mkdir, ft_send, ft_cancel, ft_pause, ft_clear, ft_test_report, ft_places,
             open_term, term_state, term_send, term_input, term_clip, term_test_report, set_term_policy, set_lock_policy, tunnels_in, set_privacy_policy, set_host_option, display_guard, set_privacy_look, privacy_preview, set_ui_theme
         ])
         .setup(|app| {

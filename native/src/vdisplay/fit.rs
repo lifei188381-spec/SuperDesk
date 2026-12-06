@@ -71,12 +71,14 @@ impl FitReq {
     }
 }
 
-/// 算出来的目标：像素宽高，以及虚拟屏要不要开 HiDPI（只有 macOS 用得上）
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// 算出来的目标：像素宽高，以及虚拟屏要不要开 HiDPI（macOS 是 2 倍模式；Windows 是把虚拟屏缩放调高）
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct Target {
     pub w: u32,
     pub h: u32,
     pub hidpi: bool,
+    /// Windows 虚拟屏的缩放（%）：0 表示 HiDPI 时按 200%。按设备原生像素建屏时用（见 `native_scaled`）
+    pub scale: u32,
 }
 
 fn align8(v: f64) -> u32 {
@@ -102,7 +104,38 @@ pub fn device_target(req: &FitReq) -> Target {
     let r4 = |v: f64| ((v / 4.0).round().max(1.0) as u32) * 4;
     let (ls, ll) = (r4(short * k), r4(long * k));
     let (lw, lh) = if portrait { (ls, ll) } else { (ll, ls) };
-    Target { w: lw * 2, h: lh * 2, hidpi: true }
+    Target { w: lw * 2, h: lh * 2, hidpi: true, scale: 0 }
+}
+
+/// Windows 上给手机 / 平板 / 高分屏副屏按设备的原生像素建屏：`device_target` 定的是“逻辑尺寸”（字和界面多大，2 倍像素），
+/// 这里把像素换成设备屏幕真实的像素（视口 × 设备像素比），缩放比例 = 原生像素 ÷ 逻辑尺寸，界面大小不变、清楚得多。
+/// 例：3200×2136 的平板（视口 1293×863、像素比 2.475）以前建 2088×1392 / 200%，现在建 3200×2136 / 约 300%。
+/// macOS 的 HiDPI 只有 2 倍，用不上这个。原生像素不比 2 倍目标多、或者算出来的缩放不到 150% 时照旧
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn native_scaled(req: &FitReq, t: Target) -> Target {
+    if !t.hidpi || req.dpr < 1.5 {
+        return t;
+    }
+    let (mut w, mut h) = (req.w.max(1.0) * req.dpr, req.h.max(1.0) * req.dpr);
+    // 方向跟着 device_target 定下的走
+    if (t.h > t.w) != (h > w) {
+        std::mem::swap(&mut w, &mut h);
+    }
+    let portrait = h > w;
+    let (long, short) = if portrait { (h, w) } else { (w, h) };
+    let down = (MAX_LONG as f64 / long).min(MAX_SHORT as f64 / short).min(1.0);
+    let even = |v: f64| (v.round() as u32) & !1;
+    let (l, s) = (even(long * down), even(short * down));
+    let (nw, nh) = if portrait { (s, l) } else { (l, s) };
+    if nw <= t.w {
+        return t;
+    }
+    // 逻辑宽 = t.w / 2
+    let scale = (nw as f64 / (t.w as f64 / 2.0) * 100.0).round() as u32;
+    if scale < 150 {
+        return t;
+    }
+    Target { w: nw, h: nh, hidpi: true, scale }
 }
 
 /// 手机落到不做 HiDPI 的系统（Windows）的虚拟屏：不用 2 倍像素，按 1 倍给一块小屏，字在手机上才看得清。
@@ -118,7 +151,7 @@ pub fn phone_1x_target(req: &FitReq) -> Target {
         let th = (600.0 * k).min(MAX_SHORT as f64);
         ((th * w / h).min(MAX_LONG as f64), th)
     };
-    Target { w: align8(tw).max(MIN_LONG), h: align8(th).max(MIN_SHORT), hidpi: false }
+    Target { w: align8(tw).max(MIN_LONG), h: align8(th).max(MIN_SHORT), hidpi: false, scale: 0 }
 }
 
 /// 无线副屏落到不做 2 倍高清的系统（Windows）：按副屏页面的 CSS 尺寸 1:1 给像素，
@@ -141,7 +174,7 @@ pub fn extend_1x_target(req: &FitReq) -> Target {
     let even = |v: f64| (v.round() as u32) & !1;
     let (l, s) = (even(long).max(MIN_LONG), even(short).max(MIN_SHORT));
     let (w, h) = if portrait { (s, l) } else { (l, s) };
-    Target { w, h, hidpi: false }
+    Target { w, h, hidpi: false, scale: 0 }
 }
 
 /// 手机 / 平板只能落到物理显示器（没有虚拟屏可用、用户同意改对方分辨率）时怎么挑：
@@ -220,7 +253,7 @@ pub fn target_on(req: &FitReq, hidpi_ok: bool) -> Target {
     let (w, h) = if portrait { (s, l) } else { (l, s) };
     // HiDPI：控制端是高分屏、而且按一半算出来的“点”尺寸还够用时才开，这样远端的字和控制端看起来一样大
     let hidpi = req.dpr >= 1.5 && s / 2 >= 540 && l / 2 >= 800;
-    Target { w, h, hidpi }
+    Target { w, h, hidpi, scale: 0 }
 }
 
 /// 两个分辨率差别小于 2%（宽、高都是）就当成一样，不折腾
@@ -342,9 +375,9 @@ mod tests {
     fn extend_on_windows_is_1x() {
         let r = |w: f64, h: f64, space: f64| FitReq { w, h, dpr: 2.0, mobile: false, portrait: h > w, follow: false, space, extend: true, pos: Pos::Right, align: 0.5, virt: false };
         // 笔记本浏览器全屏 1440×900（2 倍屏）：Windows 上就给 1440×900，不给 2880×1800
-        assert_eq!(target_on(&r(1440.0, 900.0, 1.0), false), Target { w: 1440, h: 900, hidpi: false });
+        assert_eq!(target_on(&r(1440.0, 900.0, 1.0), false), Target { w: 1440, h: 900, hidpi: false, scale: 0 });
         // iPad 横屏 1180×820：原样（偶数）
-        assert_eq!(target_on(&r(1180.0, 820.0, 1.0), false), Target { w: 1180, h: 820, hidpi: false });
+        assert_eq!(target_on(&r(1180.0, 820.0, 1.0), false), Target { w: 1180, h: 820, hidpi: false, scale: 0 });
         // 竖着的平板；奇数取偶
         let t = target_on(&r(821.0, 1181.0, 1.0), false);
         assert_eq!((t.w, t.h), (820, 1180));

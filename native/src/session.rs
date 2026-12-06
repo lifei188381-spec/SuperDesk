@@ -120,7 +120,8 @@ struct VideoCfg {
 
 impl VideoCfg {
     fn from_json(m: &Value) -> Self {
-        let fps = m["fps"].as_u64().unwrap_or(30).clamp(5, 60) as u32;
+        // 最高 120 帧：实际能到多少还看屏幕刷新率（见 displays::refresh_hz）和编码器跟不跟得上
+        let fps = m["fps"].as_u64().unwrap_or(30).clamp(5, 120) as u32;
         let kbps = m["kbps"].as_u64().unwrap_or(10_000).clamp(500, 80_000) as u32;
         let res = m["res"].as_u64().unwrap_or(1440) as u32;
         Self { fps, kbps, res }
@@ -507,7 +508,8 @@ async fn run_inner(
                     // 控制端身份 + 本机授权名单：不在名单里（锁定模式）或签名不对，告诉对方原因后结束
                     if let Err(why) = crate::identity::check_answer(sid, &d, &who_name, opts["_guest"] == true) {
                         diag.say("authz-deny", json!(why));
-                        let _ = out.send(json!({ "type": "signal", "sid": sid, "data": { "denied": why } }).to_string());
+                        // pair：被锁定模式拒在名单外，控制端可以改用配对码（pair.rs）
+                        let _ = out.send(json!({ "type": "signal", "sid": sid, "data": { "denied": why, "pair": why.starts_with(crate::authz::NOT_LISTED) } }).to_string());
                         break Err(anyhow!("{why}"));
                     }
                     let desc: RTCSessionDescription = serde_json::from_value(d["sdp"].clone())?;
@@ -638,6 +640,8 @@ struct Live {
     loss_permille: AtomicU32,
     /// 当前实际限到的帧率（给监测卡片看）
     fps_cap: AtomicU32,
+    /// 正在采的屏幕的刷新率（Hz，0 = 不知道）：屏幕采集每秒最多出这么多帧
+    screen_hz: AtomicU32,
     /// 自动码率算出来的当前目标（kbps）
     target: AtomicU32,
     /// 累计发出的帧数、字节数、取帧加编码的耗时（微秒）
@@ -660,6 +664,7 @@ impl Default for Live {
             rtt_ms: AtomicU32::new(0),
             loss_permille: AtomicU32::new(0),
             fps_cap: AtomicU32::new(0),
+            screen_hz: AtomicU32::new(0),
             target: AtomicU32::new(0),
             frames: AtomicU32::new(0),
             bytes: AtomicU64::new(0),
@@ -770,6 +775,7 @@ async fn rate_control(
                 "fec": live.fec.pct.load(Ordering::Relaxed),
                 "fecPkts": live.fec.sent.load(Ordering::Relaxed),
                 "fpsCap": live.fps_cap.load(Ordering::Relaxed),
+                "hz": live.screen_hz.load(Ordering::Relaxed),
                 "err": *live.error.lock().unwrap(),
                 "pipe": *live.pipeline.lock().unwrap(),
                 "ver": crate::update::VERSION,
@@ -954,6 +960,22 @@ async fn input_loop(
                     }
                     "sec" => {
                         let _ = dc.send_text(&security_state(None, who.guest).to_string()).await;
+                    }
+                    // 已授权的控制端替新控制端要一个配对码（pair.rs）。走的是端到端加密的数据通道，服务器看不到码。
+                    // 凭验证码来的访客、只观看的会话不给
+                    "pair-code" => {
+                        let r = if who.guest || who.view {
+                            json!({ "t": "pair-code", "error": "只有已授权的控制端才能生成配对码" })
+                        } else {
+                            match tokio::task::spawn_blocking(|| crate::pair::new_code_at(&crate::config::path())).await.unwrap_or_else(|e| Err(e.to_string())) {
+                                Ok(c) => {
+                                    who.audit(&sid, "pair-code", "控制端生成了配对码");
+                                    json!({ "t": "pair-code", "code": c["code"], "exp": c["exp"] })
+                                }
+                                Err(e) => json!({ "t": "pair-code", "error": e }),
+                            }
+                        };
+                        let _ = dc.send_text(&r.to_string()).await;
                     }
                     // 页面要关键帧（H.265 装 H.264 外壳时，页面自己解码，丢帧 / 解码出错由它经这里要）
                     "kf" => key_req.store(true, Ordering::Relaxed),
@@ -1284,6 +1306,12 @@ fn video_thread(
         key_req.store(true, Ordering::Relaxed);
         live.hardware.store(pipe.hardware(), Ordering::Relaxed);
         *live.pipeline.lock().unwrap() = format!("{w}x{h} {}", if pipe.hardware() { "硬件编码" } else { "软件编码" });
+        // 屏幕刷新率：控制端要的帧率比它高时，多出来的部分采不到（控制端据此提示“屏幕 60Hz”，而不是笼统的“限 60 帧”）
+        let hz = crate::displays::refresh_hz(&crate::displays::capture_target());
+        live.screen_hz.store(hz, Ordering::Relaxed);
+        if hz > 0 && hz < cfg.fps {
+            log::info!("屏幕刷新率 {hz}Hz，低于要的 {} 帧：最多只能采到 {hz} 帧", cfg.fps);
+        }
         // 第一帧之前不推进时钟
         let mut first = true;
         let mut last_sent = Instant::now();
@@ -1541,6 +1569,8 @@ fn security_state(error: Option<String>, guest: bool) -> Value {
         "privacyAuto": c.privacy_auto,
         "privacyText": c.privacy_text,
         "canSet": !guest,
+        // 能替新控制端生成配对码（pair.rs）
+        "pair": !guest,
         "privacyImage": crate::overlay::privacy_image().is_some(),
     });
     if let Some(e) = error {

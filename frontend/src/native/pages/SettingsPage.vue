@@ -1,6 +1,6 @@
 <script setup>
 // 设置：本机、来访验证、远程功能（隐私屏 / 终端 / 隧道的开关）、隐私屏样式、安全、外观、内网安装、插件、登录密码
-import { ref, computed, watch, onMounted } from 'vue';
+import { ref, computed, watch, onMounted, onUnmounted } from 'vue';
 import { NCard, NButton, NInput, NRadioGroup, NRadio, NTag, NSwitch, NSelect } from 'naive-ui';
 import { st, loggedIn, invoke, call, refresh, syncPlugins } from '../store';
 import { toast, themeState, setTheme } from '@/common/theme';
@@ -93,6 +93,17 @@ async function azSet(op, value, okText) {
 }
 const azWhen = (t) => (t ? new Date(t * 1000).toLocaleString() : '—');
 azLoad();
+// 配对码（native/src/pair.rs）：新控制端凭它加进名单，不用在这里核对指纹。有码时每 3 秒刷一次，配对成功后名单里马上能看到
+const pc = ref(null);
+async function pcLoad() { try { pc.value = await invoke('pair_code_status'); } catch {} }
+async function pcNew() {
+  azMsg.value = Msg();
+  try { pc.value = await invoke('pair_code_new'); } catch (e) { azMsg.value = Msg(String(e)); }
+}
+const pcTime = (t) => new Date(t * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+pcLoad();
+const pcTimer = setInterval(() => { if (pc.value) { pcLoad(); azLoad(); } }, 3000);
+onUnmounted(() => clearInterval(pcTimer));
 async function setOpt(name, on) {
   lkMsg.value = Msg();
   try { await invoke('set_host_option', { name, on }); lkMsg.value = Msg('已保存', true); } catch (e) { lkMsg.value = Msg(String(e)); }
@@ -191,11 +202,15 @@ const copyLan = () => s.value.lanGet && navigator.clipboard.writeText(s.value.la
 
     <n-card title="已授权的控制端">
       <div class="sw"><span class="grow"><b>只允许已授权的控制端</b><small>关着时，同账号的控制端第一次连上来会自动记进下面的名单；打开后只认名单里的，新的控制端要在这里点“允许”。凭验证码 / 访问密码来访的不受影响</small></span><n-switch :value="!!az.locked" @update:value="(v) => azSet('mode', v ? 'locked' : 'auto')" /></div>
+      <div class="sw"><span class="grow"><b>配对码<span v-if="pc" class="sel-text" style="margin-left:10px;font-size:20px;letter-spacing:3px">{{ pc.code.slice(0, 3) }} {{ pc.code.slice(3) }}</span></b>
+        <small v-if="pc">在新的浏览器或手机上连这台设备时输入；{{ pcTime(pc.exp) }} 前有效，只能用一次</small>
+        <small v-else>人不在这台电脑前也能加新的控制端：在这里或已授权的控制端（远控的安全面板）生成，对方连接时输入。配对码不经过服务器</small></span>
+        <n-button size="small" @click="pcNew">{{ pc ? '换一个' : '生成' }}</n-button></div>
       <div v-if="az.pending.length" class="muted" style="margin-top:10px">待允许（先在对方那边核对指纹一致再点）</div>
       <div v-for="c in az.pending" :key="c.pub" class="sw"><span class="grow"><b class="sel-text">{{ c.fp }}</b><small>{{ c.name || '未知' }} · {{ azWhen(c.at) }} 来过</small></span>
         <n-button size="small" type="primary" @click="azSet('allow', c.pub, '已允许')">允许</n-button><n-button size="small" quaternary @click="azSet('remove', c.pub, '已忽略')">忽略</n-button></div>
       <div class="muted" style="margin-top:10px">{{ az.controllers.length ? '已授权' : '名单还是空的：有控制端连上来后会出现在这里' }}</div>
-      <div v-for="c in az.controllers" :key="c.pub" class="sw"><span class="grow"><b class="sel-text">{{ c.fp }}</b><small>{{ c.name || '未知' }} · {{ c.via === 'manual' ? '手动允许' : '自动记入' }} · 上次 {{ azWhen(c.last) }}</small></span>
+      <div v-for="c in az.controllers" :key="c.pub" class="sw"><span class="grow"><b class="sel-text">{{ c.fp }}</b><small>{{ c.name || '未知' }} · {{ c.via === 'manual' ? '手动允许' : c.via === 'pair' ? '配对码加入' : '自动记入' }} · 上次 {{ azWhen(c.last) }}</small></span>
         <n-button size="small" quaternary @click="azSet('remove', c.pub, '已移除')">移除</n-button></div>
       <p class="err" :class="{ 'ok-msg': azMsg.ok }">{{ azMsg.text }}</p>
     </n-card>

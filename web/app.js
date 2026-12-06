@@ -453,6 +453,9 @@ function connectSignal() {
         return;
       }
       renderDevices(m.list);
+    } else if (m.type === 'pair') {
+      // 短码配对的应答（经服务器转自设备，见 pairAsk）
+      if (pairWait && m.data && m.data.sid === pairWait.sid) pairWait.ok(m.data);
     } else if (m.type === 'reply') {
       const p = sigPending.get(m.rid);
       if (p) { sigPending.delete(m.rid); m.ok ? p.ok(m.data) : p.fail(new Error(m.error || '失败')); }
@@ -482,6 +485,66 @@ function connectSignal() {
 const sigSend = (o) => sig && sig.readyState === 1 && sig.send(JSON.stringify(o));
 // 带回执的请求（服务器按 rid 回 reply）
 const sigPending = new Map();
+// 短码配对（web/pair.js，协议第 3.4 节）：一问一答经服务器转给设备，按这一轮的编号认应答
+let pairWait = null;
+const pairAsk = (device, data) => new Promise((ok, fail) => {
+  if (!sig || sig.readyState !== 1) return fail(new Error('没连上服务器'));
+  const t = setTimeout(() => { if (pairWait && pairWait.sid === data.sid) { pairWait = null; fail(new Error('设备没有回应')); } }, 15000);
+  pairWait = { sid: data.sid, ok: (d) => { clearTimeout(t); pairWait = null; ok(d); } };
+  sigSend({ type: 'pair', device, data });
+});
+// 问配对码的小窗（不用 prompt：有的内核不支持，调用直接抛错）。取消返回 null
+function askPairCode(why) {
+  if (!document.getElementById('pair-ask-css')) {
+    const css = document.createElement('style');
+    css.id = 'pair-ask-css';
+    css.textContent = `
+#pair-ask { position: fixed; inset: 0; z-index: 9000; display: flex; align-items: center; justify-content: center; background: rgba(0,0,0,.55); padding: 16px; }
+#pair-ask form { width: min(420px, 100%); background: #1b2028; color: #e6e9ee; border: 1px solid #2a313b; border-radius: 12px; padding: 18px 18px 14px; box-shadow: 0 12px 40px rgba(0,0,0,.5); font-size: 13.5px; }
+#pair-ask h3 { margin: 0 0 8px; font-size: 16px; }
+#pair-ask .why { margin: 0 0 12px; color: #aab1bb; line-height: 1.5; }
+#pair-ask input { width: 100%; box-sizing: border-box; height: 44px; font-size: 24px; letter-spacing: 6px; text-align: center; background: #0f1318; color: #fff; border: 1px solid #39414d; border-radius: 8px; font-variant-numeric: tabular-nums; }
+#pair-ask input.bad { border-color: #e5484d; }
+#pair-ask .hint { margin: 8px 0 14px; color: #8b929c; font-size: 12px; line-height: 1.5; }
+#pair-ask .row { display: flex; gap: 8px; justify-content: flex-end; }
+#pair-ask button { height: 32px; padding: 0 14px; border-radius: 8px; border: 1px solid #39414d; background: transparent; color: #e6e9ee; cursor: pointer; width: auto; margin: 0; }
+#pair-ask button[type=submit] { background: #c8102e; border-color: #c8102e; color: #fff; }`;
+    document.head.append(css);
+  }
+  return new Promise((done) => {
+    const box = document.createElement('div');
+    box.id = 'pair-ask';
+    box.innerHTML = '<form><h3>用配对码加入授权名单</h3><p class="why"></p><input inputmode="numeric" autocomplete="one-time-code" maxlength="7" placeholder="6 位数字" aria-label="配对码">'
+      + '<p class="hint">配对码在那台设备的“设置 → 已授权的控制端”里生成，或者由已授权的控制端在远控的安全面板里生成；10 分钟内有效，只能用一次。配对码不经过服务器。</p>'
+      + '<div class="row"><button type="button">取消</button><button type="submit">配对并连接</button></div></form>';
+    box.querySelector('.why').textContent = why;
+    const form = box.querySelector('form'), input = box.querySelector('input');
+    const end = (v) => { box.remove(); done(v); };
+    form.onsubmit = (e) => {
+      e.preventDefault();
+      const c = SDPAIR.normCode(input.value);
+      if (c.length !== 6) { input.classList.add('bad'); input.focus(); return; }
+      end(c);
+    };
+    box.querySelector('button[type=button]').onclick = () => end(null);
+    // 远控舞台在窗口上监听键盘：这里的按键不往外传
+    box.addEventListener('keydown', (e) => { e.stopPropagation(); if (e.key === 'Escape') end(null); });
+    box.addEventListener('keyup', (e) => e.stopPropagation());
+    document.body.append(box);
+    setTimeout(() => input.focus(), 0);
+  });
+}
+// 凭配对码把本控制端加进设备的授权名单；成功后把配对中确认过的设备公钥钉住（比第一次见就信更可靠）
+async function pairDevice(device, code) {
+  const ctl = window.SDID && (await SDID.myPub());
+  if (!ctl || !window.SDPAIR) throw new Error('这个浏览器不支持配对（太旧）');
+  const b = await SDPAIR.begin(device, code, ctl);
+  const a = await SDPAIR.answer(b.st, await pairAsk(device, b.msg));
+  const fin = await pairAsk(device, a.msg);
+  if (fin.err || !fin.ok) throw new Error(fin.err || '配对没有完成');
+  SDID.pin(device, a.dev);
+  tele('log', 'pair.ok', { device, fp: String(fin.fp || '') });
+}
 const sigCall = (o) => new Promise((ok, fail) => {
   if (!sig || sig.readyState !== 1) return fail(new Error('没有连上服务器'));
   const rid = Math.random().toString(36).slice(2);
@@ -688,6 +751,26 @@ const remote = (() => {
   function reconnect(text, delay, kind) {
     if (!lastDev || !sid) return;
     pendingReconnect = { d: lastDev, m: mode, text, delay, kind: kind || 'manual' };
+    close();
+  }
+  // 先结束这次被拒的会话（之后对方发来的“结束”就对不上了，不会把页面带走），原地问配对码、配对，成功了重新发起；
+  // 不配或失败按普通的“被拒”收尾
+  function pairThenReconnect(why) {
+    const dev = lastDev, m0 = mode;
+    const fail = (t) => { setMsg(''); if (EMBED) embedMsg(t, true); else close(t, undefined, 'denied'); };
+    pendingReconnect = { d: dev, m: m0, text: '这台设备要先配对', kind: 'pair', run: async () => {
+      const code = await askPairCode(why);
+      if (!code) return fail(why);
+      setMsg('正在配对…');
+      try {
+        await pairDevice(dev.id, code);
+        setMsg('配对成功，正在重新连接…');
+        setTimeout(() => request(dev, m0), 300);
+      } catch (e) {
+        tele('log', 'pair.fail', { device: dev.id, err: String(e.message || e).slice(0, 200) }, 'warn');
+        fail('配对失败：' + (e.message || e));
+      }
+    } };
     close();
   }
   // 对方那边结束了会话：连上过的就自动重连（最多连续 3 次）。Windows 上解锁、登录会换到另一个用户会话，
@@ -916,7 +999,12 @@ const remote = (() => {
     const d = m.data;
     try {
       // 对方核对验证码 / 访问密码没通过
-      if (d.denied) { diag('denied', d.denied); return close(String(d.denied), undefined, 'denied'); }
+      if (d.denied) {
+        diag('denied', d.denied);
+        // 锁定模式拒在名单外：问配对码，当场配对再连（预览、无线副屏不问）
+        if (d.pair && window.SDPAIR && lastDev && !PREVIEW && !EXTEND) return pairThenReconnect(String(d.denied));
+        return close(String(d.denied), undefined, 'denied');
+      }
       if (d.sdp) {
         diag('rsdp', d.sdp.type);
         // 设备身份：验对方给这份 offer 里证书指纹的签名，公钥和上次钉住的不一样就拦下（identity.js）
@@ -954,6 +1042,57 @@ const remote = (() => {
     }
   }
 
+  // 虚拟屏分辨率菜单：点虚拟屏标签上的分辨率弹出来，选一个发 res（被控端落到虚拟屏上，物理屏不动）。
+  // 没接显示器的机器上选过的就是它以后的分辨率；有物理屏时虚拟屏随会话收掉
+  const RES_LIST = [
+    ['16:9', [[1280, 720], [1366, 768], [1600, 900], [1920, 1080], [2560, 1440], [3840, 2160]]],
+    ['16:10', [[1280, 800], [1440, 900], [1680, 1050], [1920, 1200], [2560, 1600]]],
+    ['竖屏', [[1080, 1920], [1200, 1920], [1440, 2560]]],
+  ];
+  function resMenu(btn, d) {
+    let pop = $('#r-res-pop');
+    if (!pop) {
+      pop = document.createElement('div');
+      pop.id = 'r-res-pop';
+      pop.className = 'tb-pop res-pop';
+      pop.hidden = true;
+      pop.onclick = (e) => e.stopPropagation();
+      $('#r-scr').append(pop);
+      document.addEventListener('click', () => { pop.hidden = true; });
+    }
+    if (!pop.hidden && pop.dataset.id === String(d.id)) { pop.hidden = true; return; }
+    $('#r-pop').hidden = true; $('#r-set-pop').hidden = true; $('#r-clip-pop').hidden = true;
+    pop.dataset.id = d.id;
+    pop.textContent = '';
+    const cap = (t) => { const c = document.createElement('div'); c.className = 'cap'; c.textContent = t; pop.append(c); };
+    const item = (w, h, note) => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      if (d.w === w && d.h === h) b.className = 'on';
+      b.innerHTML = `<span>${w} × ${h}</span>`;
+      if (note) { const k = document.createElement('span'); k.className = 'k'; k.textContent = note; b.append(k); }
+      b.onclick = () => {
+        pop.hidden = true;
+        if (d.w === w && d.h === h) return;
+        tele('log', 'vd.res', { w, h, from: [d.w, d.h] });
+        send({ t: 'res', w, h });
+        toast(`虚拟屏改成 ${w}×${h}…`);
+      };
+      pop.append(b);
+    };
+    // 和本窗口一样大（1 倍：远端的字和本机差不多大），取 8 的倍数
+    const st = $('#stage').getBoundingClientRect();
+    const fw = Math.min(3840, Math.round(st.width / 8) * 8), fh = Math.min(2160, Math.round(st.height / 8) * 8);
+    cap('虚拟屏分辨率');
+    if (fw >= 640 && fh >= 480) item(fw, fh, '和本窗口一样');
+    for (const [g, list] of RES_LIST) { cap(g); for (const [w, h] of list) item(w, h); }
+    // 摆在标签下面，靠左对齐；放不下就往左挪
+    const box = $('#r-scr').getBoundingClientRect(), r = btn.getBoundingClientRect();
+    pop.hidden = false;
+    const left = Math.max(0, Math.min(r.left - box.left, innerWidth - box.left - pop.offsetWidth - 8));
+    pop.style.left = left + 'px';
+  }
+
   function onHostMsg(m) {
     if (m.t === 'info') {
       const sel = $('#r-display');
@@ -982,9 +1121,12 @@ const remote = (() => {
         x.onclick = (e) => { e.stopPropagation(); vdFit.vdClose(); };
         return x;
       };
+      // 虚拟屏（这个会话的那块；没接显示器的机器上虚拟屏就是唯一的屏，也算）：标签上的分辨率能点，直接选一个改（见 resMenu）
+      const soleVd = vd.on && !vd.phys && m.displays.length === 1;
+      const resOk = !VIEW && !EXTEND && !!window.vdFit && !vdFit.phone && !!vd.ok;
       // 标签页标题：屏幕名称 + 分辨率（名称是被控端给的显示器型号 / “内建显示器”之类，没有就按序号叫）
       // 内容包一层 .in：地方不够时标签可以压窄（先缩分辨率、再缩名称），× 照旧露在外面
-      const tabTitle = (b, name, res) => {
+      const tabTitle = (b, name, res, d) => {
         const box = document.createElement('span');
         box.className = 'in';
         box.innerHTML = '<svg class="ic" viewBox="0 0 16 16"><rect x="1.75" y="2.5" width="12.5" height="8.5" rx="1.3"/><path d="M5.5 13.75h5M8 11v2.75"/></svg>';
@@ -996,6 +1138,11 @@ const remote = (() => {
           const r = document.createElement('span');
           r.className = 'res';
           r.textContent = res;
+          if (d) {
+            r.classList.add('pick');
+            r.title = '改虚拟屏的分辨率';
+            r.onclick = (e) => { e.stopPropagation(); resMenu(b, d); };
+          }
           box.append(r);
         }
         b.append(box);
@@ -1003,7 +1150,8 @@ const remote = (() => {
       m.displays.forEach((d, i) => {
         const b = document.createElement('button');
         b.type = 'button';
-        tabTitle(b, d.dedi ? '虚拟屏' : d.name || (d.primary ? '主屏' : `屏幕 ${i + 1}`), d.w && d.h ? `${d.w}×${d.h}` : '');
+        const isVd = d.dedi || soleVd;
+        tabTitle(b, isVd ? '虚拟屏' : d.name || (d.primary ? '主屏' : `屏幕 ${i + 1}`), d.w && d.h ? `${d.w}×${d.h}` : '', isVd && resOk ? d : null);
         b.title = label(d, i) + (d.name ? '（' + d.name + '）' : '');
         if (d.id === m.cur) b.className = 'on';
         b.onclick = () => { if (d.id !== m.cur) send({ t: 'disp', id: d.id }); };
@@ -1133,7 +1281,9 @@ const remote = (() => {
       if (['retry', 'relay', 'peer', 'h265', 'relay-revert', 'peer-end', 'sig-lost', 'failed', 'closed'].includes(why)) tele('incident', 'sess.' + why, { msg: reason || (pendingReconnect && pendingReconnect.text) || why, device: lastDev && lastDev.id });
       tele('session', null);
     }
-    sendThumb();
+    // 缩略图是给设备卡片用的：马上要原地重连就不截。截图要从显卡读回画面，显卡解码卡死时（H.265 退回 H.264 那种）
+    // 会把页面卡住十来秒，“结束”都发不出去
+    if (!pendingReconnect) sendThumb();
     if (sid) sigSend({ type: 'end', sid });
     clearInterval(statTimer);
     if (extPtr) extPtr.hidden = true;
@@ -1167,7 +1317,7 @@ const remote = (() => {
       pendingReconnect = null;
       show('remote');
       setMsg(p.text || '正在重新连接…');
-      setTimeout(() => request(p.d, p.m), p.delay || 700);
+      if (p.run) p.run(); else setTimeout(() => request(p.d, p.m), p.delay || 700);
       return;
     }
     if (EMBED) return embedMsg(reason || '已断开', true);
@@ -1277,7 +1427,16 @@ const remote = (() => {
     const codec = [];
     if (hs) {
       codec.push(['编解码器', `${hs.hw ? '硬编' : '软编'}${hwDec == null ? '' : hwDec ? '/硬解' : '/软解'}`]);
-      if (hs.codec) codec.push(['编码格式', hs.codec + (hs.fpsCap && hs.fpsCap < +$('#r-fps').value ? `（限 ${hs.fpsCap} 帧）` : '')]);
+      if (hs.codec) {
+        // 帧率到不了所选的：说清楚是谁限住的——屏幕刷新率（hz，0.12.78 起的被控端才报），还是码率低 / 丢包重时被控端主动降的
+        const want = +$('#r-fps').value, hz = +hs.hz || 0, cap = +hs.fpsCap || 0;
+        let why = '';
+        if (hz && hz < want && (!cap || hz <= cap)) why = `（屏幕 ${hz}Hz，最多 ${hz} 帧）`;
+        // 老版本被控端最高只给 60 帧（也不报 hz）
+        else if (hs.hz === undefined && cap === 60 && want > 60) why = '（被控端版本最高 60 帧，升级后可到 120）';
+        else if (cap && cap < want) why = `（码率还低，限 ${cap} 帧）`;
+        codec.push(['编码格式', hs.codec + why]);
+      }
       if (hs.fec) codec.push(['纠错', `${hs.fec}%${extra.fecFix ? `，补回 ${extra.fecFix} 包` : ''}`]);
     } else if (extra.codec) codec.push(['编码格式', extra.codec.replace(/^H26/, 'H.26')]);
     curRelay = relay;

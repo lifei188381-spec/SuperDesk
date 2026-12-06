@@ -179,13 +179,26 @@
       v.srcObject = new G.MediaStream([gen].concat(old ? old.getAudioTracks() : []));
       v.play().catch(function () {});
       o.log('wc.active', {});
-      // 一直有数据进来、却超过 5 秒解不出一帧：退回 H.264
+      // 一直有数据进来、却超过 5 秒解不出一帧：先扔掉这个解码器、换个新的再要关键帧（显卡解码器卡死时，
+      // 比如 Edge 内核在窗口缩放时显卡进程卡住、被它自己重启，旧的解码器不会再出帧，新建的能接着解）。
+      // 一分钟里换过两次还是不行，才退回 H.264
       stallTimer = setInterval(function () {
         var now = Date.now();
-        if (lastIn && now - lastIn < 2000 && now - Math.max(lastOut, activeAt) > 5000) fail('stall');
+        if (!(lastIn && now - lastIn < 2000 && now - Math.max(lastOut, activeAt, recoverAt) > 5000)) return;
+        recovers = recovers.filter(function (t) { return now - t < 60000; });
+        if (recovers.length >= 2) return fail('stall');
+        recovers.push(now);
+        recoverAt = now;
+        o.log('wc.recover', { decoded: st.decoded, n: recovers.length });
+        try { if (dec && dec.state !== 'closed') dec.close(); } catch (e) {}
+        dec = null;
+        cfgKey = '';
+        needKey = true;
+        lastKeyReq = 0;
+        reqKey();
       }, 1000);
     }
-    var activeAt = 0;
+    var activeAt = 0, recoverAt = 0, recovers = [];
     function feed(r) {
       if (closed) return;
       if (!st.active) { activeAt = Date.now(); activate(); }

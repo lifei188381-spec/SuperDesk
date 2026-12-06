@@ -187,6 +187,12 @@ pub fn cursor_pos() -> Option<(f64, f64)> {
     imp::cursor_pos()
 }
 
+/// 这块屏幕现在的刷新率（Hz，取整）。取不到返回 0。
+/// 屏幕采集每秒最多出这么多帧：控制端选了 120 帧、屏幕只有 60Hz 时，告诉对方是屏幕限住了，而不是码率
+pub fn refresh_hz(d: &Display) -> u32 {
+    imp::refresh_hz(d.handle)
+}
+
 // ---------------- Windows ----------------
 
 #[cfg(windows)]
@@ -319,6 +325,20 @@ mod imp {
         unsafe { GetCursorPos(&mut p) }.ok()?;
         Some((p.x as f64, p.y as f64))
     }
+
+    pub fn refresh_hz(handle: isize) -> u32 {
+        let mut mi = MONITORINFOEXW::default();
+        mi.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+        if !unsafe { GetMonitorInfoW(HMONITOR(handle as _), &mut mi as *mut _ as *mut MONITORINFO) }.as_bool() {
+            return 0;
+        }
+        let mut dm = DEVMODEW { dmSize: std::mem::size_of::<DEVMODEW>() as u16, ..Default::default() };
+        if !unsafe { EnumDisplaySettingsW(PCWSTR(mi.szDevice.as_ptr()), ENUM_CURRENT_SETTINGS, &mut dm) }.as_bool() {
+            return 0;
+        }
+        // 0 和 1 表示“硬件默认”，等于不知道
+        if dm.dmDisplayFrequency > 1 { dm.dmDisplayFrequency } else { 0 }
+    }
 }
 
 /// 虚拟桌面上的像素坐标 → SendInput 要的 0–65535 归一化坐标（带 VIRTUALDESK 标志时以整个虚拟桌面为准）
@@ -368,6 +388,7 @@ mod imp {
         fn CGDisplayModeGetPixelWidth(mode: *mut std::ffi::c_void) -> usize;
         fn CGDisplayModeGetPixelHeight(mode: *mut std::ffi::c_void) -> usize;
         fn CGDisplayModeRelease(mode: *mut std::ffi::c_void);
+        fn CGDisplayModeGetRefreshRate(mode: *mut std::ffi::c_void) -> f64;
         fn CGEventCreate(source: *const std::ffi::c_void) -> *mut std::ffi::c_void;
         fn CGEventGetLocation(event: *mut std::ffi::c_void) -> CGPoint;
     }
@@ -437,6 +458,19 @@ mod imp {
             Some((p.x, p.y))
         }
     }
+
+    pub fn refresh_hz(handle: isize) -> u32 {
+        unsafe {
+            let mode = CGDisplayCopyDisplayMode(handle as u32);
+            if mode.is_null() {
+                return 0;
+            }
+            // 有的内建屏报 0（可变刷新率）：当作不知道
+            let hz = CGDisplayModeGetRefreshRate(mode);
+            CGDisplayModeRelease(mode);
+            if hz > 1.0 { hz.round() as u32 } else { 0 }
+        }
+    }
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
@@ -446,6 +480,9 @@ mod imp {
     }
     pub fn cursor_pos() -> Option<(f64, f64)> {
         None
+    }
+    pub fn refresh_hz(_handle: isize) -> u32 {
+        0
     }
 }
 

@@ -337,6 +337,9 @@ pub fn base_modes(portrait: bool) -> Vec<(u32, u32)> {
     out
 }
 
+/// 虚拟屏的刷新率（Hz）
+const VIRT_HZ: f64 = 120.0;
+
 unsafe fn make_settings(modes: &[(u32, u32)], hidpi: bool, both: bool) -> Id {
     let settings = send(send(cls("CGVirtualDisplaySettings"), "alloc"), "init");
     send_u32(settings, "setHiDPI:", hidpi as u32);
@@ -356,8 +359,11 @@ unsafe fn make_settings(modes: &[(u32, u32)], hidpi: bool, both: bool) -> Id {
             list.push((w, h));
         }
     }
+    // 一律按 120Hz 注册：控制端选 120 帧时虚拟屏要真按 120Hz 刷新，屏幕采集才拿得到 120 帧
+    // （实测 M4 / macOS 27：2560×1440、3840×2160 的 120Hz 都接受，采集 110–118 帧/秒）。
+    // 选 60 帧时采集按 60 帧限速（mac_vt 的 minimum_frame_interval），不会多采
     for (pw, ph) in list {
-        let mode = f(send(cls("CGVirtualDisplayMode"), "alloc"), sel("initWithWidth:height:refreshRate:"), pw, ph, 60.0);
+        let mode = f(send(cls("CGVirtualDisplayMode"), "alloc"), sel("initWithWidth:height:refreshRate:"), pw, ph, VIRT_HZ);
         send_id(arr, "addObject:", mode);
         send(mode, "release");
     }

@@ -10,6 +10,7 @@ const dns = require('dns').promises;
 const net = require('net');
 const zlib = require('zlib');
 const { WebSocketServer } = require('ws');
+const turncred = require('./turncred');
 const { Client: SSHClient } = require('ssh2');
 const { createTelemetry, hashFiles } = require('./telemetry');
 
@@ -35,7 +36,11 @@ const defaults = {
   // v6Stun：IPv6 打洞用的公共 STUN（同样只用国内的）。浏览器把自己的 IPv6 地址藏成 xxx.local，对方解析不了，
   // 只有经 IPv6 STUN 拿到“反射地址”（就是它真实的公网 IPv6）通报给对方，两边才能对着对方的 IPv6 同时发包、穿过光猫的防火墙。
   // 国内目前只找到芒果 TV 这一家有 IPv6 的。设为 [] 可关闭
-  turn: { enabled: true, port: 3478, minPort: 49160, maxPort: 49200, externalIp: '', extraStun: ['stun.chat.bilibili.com:3478', 'stun.hitv.com:3478'], v6Stun: ['stun.hitv.com:3478'] },
+  // 中继凭证是短期的（docs/protocol.md 第 5 节，和 coturn 的 use-auth-secret 同一格式）：
+  // secret：签凭证的共享密钥，留空则自动生成并存在 data.json；要让另外架的 coturn 认这里发的凭证，两边填同一个。
+  // credTtl：发给控制端的凭证有效秒数（在线的会定期换新）；被控端的用 hostCredTtl（借桥上线的老版本不接收换新）。
+  // extra：额外下发的中继地址，如 ["turn:relay.example.com:3478?transport=udp"]，那台中继要配同一个 secret；内置中继关掉时也照发
+  turn: { enabled: true, port: 3478, minPort: 49160, maxPort: 49200, externalIp: '', extraStun: ['stun.chat.bilibili.com:3478', 'stun.hitv.com:3478'], v6Stun: ['stun.hitv.com:3478'], secret: '', credTtl: 86400, hostCredTtl: 30 * 86400, extra: [] },
   ssh: { allowHosts: [] }, // 为空表示不限制；否则只允许连接列表内主机
   // 飞行记录仪（三端自动上报的诊断数据，落在 <数据目录>/telemetry/）：保留天数、整个目录的大小上限。enabled:false 整个关掉
   telemetry: { enabled: true, days: 14, maxMB: 512 },
@@ -555,6 +560,20 @@ async function handle(req, res) {
   if (url.pathname === '/api/version') {
     return send(200, JSON.stringify({ web: webBuild, server: serverBuild, latest: latestVersion }), undefined, { 'Cache-Control': 'no-store' });
   }
+  // 提供商声明（docs/protocol.md 第 7 节）：别家的客户端读它就知道这里的会合地址、STUN、中继和凭证接口。公开，不用登录
+  if (url.pathname === '/.well-known/superdesk') {
+    return send(200, JSON.stringify(wellKnown(req), null, 2), undefined, { 'Cache-Control': 'public, max-age=300', 'Access-Control-Allow-Origin': '*' });
+  }
+  // 中继短期凭证（第 5 节，TURN REST API 的应答格式）：要带登录令牌 Authorization: Bearer …
+  if (url.pathname === '/api/turn-credential') {
+    const noStore = { 'Cache-Control': 'no-store' };
+    if (!bearer(req)) return send(401, JSON.stringify({ error: '需要登录令牌（Authorization: Bearer …）' }), undefined, noStore);
+    const ice = iceServers(ipOf(req));
+    const uris = ice.filter((x) => x.username).map((x) => x.urls);
+    if (!uris.length) return send(404, JSON.stringify({ error: '这台服务器没有中继' }), undefined, noStore);
+    const c = turnCred(false);
+    return send(200, JSON.stringify({ username: c.username, password: c.credential, ttl: config.turn.credTtl, uris }), undefined, noStore);
+  }
   // 诊断数据的查询（给命令行 sdlog 和 AI 用）：GET /api/telemetry/<overview|issues|issue|events|sessions|session|env>?参数
   // 要带管理员的登录令牌：Authorization: Bearer <令牌>
   if (url.pathname.startsWith('/api/telemetry/')) {
@@ -706,7 +725,16 @@ const server = net.createServer((sock) => {
 });
 
 // ---------- TURN ----------
-const turnCred = { username: 'sd', credential: rand(18) };
+// 中继凭证：按共享密钥现签现验，不存账号（server/turncred.js）。密钥持久化，服务器重启后已发出的凭证照样能用
+if (!config.turn.secret && !data.turnSecret) {
+  data.turnSecret = rand(24);
+  saveData();
+}
+const turnSecret = () => config.turn.secret || data.turnSecret;
+// 已经有分配在用的用户名：凭证过期了也让它续期，不掐断正在走中继的会话
+const turnLive = (name) => !!turnServer && Object.values(turnServer.allocations || {}).some((a) => a && a.user && a.user.username === name);
+const turnCreds = turncred.table(turnSecret, turnLive);
+const turnCred = (host) => turncred.issue(turnSecret(), host ? config.turn.hostCredTtl : config.turn.credTtl, 'sd');
 // ---- 给 node-turn 这个库打的补丁（它有三个缺陷，都是实际踩到的）----
 // 1. 续期算出无效时间：库里把上限写成了一个不存在的字段名（maxAllocateTimeout），客户端带着时长来续期时
 //    算出来是 NaN，这次分配马上就被作废——表现为“走中继的连接过几分钟就断”。这里把那个字段补上。
@@ -948,7 +976,7 @@ async function refreshTurn() {
     realm: 'superdesk',
     // 分配有效期用库的默认值（10 分钟）。曾经缩短到 2 分钟想让废弃的分配早点释放，
     // 结果正在用的中继连接到点就断——有的客户端并不按缩短后的时间续期。不要再改短
-    credentials: { [turnCred.username]: turnCred.credential },
+    credentials: turnCreds,
     externalIps: ip,
   });
   patchTurn(turnServer);
@@ -958,8 +986,7 @@ async function refreshTurn() {
   turnIp = ip;
   if (changed) {
     try {
-      hosts.forEach((h) => tx(h.ws, { type: 'ice', ice: iceServers(h.ws.peerIp) }));
-      clients.forEach((c) => tx(c, { type: 'ice', ice: iceServers(c.peerIp) }));
+      pushIce();
     } catch {}
   }
   console.log(`[TURN] 已启动 udp/${config.turn.port}，公网地址 ${ip}，中继端口 ${config.turn.minPort}-${config.turn.maxPort}`);
@@ -985,8 +1012,7 @@ async function resolveStun() {
   if (changed) {
     // 启动时第一次解析发生在设备表建立之前，那时没有谁需要通知
     try {
-      hosts.forEach((h) => tx(h.ws, { type: 'ice', ice: iceServers(h.ws.peerIp) }));
-      clients.forEach((c) => tx(c, { type: 'ice', ice: iceServers(c.peerIp) }));
+      pushIce();
     } catch {}
   }
 }
@@ -1033,8 +1059,7 @@ async function resolveStun6() {
   // 第一次拿到地址：推给在线的设备和控制端（之后只是悄悄换，新会话自然用新的）
   if (fresh) {
     try {
-      hosts.forEach((h) => tx(h.ws, { type: 'ice', ice: iceServers(h.ws.peerIp) }));
-      clients.forEach((c) => tx(c, { type: 'ice', ice: iceServers(c.peerIp) }));
+      pushIce();
     } catch {}
   }
 }
@@ -1065,10 +1090,46 @@ function relayInfo() {
   return { ips: [turnIp, lanIp()].filter(Boolean), min: config.turn.minPort, max: config.turn.maxPort };
 }
 
+// 把最新的打洞 / 中继地址推给所有在线的设备和控制端（它们只在上线时拿一次）
+function pushIce() {
+  hosts.forEach((h) => tx(h.ws, { type: 'ice', ice: iceServers(h.ws.peerIp, true) }));
+  clients.forEach((c) => tx(c, { type: 'ice', ice: iceServers(c.peerIp) }));
+}
+// 中继凭证有期限：定期给在线的换新的（本来就在用的分配不受影响，换新只为之后新开的会话）
+setInterval(() => {
+  try {
+    pushIce();
+  } catch {}
+}, Math.max(60, Math.min(config.turn.credTtl / 4, 6 * 3600)) * 1000).unref();
+
+// /.well-known/superdesk 的内容。地址一律写域名（下发给自家设备的那份为了快写的是 IP，见 iceServers），
+// 域名取配置的 publicHost；没配（还是示例值）就用来访者请求里的主机名
+function wellKnown(req) {
+  const hostHdr = String(req.headers.host || '');
+  const reqHost = /^([a-z0-9.-]+|\[[0-9a-f:.]+\])(:\d{1,5})?$/i.test(hostHdr) ? hostHdr : '';
+  const ph = String(config.publicHost || '');
+  const name = ph && !/(^|\.)example\.(com|org|net)$/i.test(ph) ? ph : reqHost.replace(/:\d+$/, '') || ph;
+  const secure = !!(req.socket && req.socket.encrypted) || String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim() === 'https';
+  const origin = `${secure ? 'https' : 'http'}://${reqHost || `${name}:${config.port}`}`;
+  const t = config.turn;
+  const stun = t.enabled ? [`stun:${name}:${t.port}`, ...(t.extraStun || []).map((x) => `stun:${x.includes(':') ? x : x + ':3478'}`)] : [];
+  const turn = [...(t.enabled ? [`turn:${name}:${t.port}?transport=udp`] : []), ...(t.extra || []).filter((u) => /^turns?:/.test(u))];
+  return {
+    v: 1,
+    software: { name: 'superdesk', build: serverBuild },
+    identity: { alg: 'ed25519', proto: 'sd1' },
+    rendezvous: { ws: `${origin.replace(/^http/, 'ws')}/ws`, guest: false },
+    stun,
+    turn: turn.length ? { urls: turn, credentials: `${origin}/api/turn-credential`, auth: 'bearer', format: 'turn-rest' } : null,
+  };
+}
+
 // `ip`：要拿这份列表的设备 / 控制端的地址。和服务器同一个内网的，中继走服务器的内网地址：
 // 绕到公网 IP 再拐回来（路由器“回流”）的那条路有的路由器只撑三四十秒，表现为一走中继就每 40 秒断一次
-function iceServers(ip) {
-  if (!config.turn.enabled) return [];
+function iceServers(ip, host) {
+  // 另外配置的中继（同一个共享密钥签凭证），内置中继关掉时也照发
+  const more = (config.turn.extra || []).filter((u) => /^turns?:/.test(u)).map((u) => ({ urls: u, ...turnCred(host) }));
+  if (!config.turn.enabled) return more;
   // 自己的地址也发 IP：设备那边 DNS 慢的时候，解析域名会让打洞晚十几秒才开始。
   // 公网 IP 是动态的，所以地址一变（refreshTurn 里）会立刻把新的推给所有在线的设备和控制端；离线的设备重连时自然拿到新的
   const h = `${turnIp && !isFakeIp(turnIp) ? turnIp : config.publicHost}:${config.turn.port}`;
@@ -1086,7 +1147,7 @@ function iceServers(ip) {
     .filter(Boolean);
   const lan = sameLan(ip) ? lanIp() : null;
   const t = lan ? `${lan}:${config.turn.port}` : h;
-  return [{ urls: `stun:${h}` }, { urls: `turn:${t}?transport=udp`, ...turnCred }, ...extra, ...v6];
+  return [{ urls: `stun:${h}` }, { urls: `turn:${t}?transport=udp`, ...turnCred(host) }, ...more, ...extra, ...v6];
 }
 
 // ---------- 信令 ----------
@@ -1109,6 +1170,7 @@ try {
 // 画面缩略图：每个账号每台设备留最近一张，只放在内存里（不落盘，服务器重启就没了）
 const thumbs = new Map(); // 账号:设备码 -> { data, at }
 const guestTries = new Map(); // 账号 -> 最近凭密码访问别人设备的时间点（限速用）
+const pairTries = new Map(); // 设备码 -> 最近几轮短码配对的时间点（限速用）
 
 const tx = (ws, obj) => {
   if (ws.readyState === 1) ws.send(JSON.stringify(obj));
@@ -1670,7 +1732,7 @@ wssSignal.on('connection', (ws, req) => {
         tele.srv('host.online', { dev: deviceId, name: hi.name, ver: hi.version, platform: hi.platform, os: hi.os, arch: hi.arch, via: hi.via, ...(old ? { replaced: true } : {}) }, 'info', { ip, rate: 'host:' + deviceId, max: 60 });
         const teleCfg = tele.cfgFor({ id: deviceId, users: ownerNames(deviceId) });
         hosts.get(deviceId).teleCfg = JSON.stringify(teleCfg);
-        tx(ws, { type: 'ok', ice: iceServers(ip), latest: latestVersion, tele: teleCfg });
+        tx(ws, { type: 'ok', ice: iceServers(ip, true), latest: latestVersion, tele: teleCfg });
         broadcastDevices();
         console.log(`[被控端上线] ${m.name} (${deviceId})`);
       } else {
@@ -1748,8 +1810,40 @@ wssSignal.on('connection', (ws, req) => {
     } else if (m.type === 'audit' && role === 'host') {
       // 被控端报上来的操作记录（远程终端的打开 / 关闭 / 被拒）：记在发起这次会话的账号名下
       const s = sessions.get(m.sid) || endedSessions.get(m.sid);
-      if (!s || s.host !== ws || !['term-open', 'term-close', 'term-denied', 'privacy-on', 'privacy-off', 'privacy-denied'].includes(m.action)) return;
+      if (!s || s.host !== ws || !['term-open', 'term-close', 'term-denied', 'privacy-on', 'privacy-off', 'privacy-denied', 'pair-code'].includes(m.action)) return;
       audit(s.user, m.action, `${s.dev}：${String(m.detail || '').slice(0, 200)}`, s.ip);
+    } else if (m.type === 'pair' && role === 'client') {
+      // 短码配对（docs/protocol.md 第 3.4 节）：原样转给设备。配对码不经过这里，服务器只管“是不是自己账号的设备”和限流
+      const dev = String(m.device || ''), d = m.data && typeof m.data === 'object' && !Array.isArray(m.data) ? m.data : null;
+      const sid = d ? String(d.sid || '').slice(0, 64) : '';
+      const fail = (why) => tx(ws, { type: 'pair', device: dev, data: { v: 1, sid, err: why } });
+      if (!d || !sid || JSON.stringify(d).length > 2048) return fail('配对消息格式不对');
+      const h = hosts.get(dev);
+      if (!h) return fail('设备不在线');
+      if (!canAccess(ws.user, dev)) return fail('只能给自己账号下的设备配对');
+      if (!h.info.caps.includes('pair1')) return fail('这台设备的版本太旧，不支持配对码，请先升级');
+      const fromIp = ipOf(req).replace(/^::ffff:/, '');
+      // 每一轮只能猜一个码，设备那边每个码最多给 5 轮；这里再限每台设备每分钟 10 轮
+      if (d.step === 1) {
+        const now = Date.now(), t = (pairTries.get(dev) || []).filter((x) => now - x < 60e3);
+        if (t.length >= 10) return fail('配对尝试太频繁，请稍后再试');
+        t.push(now);
+        pairTries.set(dev, t);
+        tele.srv('pair.try', { dev, user: ws.user.name }, 'info', { ip: fromIp, rate: 'pair', max: 60 });
+      }
+      ws.pairId = ws.pairId || rand(9);
+      tx(h.ws, { type: 'pair', from: ws.pairId, who: `${ws.user.name}（${fromIp}）`, data: d });
+    } else if (m.type === 'pair' && role === 'host') {
+      const to = String(m.to || '');
+      for (const c of clients) {
+        if (c.pairId !== to) continue;
+        tx(c, { type: 'pair', device: deviceId, data: m.data });
+        if (m.data && m.data.ok) {
+          tele.srv('pair.ok', { dev: deviceId, user: c.user && c.user.name, fp: String(m.data.fp || '').slice(0, 30) }, 'info');
+          audit(c.user, 'pair', `${(hosts.get(deviceId) || { info: {} }).info.name || deviceId}：用配对码加入授权名单（指纹 ${String(m.data.fp || '').slice(0, 30)}）`, c.peerIp || '');
+        }
+        break;
+      }
     } else if (['wol-ready', 'wol-sent', 'wol-heard'].includes(m.type) && role === 'host') {
       // 远程开机绑定测试的进展：目标开始监听了 → 让代发设备发；代发设备发了几个；目标收没收到
       const st = wolTests.get(String(m.token || ''));

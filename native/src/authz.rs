@@ -11,6 +11,8 @@ use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
 
 const MAX_PENDING: usize = 20;
+/// “名单外、被锁定模式拒绝”的提示开头：会话据此告诉控制端可以用配对码（pair.rs）
+pub const NOT_LISTED: &str = "这台设备只接受已授权的控制端。";
 
 fn file() -> PathBuf {
     crate::config::effective_path().with_file_name("auth.json")
@@ -32,7 +34,7 @@ fn save_at(p: &Path, v: &Value) {
         log::warn!("授权名单写不进去（{}）：{e}", p.display());
     }
 }
-fn valid_pub(k: &str) -> bool {
+pub(crate) fn valid_pub(k: &str) -> bool {
     k.len() == 43 && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
@@ -63,6 +65,23 @@ pub fn allow_at(cfg_path: &Path, key: &str) {
     v["controllers"][key] = json!({ "name": name, "added": now(), "last": 0, "via": "manual" });
     save_at(&p, &v);
 }
+/// 配对成功（pair.rs）：把控制端记进名单，加入方式记为 via；也从待允许里拿掉
+pub fn add_at(p: &Path, key: &str, name: &str, via: &str) {
+    if !valid_pub(key) {
+        return;
+    }
+    let mut v = load_at(p);
+    if let Some(m) = v["pending"].as_object_mut() {
+        m.remove(key);
+    }
+    v["controllers"][key] = json!({ "name": name, "added": now(), "last": 0, "via": via });
+    save_at(p, &v);
+}
+#[cfg(test)]
+pub fn load_for_test(cfg_path: &Path) -> Value {
+    load_at(&cfg_path.with_file_name("auth.json"))
+}
+
 /// 从名单和待允许里都拿掉
 pub fn remove_at(cfg_path: &Path, key: &str) {
     let p = cfg_path.with_file_name("auth.json");
@@ -117,7 +136,7 @@ fn decide_at(p: &Path, locked: bool, key: Option<&str>, who: &str, guest: bool) 
         };
     }
     save_at(p, &v);
-    Err(format!("这台设备只接受已授权的控制端。请在那台电脑的客户端“设置 → 已授权的控制端”里允许本控制端（指纹 {fp}），然后重试"))
+    Err(format!("{NOT_LISTED}请在那台电脑的客户端“设置 → 已授权的控制端”里允许本控制端（指纹 {fp}），或者用配对码配对，然后重试"))
 }
 
 #[cfg(test)]

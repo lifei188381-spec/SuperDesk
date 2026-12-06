@@ -87,13 +87,17 @@ struct State {
     /// 只有物理屏时改过分辨率：原来的分辨率（Windows 用；macOS 由 mac 模块自己记）
     #[allow(dead_code)]
     phys_orig: Option<(u32, u32)>,
+    /// 没接显示器的 Windows：虚拟屏是它唯一的屏，一直开着不拆。第一次被会话改分辨率之前的分辨率，
+    /// 最后一个会话走了改回去（以前不改回去：手机连过一次，这台机器的屏就一直是手机的竖屏尺寸）
+    #[allow(dead_code)]
+    virt_orig: Option<(u32, u32)>,
     /// 上一次设下去的目标，用来过滤 <2% 的变化
     last: Option<(u32, u32)>,
     /// 第一个会话开始前各物理屏的显示模式：最后一个会话结束后核对，被改了就恢复
     guard: Option<backend::Snap>,
 }
 
-static STATE: Mutex<State> = Mutex::new(State { sessions: 0, manual: false, ours: false, phys_orig: None, last: None, guard: None });
+static STATE: Mutex<State> = Mutex::new(State { sessions: 0, manual: false, ours: false, phys_orig: None, virt_orig: None, last: None, guard: None });
 
 // ---------------- 各平台的底层操作 ----------------
 
@@ -236,8 +240,8 @@ mod backend {
     pub fn hidpi_ok() -> bool {
         !SCALE_BROKEN.load(std::sync::atomic::Ordering::Relaxed)
     }
-    /// 按 2 倍像素建的屏把缩放调到 200%，字和界面才是正常大小；不是 2 倍的、而之前调过的，改回原来的比例
-    fn apply_scale(hidpi: bool) {
+    /// 按 2 倍像素建的屏把缩放调到 200%（按原生像素建的调到 `pct`），字和界面才是正常大小；不是高清的、而之前调过的，改回原来的比例
+    fn apply_scale(hidpi: bool, pct: u32) {
         if hidpi {
             if !hidpi_ok() {
                 return;
@@ -253,9 +257,10 @@ mod backend {
                     }
                 }
             }
-            match win::vdd_set_scale(200) {
-                Ok(200) => log::info!("虚拟屏缩放调到 200%（原来 {}%）", orig.unwrap_or(0)),
-                Ok(p) => log::info!("虚拟屏缩放调到 {p}%：系统按这个分辨率最多只让调到这么大（原来 {}%）", orig.unwrap_or(0)),
+            match win::vdd_set_scale(pct) {
+                // 系统的档位是 100 / 125 / 150 / 175 / 200 / 225 / 250 / 300 …，取最接近的一档
+                Ok(p) if p.abs_diff(pct) <= 25 => log::info!("虚拟屏缩放调到 {p}%（要 {pct}%，原来 {}%）", orig.unwrap_or(0)),
+                Ok(p) => log::info!("虚拟屏缩放调到 {p}%：系统按这个分辨率最多只让调到这么大（要 {pct}%，原来 {}%）", orig.unwrap_or(0)),
                 Err(e) => {
                     log::warn!("{e}，之后按 1 倍建屏");
                     SCALE_BROKEN.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -348,11 +353,14 @@ mod backend {
         Ok(())
     }
     pub fn virt_set(t: Target) -> Result<(), String> {
-        virt_set_mode(t)?;
-        apply_scale(t.hidpi);
+        let (w, _) = virt_set_mode(t)?;
+        // 实际用的模式可能比要的小一点（就近用了现成的模式）：缩放按同样的比例跟着小，界面大小不变
+        let pct = if t.scale > 0 { (t.scale as u64 * w as u64 / t.w.max(1) as u64) as u32 } else { 200 };
+        apply_scale(t.hidpi, pct);
         Ok(())
     }
-    fn virt_set_mode(t: Target) -> Result<(), String> {
+    /// 返回实际设上的分辨率
+    fn virt_set_mode(t: Target) -> Result<(u32, u32), String> {
         virt_on()?;
         // 要全部模式：给界面看的那份只留最大的 30 个，手机用的小分辨率会被截掉
         let modes = win::vdd_modes();
@@ -374,7 +382,7 @@ mod backend {
                 (t.w, t.h)
             }
         };
-        let Err(e) = win::vdd_set_mode(w, h) else { return Ok(()) };
+        let Err(e) = win::vdd_set_mode(w, h) else { return Ok((w, h)) };
         // 系统不收这个分辨率（两台机器上 800×1664 都被拒，原因还没查清）：把现场记进日志，
         // 然后退到虚拟屏上系统肯收的、比例最接近的一个，先让人能用
         log::warn!("虚拟屏设 {w}×{h} 失败：{e}；{}", win::mode_diag());
@@ -388,7 +396,7 @@ mod backend {
             match win::vdd_set_mode(m.0, m.1) {
                 Ok(()) => {
                     log::warn!("虚拟屏改用 {}×{}（要的是 {w}×{h}）", m.0, m.1);
-                    return Ok(());
+                    return Ok(m);
                 }
                 Err(e2) => log::warn!("虚拟屏备选 {}×{} 也没设上：{e2}", m.0, m.1),
             }
@@ -554,7 +562,7 @@ fn session_begin() {
         st.guard = Some(backend::guard_snapshot());
     }
     if st.sessions == 1 && !backend::virt_active() && !backend::has_physical_wake() && backend::supported().is_ok() && backend::installed() {
-        match backend::virt_set(Target { w: 1920, h: 1080, hidpi: false }) {
+        match backend::virt_set(Target { w: 1920, h: 1080, hidpi: false, scale: 0 }) {
             Ok(()) => {
                 st.ours = true;
                 log::info!("这台机器没有接显示器，已开启虚拟屏");
@@ -727,7 +735,17 @@ fn restore(st: &mut State) {
         }
         backend::virt_off();
     }
-    // 一直开着的虚拟屏（没接显示器的机器上它就是主屏，不拆）：缩放也要改回去
+    // 一直开着的虚拟屏（没接显示器的 Windows 上它就是主屏，不拆）：分辨率改回会话前的
+    #[cfg(windows)]
+    if let Some((w, h)) = st.virt_orig.take() {
+        if !(st.ours || st.manual) && backend::virt_active() && !backend::has_physical() && crate::capture::native_size() != (w, h) {
+            match backend::virt_set(Target { w, h, hidpi: false, scale: 0 }) {
+                Ok(()) => log::info!("虚拟屏分辨率改回会话前的 {w}×{h}"),
+                Err(e) => log::warn!("虚拟屏分辨率没能改回 {w}×{h}：{e}"),
+            }
+        }
+    }
+    // 缩放也要改回去
     backend::scale_restore();
     st.ours = false;
     st.manual = false;
@@ -809,7 +827,19 @@ fn set_size_for(st: &mut State, key: &str, t: Target, exact: bool, req: Option<&
     }
     if virt {
         let was = backend::virt_active();
+        // 没接显示器的 Windows：先记下这块常开的虚拟屏原来的分辨率（会话都走了改回去）。
+        // 控制端在标签页上手动选的分辨率（exact）算用户自己定的新分辨率，以后就按它，不再改回去
+        #[cfg(windows)]
+        let keep_orig = was && !extend && !st.ours && !st.manual && !backend::has_physical();
+        #[cfg(windows)]
+        if keep_orig && !exact && st.virt_orig.is_none() {
+            st.virt_orig = Some(crate::capture::native_size());
+        }
         backend::virt_set_for(&vkey, t)?;
+        #[cfg(windows)]
+        if keep_orig && exact {
+            st.virt_orig = None;
+        }
         // 接着真显示器的 Windows 上，原先就开着的虚拟屏（驱动装完自己就是开着的）也算这次会话的：
         // 会话结束一起收掉，不然本机一直多一块看不见的屏，鼠标、窗口会跑进去
         if !was || (cfg!(windows) && backend::has_physical() && !st.manual) {
@@ -871,7 +901,9 @@ pub fn apply_for(key: &str, want: &Want) -> Result<Option<(u32, u32)>, String> {
         Want::Fixed(w, h) => {
             #[cfg(target_os = "macos")]
             mac::set_extra(Vec::new());
-            set_size_for(&mut st, key, Target { w: *w, h: *h, hidpi: false }, true, None).map(Some)
+            // 控制端在虚拟屏标签上选的分辨率：限在能建的范围里，取偶数
+            let (w, h) = ((*w).clamp(640, fit::MAX_LONG) & !1, (*h).clamp(480, fit::MAX_LONG) & !1);
+            set_size_for(&mut st, key, Target { w, h, hidpi: false, scale: 0 }, true, None).map(Some)
         }
         Want::Fit(req) => {
             // 手机的虚拟屏 / 无线副屏：各档尺寸一起登记进模式表，之后换档不重建屏；别的情况清掉，免得混进上一台设备的档位
@@ -880,6 +912,9 @@ pub fn apply_for(key: &str, want: &Want) -> Result<Option<(u32, u32)>, String> {
             // 2 倍高清：macOS 系统自带；Windows 靠调虚拟屏的缩放，只给高分屏的控制端（手机、平板、Retina 屏）
             let hi = backend::hidpi_ok() && (cfg!(target_os = "macos") || req.dpr >= 1.5);
             let t = fit::target_on(req, hi);
+            // Windows：手机 / 平板 / 高分屏副屏按设备原生像素建屏，缩放跟着调高（见 fit::native_scaled）
+            #[cfg(windows)]
+            let t = if hi && ((req.mobile && req.follow) || req.extend) { fit::native_scaled(req, t) } else { t };
             let prev = LASTS.lock().unwrap().iter().find(|p| p.0 == key).map(|p| p.1);
             // 和上次几乎一样、屏也还在：不用再设。但仍然回一声，让会话切到自己的虚拟屏并把屏幕信息发给控制端——
             // 不然重连、或者手动切到别的屏之后，再发同样的要求就回不来了
@@ -921,7 +956,7 @@ pub fn set_manual(on: bool) -> Result<(), String> {
     if on {
         backend::supported()?;
         let (w, h) = st.last.unwrap_or_else(crate::capture::native_size);
-        let t = Target { w: w.clamp(640, fit::MAX_LONG) & !7, h: h.clamp(480, fit::MAX_LONG) & !7, hidpi: false };
+        let t = Target { w: w.clamp(640, fit::MAX_LONG) & !7, h: h.clamp(480, fit::MAX_LONG) & !7, hidpi: false, scale: 0 };
         let was = backend::virt_active();
         backend::virt_set(t)?;
         st.manual = true;

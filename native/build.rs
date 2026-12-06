@@ -52,9 +52,9 @@ fn main() {
 /// 网页端和客户端用的是同一份源文件，只在这里复制；ui/r/ 不进代码仓库
 #[cfg(feature = "ui")]
 fn bundle_remote_stage() {
-    const FILES: [&str; 17] = [
+    const FILES: [&str; 18] = [
         "remote.html", "telemetry.js", "style.css", "mobile.css", "icon.svg", "apple-touch-icon.png", "manifest.webmanifest",
-        "h265wc.js", "h265wc-worker.js", "audio.js", "vdisplay.js", "identity.js", "app.js", "annotate.js", "security.js",
+        "h265wc.js", "h265wc-worker.js", "audio.js", "vdisplay.js", "identity.js", "pair.js", "app.js", "annotate.js", "security.js",
         "mobile.js", "gamepad.js",
     ];
     // xterm 的文件服务器是从 node_modules 里给的，这里用 ui/vendor/ 里那份

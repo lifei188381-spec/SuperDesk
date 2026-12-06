@@ -31,6 +31,8 @@ mod mux;
 mod ndec;
 mod netdiag;
 mod overlay;
+mod pair;
+mod pake;
 mod perm;
 mod scene;
 #[cfg(target_os = "macos")]

@@ -237,7 +237,8 @@
     } catch (e) { log('sign-fail', { err: String(e && e.message || e) }, 'warn'); return null; }
   }
   async function myFingerprint() { var m = await me(); return m ? fingerprint(m.pub) : ''; }
+  async function myPub() { var m = await me(); return m ? m.pub : ''; }
 
-  window.SDID = { check: check, _jsVerify: jsVerify, _jsSign: jsSign, _jsKey: jsKey, signAnswer: signAnswer, myFingerprint: myFingerprint, fingerprint: fingerprint, dtlsFingerprints: dtlsFingerprints, pins: pins,
+  window.SDID = { check: check, _jsVerify: jsVerify, _jsSign: jsSign, _jsKey: jsKey, signAnswer: signAnswer, myFingerprint: myFingerprint, myPub: myPub, _digest: digest, pin: savePin, fingerprint: fingerprint, dtlsFingerprints: dtlsFingerprints, pins: pins,
     forget: function (id) { try { var p = pins(); delete p[id]; localStorage.setItem(KEY, JSON.stringify(p)); } catch (e) {} } };
 })();
