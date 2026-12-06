@@ -1,0 +1,20 @@
+{
+  "name": "superdesk-frontend",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "build": "npm run build:native && npm run build:web",
+    "build:native": "vite build --mode native",
+    "build:web": "vite build --mode web",
+    "dev:web": "vite --mode web"
+  },
+  "dependencies": {
+    "naive-ui": "^2.45.3",
+    "vue": "^3.5.46"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-vue": "^6.1.1",
+    "vite": "^8.4.1"
+  }
+}

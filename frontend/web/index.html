@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<!-- 飞行记录仪：最先加载，这样后面任何脚本报错都记得到。服务器没有这个文件（旧版本）时页面照常工作 -->
+<script src="../telemetry.js" data-src="console" vite-ignore></script>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark light">
+<meta name="theme-color" content="#0e1116">
+<meta name="description" content="SuperDesk 控制台：自建远程桌面 + SSH 网关。">
+<meta name="robots" content="noindex">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="SuperDesk">
+<meta name="format-detection" content="telephone=no">
+<link rel="manifest" href="../manifest.webmanifest" vite-ignore>
+<link rel="icon" href="../icon.svg" type="image/svg+xml" vite-ignore>
+<link rel="apple-touch-icon" href="../apple-touch-icon.png" vite-ignore>
+<title>SuperDesk 控制台</title>
+<!-- 脚本还没到的这一小会儿：先按上次选的主题把底色铺好，免得白闪一下 -->
+<script>
+(function () {
+  var m = 'dark';
+  try { m = localStorage.getItem('sd_theme') || 'dark'; } catch (e) {}
+  var dark = m === 'system' ? !(window.matchMedia && matchMedia('(prefers-color-scheme: light)').matches) : m !== 'light';
+  var r = document.documentElement;
+  r.setAttribute('data-theme', dark ? 'dark' : 'light');
+  r.style.colorScheme = dark ? 'dark' : 'light';
+})();
+</script>
+</head>
+<body>
+<div id="app"></div>
+<noscript><p style="font:15px/1.7 sans-serif;color:#8d96a3;text-align:center;margin-top:20vh">SuperDesk 控制台需要开启 JavaScript。</p></noscript>
+<script type="module" src="../src/web/main.js"></script>
+</body>
+</html>

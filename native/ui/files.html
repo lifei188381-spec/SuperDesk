@@ -1,0 +1,369 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>文件传输</title>
+<style>
+:root{--bg:#f3f4f6;--card:#fff;--fg:#1f2328;--muted:#6b7280;--line:#e2e5ea;--brand:#2563eb;--brand-fg:#fff;--sel:#dbe7ff;--hover:#f1f4f9;--bad:#d9363e;--ok:#1a9f55;--stripe:#fafbfc}
+@media (prefers-color-scheme:dark){:root{--bg:#17191d;--card:#1f2228;--fg:#e6e8eb;--muted:#9aa1ab;--line:#30343c;--brand:#4b83f0;--sel:#273b63;--hover:#272b33;--stripe:#22252b}}
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+html,body{height:100%;margin:0}
+body{background:var(--bg);color:var(--fg);font:13px/1.45 -apple-system,"PingFang SC","Microsoft YaHei","Segoe UI",sans-serif;display:flex;flex-direction:column;padding:12px;gap:10px;user-select:none;-webkit-user-select:none;cursor:default}
+button{font:inherit;color:inherit;background:var(--card);border:1px solid var(--line);border-radius:7px;padding:4px 10px;cursor:pointer}
+button:hover:not(:disabled){background:var(--hover)}
+button:disabled{opacity:.45;cursor:default}
+button.primary{background:var(--brand);border-color:var(--brand);color:var(--brand-fg)}
+button.primary:hover:not(:disabled){filter:brightness(1.08);background:var(--brand)}
+.panes{flex:1 1 55%;min-height:180px;display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.pane{min-width:0;min-height:0;display:flex;flex-direction:column;gap:6px;position:relative}
+.phead{display:flex;align-items:center;gap:8px;height:30px}
+.phead .title{font-size:16px;font-weight:650;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+.phead .tag{flex:none;font-size:11.5px;padding:1px 7px;border-radius:5px;background:var(--line);color:var(--muted)}
+.phead .tag.r{background:#d7f3e3;color:#12703c}
+@media (prefers-color-scheme:dark){.phead .tag.r{background:#1d4732;color:#8fe0b3}}
+.phead .grow{flex:1}
+.phead .cnt{color:var(--muted);font-size:12px;white-space:nowrap}
+.box{flex:1;min-height:0;background:var(--card);border:1px solid var(--line);border-radius:10px;display:flex;flex-direction:column;overflow:hidden;position:relative}
+.bar{display:flex;gap:6px;padding:7px;border-bottom:1px solid var(--line);align-items:center}
+.bar button{width:30px;height:28px;padding:0;display:grid;place-items:center}
+.bar svg{width:15px;height:15px;stroke:currentColor;fill:none;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+.bar input{flex:1;min-width:0;height:28px;font:inherit;color:inherit;background:var(--bg);border:1px solid var(--line);border-radius:7px;padding:0 9px;user-select:text;-webkit-user-select:text}
+.bar input:focus{outline:2px solid var(--brand);outline-offset:-1px}
+.addr{flex:1;min-width:0;display:flex;position:relative}
+.addr input{padding-right:30px}
+.addr .drop{position:absolute;right:3px;top:3px;width:22px;height:22px;border:0;border-radius:5px;background:var(--brand);color:#fff;padding:0}
+.addr .drop:hover:not(:disabled){background:var(--brand);filter:brightness(1.1)}
+.addr .drop svg{width:12px;height:12px;stroke-width:2.4}
+.places{position:absolute;right:8px;top:74px;z-index:20;min-width:230px;max-width:calc(100% - 16px);max-height:min(70vh,460px);overflow-y:auto;background:var(--card);border:1px solid var(--line);border-radius:10px;box-shadow:0 10px 30px rgba(0,0,0,.22);padding:5px}
+.places .it{display:flex;align-items:center;gap:9px;padding:5px 10px 5px 8px;border-radius:6px;white-space:nowrap}
+.places .it:hover{background:var(--brand);color:#fff}
+.places .it b{font-weight:400;overflow:hidden;text-overflow:ellipsis}
+.places .it .ck{width:12px;flex:none;text-align:center}
+.places .it svg{flex:none;width:17px;height:17px}
+.places hr{border:0;border-top:1px solid var(--line);margin:5px 4px}
+.places .cap{padding:2px 10px 3px 30px;color:var(--muted);font-size:11.5px}
+.cols,.rowf{display:grid;grid-template-columns:26px minmax(0,1fr) 122px 56px 74px;align-items:center}
+.cols{border-bottom:1px solid var(--line);color:var(--muted);font-size:12px;height:26px;flex:none}
+.cols span{padding:0 6px;cursor:pointer;white-space:nowrap}
+.cols span:hover{color:var(--fg)}
+.cols span.on::after{content:" ↑"}.cols span.on.desc::after{content:" ↓"}
+.list{flex:1;min-height:0;overflow-y:auto;overscroll-behavior:contain}
+.rowf{height:27px}
+.rowf:nth-child(even){background:var(--stripe)}
+.rowf:hover{background:var(--hover)}
+.rowf.sel{background:var(--sel)}
+.rowf>span{padding:0 6px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.rowf .nm{display:flex;align-items:center;gap:6px;padding-left:2px}
+.rowf .nm b{font-weight:400;overflow:hidden;text-overflow:ellipsis}
+.rowf .num{text-align:right;color:var(--muted);font-variant-numeric:tabular-nums}
+.rowf .dim{color:var(--muted);font-size:12px;font-variant-numeric:tabular-nums}
+.rowf input{margin:0 0 0 8px}
+.rowf.hid{opacity:.55}
+.ico{flex:none;width:16px;height:16px}
+.empty{padding:26px 12px;text-align:center;color:var(--muted)}
+.mask{position:absolute;inset:0;background:color-mix(in srgb,var(--card) 88%,transparent);display:grid;place-items:center;text-align:center;padding:20px;color:var(--muted);z-index:3}
+.mask.err{color:var(--bad)}
+.queue{flex:1 1 45%;min-height:120px;background:var(--card);border:1px solid var(--line);border-radius:10px;display:flex;flex-direction:column;overflow:hidden}
+.qhead{display:flex;align-items:center;gap:8px;padding:8px 10px;border-bottom:1px solid var(--line)}
+.qhead h2{margin:0;font-size:14px;font-weight:650}
+.qhead .sum{color:var(--muted);font-size:12px}
+.qhead .grow{flex:1}
+.qcols,.qrow{display:grid;grid-template-columns:minmax(0,1.3fr) minmax(0,1.5fr) 74px minmax(0,1fr) minmax(0,1fr) 58px;align-items:center}
+.qcols{color:var(--muted);font-size:12px;height:26px;border-bottom:1px solid var(--line);flex:none}
+.qcols span,.qrow>span{padding:0 8px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.qlist{flex:1;min-height:0;overflow-y:auto}
+.qrow{height:34px;border-bottom:1px solid var(--line)}
+.qrow .nm{display:flex;align-items:center;gap:6px}
+.qrow .dirn{flex:none;color:var(--muted)}
+.qrow .st{display:flex;align-items:center;gap:8px}
+.qrow .st i{flex:1;height:5px;border-radius:3px;background:var(--line);overflow:hidden;min-width:30px}
+.qrow .st i u{display:block;height:100%;background:var(--brand);width:0}
+.qrow .st em{font-style:normal;color:var(--muted);font-size:12px;flex:none;font-variant-numeric:tabular-nums}
+.qrow.done .st em{color:var(--ok)}.qrow.failed .st em{color:var(--bad);white-space:normal;line-height:1.2}
+.qrow.cancelled .st em{color:var(--muted)}
+.qrow .path{color:var(--muted);font-size:12px;direction:rtl;text-align:left}
+.qrow button{padding:1px 7px;font-size:12px}
+#toast{position:fixed;left:50%;bottom:18px;transform:translateX(-50%);background:rgba(20,22,26,.92);color:#fff;padding:7px 14px;border-radius:8px;font-size:12.5px;opacity:0;pointer-events:none;transition:opacity .2s;z-index:9;max-width:80%}
+#toast.on{opacity:1}
+::-webkit-scrollbar{width:9px;height:9px}::-webkit-scrollbar-thumb{background:color-mix(in srgb,var(--muted) 45%,transparent);border-radius:5px;border:2px solid transparent;background-clip:content-box}
+</style>
+</head>
+<body>
+<div class="panes">
+  <div class="pane" id="L">
+    <div class="phead"><span class="title"></span><span class="tag">本机</span><span class="grow"></span><span class="cnt"></span><button class="primary send" disabled>发送 →</button></div>
+    <div class="box">
+      <div class="bar"><button class="back" title="后退"><svg viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></svg></button><button class="up" title="上一级"><svg viewBox="0 0 24 24"><path d="M5 15l7-7 7 7"/></svg></button><button class="reload" title="刷新"><svg viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.6-5.9M20 4v5h-5"/></svg></button><button class="mk" title="新建文件夹"><svg viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2zM12 11v5M9.5 13.5h5"/></svg></button><div class="addr"><input class="path" spellcheck="false" autocapitalize="off" title="可以直接输入路径后按回车"><button class="drop" title="常用位置"><svg viewBox="0 0 24 24"><path d="M7 9.5l5-5 5 5M7 14.5l5 5 5-5"/></svg></button></div></div>
+      <div class="cols"><span></span><span data-k="name">名称</span><span data-k="mtime">修改日期</span><span data-k="type">类型</span><span data-k="size" style="text-align:right">大小</span></div>
+      <div class="list"></div>
+    </div>
+    <div class="places" hidden></div>
+  </div>
+  <div class="pane" id="R">
+    <div class="phead"><button class="primary send" disabled>← 发送</button><span class="cnt"></span><span class="grow"></span><span class="tag r">远端</span><span class="title"></span></div>
+    <div class="box">
+      <div class="bar"><button class="back" title="后退"><svg viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></svg></button><button class="up" title="上一级"><svg viewBox="0 0 24 24"><path d="M5 15l7-7 7 7"/></svg></button><button class="reload" title="刷新"><svg viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.6-5.9M20 4v5h-5"/></svg></button><button class="mk" title="新建文件夹"><svg viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2zM12 11v5M9.5 13.5h5"/></svg></button><div class="addr"><input class="path" spellcheck="false" autocapitalize="off" title="可以直接输入路径后按回车"><button class="drop" title="常用位置"><svg viewBox="0 0 24 24"><path d="M7 9.5l5-5 5 5M7 14.5l5 5 5-5"/></svg></button></div></div>
+      <div class="cols"><span></span><span data-k="name">名称</span><span data-k="mtime">修改日期</span><span data-k="type">类型</span><span data-k="size" style="text-align:right">大小</span></div>
+      <div class="list"></div>
+      <div class="mask" id="mask">正在连接…</div>
+    </div>
+    <div class="places" hidden></div>
+  </div>
+</div>
+<div class="queue">
+  <div class="qhead"><h2>传输列表与记录</h2><span class="sum" id="q-sum"></span><span class="grow"></span><button id="q-pause">全部暂停</button><button id="q-cancel">全部取消</button><button id="q-clear">清空记录</button></div>
+  <div class="qcols"><span>名称</span><span>状态</span><span>大小</span><span>发送路径</span><span>接收路径</span><span>操作</span></div>
+  <div class="qlist" id="q-list"><div class="empty">选中文件或文件夹，点上面的“发送”</div></div>
+</div>
+<div id="toast"></div>
+<script>
+const FT = window.__SD_FT || { id: 0, remoteName: '远端', localName: '本机' };
+const invoke = (cmd, args) => window.__TAURI__.core.invoke(cmd, args);
+const $ = (s, r = document) => r.querySelector(s);
+const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
+let toastT = 0;
+function toast(t, ms = 3200) { const e = $('#toast'); e.textContent = t; e.classList.add('on'); clearTimeout(toastT); toastT = setTimeout(() => e.classList.remove('on'), ms); }
+const fmtSize = (n) => (n == null ? '--' : n < 1024 ? n + ' B' : n < 1048576 ? (n / 1024).toFixed(1) + ' KB' : n < 1073741824 ? (n / 1048576).toFixed(1) + ' MB' : (n / 1073741824).toFixed(2) + ' GB');
+const pad = (n) => String(n).padStart(2, '0');
+const fmtDate = (ms) => { if (!ms) return ''; const d = new Date(ms); return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`; };
+const typeOf = (it) => (it.dir ? '文件夹' : (/\.([^.\\/]{1,8})$/.exec(it.name) || [, '文件'])[1].toLowerCase());
+const ICON_DIR = '<svg class="ico" viewBox="0 0 24 24"><path d="M2.5 6.5a2 2 0 0 1 2-2h4.2l2 2.2h8.8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-15a2 2 0 0 1-2-2z" fill="#f2b84b"/></svg>';
+// 常用位置的图标（按种类）
+const PLACE_ICON = {
+  computer: '<svg viewBox="0 0 24 24"><rect x="3" y="4.5" width="18" height="12" rx="1.6" fill="#3aa0e8"/><path d="M9 20h6M12 16.5V20" stroke="#7c8696" stroke-width="1.8" stroke-linecap="round"/></svg>',
+  drive: '<svg viewBox="0 0 24 24"><rect x="3" y="9" width="18" height="8.5" rx="1.8" fill="#8a94a6"/><rect x="5" y="6" width="14" height="4" rx="1" fill="#b3bac6"/><circle cx="17.5" cy="13.3" r="1.1" fill="#7be08f"/></svg>',
+  home: '<svg viewBox="0 0 24 24"><path d="M3.5 11.5L12 4l8.5 7.5V20a1 1 0 0 1-1 1h-5v-6h-5v6h-5a1 1 0 0 1-1-1z" fill="#6f8fd8"/></svg>',
+  desktop: '<svg viewBox="0 0 24 24"><rect x="3" y="4.5" width="18" height="13" rx="1.6" fill="#2f8fd6"/><rect x="3" y="14.5" width="18" height="3" fill="#1c6fb0"/><rect x="5" y="6.5" width="4" height="3" rx=".6" fill="#bfe2fb"/></svg>',
+  docs: '<svg viewBox="0 0 24 24"><rect x="5" y="3" width="14" height="18" rx="1.6" fill="#7f9bc4"/><path d="M8 8h8M8 11.5h8M8 15h5" stroke="#fff" stroke-width="1.5" stroke-linecap="round"/></svg>',
+  downloads: '<svg viewBox="0 0 24 24" fill="none" stroke="#2aa58a" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v11M7.5 10.5L12 15l4.5-4.5M5 19.5h14"/></svg>',
+  pictures: '<svg viewBox="0 0 24 24"><rect x="3" y="4.5" width="18" height="15" rx="2" fill="#3f8ee6"/><circle cx="8.5" cy="9.5" r="1.7" fill="#fff"/><path d="M4.5 18l5-5.5 3.5 3.5 2.5-2.5 4 4.5z" fill="#fff"/></svg>',
+  videos: '<svg viewBox="0 0 24 24"><rect x="3" y="4.5" width="18" height="15" rx="2" fill="#6f7a8c"/><path d="M10 8.8v6.4l5.4-3.2z" fill="#fff"/></svg>',
+  music: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9" fill="#e0607e"/><path d="M10.2 16.2V8.6l5-1.2v6.8" fill="none" stroke="#fff" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/><circle cx="8.8" cy="16.2" r="1.5" fill="#fff"/><circle cx="13.8" cy="14.2" r="1.5" fill="#fff"/></svg>',
+};
+const ICON_FILE = '<svg class="ico" viewBox="0 0 24 24"><path d="M6 2.8h8l4.5 4.5V20a1.2 1.2 0 0 1-1.2 1.2H6A1.2 1.2 0 0 1 4.8 20V4A1.2 1.2 0 0 1 6 2.8z" fill="none" stroke="#8b94a3" stroke-width="1.5"/><path d="M14 3v4.5h4.5" fill="none" stroke="#8b94a3" stroke-width="1.5"/></svg>';
+
+// ---------- 一栏文件列表 ----------
+function Pane(root, remote) {
+  const P = { remote, path: null, parent: null, sep: '/', entries: [], sel: new Set(), hist: [], sort: 'name', desc: false, ready: !remote, loading: false };
+  const list = $('.list', root), pathIn = $('.path', root);
+  $('.title', root).textContent = remote ? FT.remoteName : FT.localName;
+
+  P.join = (name) => (P.path === '' ? name : P.path.endsWith(P.sep) ? P.path + name : P.path + P.sep + name);
+  P.load = async (path, push = true) => {
+    if (P.loading) return;
+    P.loading = true;
+    try {
+      const r = await invoke('ft_ls', { id: FT.id, remote, path: path == null ? null : path });
+      if (push && P.path != null && P.path !== r.path) P.hist.push(P.path);
+      Object.assign(P, { path: r.path, parent: r.parent, sep: r.sep || '/', entries: r.entries || [] });
+      P.sel.clear();
+      pathIn.value = r.path === '' ? '此电脑' : r.path;
+      render();
+    } catch (e) {
+      toast((remote ? '远端：' : '本机：') + e, 4500);
+      pathIn.value = P.path === '' ? '此电脑' : P.path || '';
+    } finally { P.loading = false; }
+  };
+  P.reload = () => (P.path == null ? P.load(null, false) : P.load(P.path, false));
+  P.selected = () => P.entries.filter((it) => P.sel.has(it.name));
+
+  function sorted() {
+    const k = P.sort, d = P.desc ? -1 : 1;
+    const val = (it) => (k === 'size' ? it.size || 0 : k === 'mtime' ? it.mtime || 0 : k === 'type' ? typeOf(it) : it.name.toLowerCase());
+    return [...P.entries].sort((a, b) => (a.dir !== b.dir ? (a.dir ? -1 : 1) : (val(a) < val(b) ? -d : val(a) > val(b) ? d : a.name.localeCompare(b.name))));
+  }
+  function render() {
+    list.textContent = '';
+    for (const it of sorted()) {
+      const row = el('div', 'rowf' + (P.sel.has(it.name) ? ' sel' : '') + (it.hidden ? ' hid' : ''));
+      const cb = el('input'); cb.type = 'checkbox'; cb.checked = P.sel.has(it.name);
+      const nm = el('span', 'nm'); nm.innerHTML = it.dir ? ICON_DIR : ICON_FILE; nm.append(el('b', null, it.name)); nm.title = it.name;
+      row.append(cb, nm, el('span', 'dim', fmtDate(it.mtime)), el('span', 'dim', typeOf(it)), el('span', 'num', it.dir ? '--' : fmtSize(it.size)));
+      const toggle = (on) => { on ? P.sel.add(it.name) : P.sel.delete(it.name); row.classList.toggle('sel', on); cb.checked = on; sync(); };
+      cb.onclick = (e) => { e.stopPropagation(); toggle(cb.checked); };
+      row.onclick = () => toggle(!P.sel.has(it.name));
+      row.ondblclick = () => { if (it.dir) P.load(P.join(it.name)); };
+      list.append(row);
+    }
+    if (!P.entries.length) list.append(el('div', 'empty', '这里是空的'));
+    for (const c of root.querySelectorAll('.cols span[data-k]')) { c.classList.toggle('on', c.dataset.k === P.sort); c.classList.toggle('desc', P.desc); }
+    $('.up', root).disabled = P.parent == null;
+    $('.back', root).disabled = !P.hist.length;
+    $('.mk', root).disabled = P.path === '' || P.path == null;
+    sync();
+  }
+  function sync() {
+    const n = P.sel.size;
+    $('.cnt', root).textContent = n ? `选中 ${n} 项` : '';
+    P.onsel && P.onsel();
+  }
+  for (const c of root.querySelectorAll('.cols span[data-k]')) c.onclick = () => { if (P.sort === c.dataset.k) P.desc = !P.desc; else { P.sort = c.dataset.k; P.desc = false; } render(); };
+  $('.up', root).onclick = () => P.parent != null && P.load(P.parent);
+  $('.back', root).onclick = () => { const p = P.hist.pop(); if (p != null) P.load(p, false); };
+  $('.reload', root).onclick = () => P.reload();
+  pathIn.onkeydown = (e) => { if (e.key === 'Enter') { P.load(pathIn.value.trim() === '此电脑' ? '' : pathIn.value.trim()); pathIn.blur(); } if (e.key === 'Escape') { pathIn.value = P.path === '' ? '此电脑' : P.path || ''; pathIn.blur(); } };
+  $('.mk', root).onclick = async () => {
+    const name = (prompt('新文件夹的名字') || '').trim();
+    if (!name) return;
+    try { await invoke('ft_mkdir', { id: FT.id, remote, dir: P.path, name }); P.reload(); } catch (e) { toast(String(e), 4500); }
+  };
+  // 地址栏右边的下拉：常用位置（此电脑、各个盘、桌面、文档……），最下面是当前所在的位置
+  const menu = $('.places', root), dropBtn = $('.drop', root);
+  let places = null;
+  async function openMenu() {
+    if (!menu.hidden) { menu.hidden = true; return; }
+    for (const m of document.querySelectorAll('.places')) m.hidden = true;
+    if (!places) {
+      try { places = await invoke('ft_places', { id: FT.id, remote }); } catch (e) { places = []; }
+      if (!Array.isArray(places)) places = [];
+    }
+    menu.textContent = '';
+    const item = (icon, name, path, checked) => {
+      const it = el('div', 'it');
+      it.append(el('span', 'ck', checked ? '✓' : ''));
+      it.insertAdjacentHTML('beforeend', icon);
+      it.append(el('b', null, name));
+      it.title = path === '' ? name : path;
+      it.onclick = () => { menu.hidden = true; if (!checked) P.load(path); };
+      menu.append(it);
+    };
+    for (const p of places) item(PLACE_ICON[p.kind] || ICON_DIR.replace('class="ico" ', ''), p.name, p.path, false);
+    if (places.length) { menu.append(el('hr')); menu.append(el('div', 'cap', '位置')); }
+    if (P.path != null) item(P.path === '' ? PLACE_ICON.computer : ICON_DIR.replace('class="ico" ', ''), P.path === '' ? '此电脑' : P.path, P.path, true);
+    menu.hidden = false;
+  }
+  dropBtn.onclick = (e) => { e.stopPropagation(); openMenu(); };
+  menu.onclick = (e) => e.stopPropagation();
+  P.render = render;
+  return P;
+}
+
+const L = Pane($('#L'), false), R = Pane($('#R'), true);
+// 点别处、按 Esc 收起下拉
+document.addEventListener('click', () => { for (const m of document.querySelectorAll('.places')) m.hidden = true; });
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape') for (const m of document.querySelectorAll('.places')) m.hidden = true; });
+const sendL = $('#L .send'), sendR = $('#R .send');
+function syncSend() {
+  const ok = R.ready && L.path != null && R.path != null;
+  sendL.disabled = !ok || !L.sel.size || R.path === '';
+  sendR.disabled = !ok || !R.sel.size || L.path === '';
+}
+L.onsel = R.onsel = syncSend;
+async function send(from, to, up) {
+  const items = from.selected().map((it) => ({ name: it.name, dir: !!it.dir, size: it.size || 0 }));
+  if (!items.length) return;
+  try {
+    await invoke('ft_send', { id: FT.id, up, from: from.path, to: to.path, items, sep: from.sep });
+    from.sel.clear(); from.render();
+    poll();
+  } catch (e) { toast(String(e), 4500); }
+}
+sendL.onclick = () => send(L, R, true);
+sendR.onclick = () => send(R, L, false);
+
+// ---------- 传输列表 ----------
+const rows = new Map();          // 任务编号 -> { row, 上次的进度和时间（算速度用） }
+let lastState = 'connecting', paused = false, finished = new Set(), firstRender = true;
+function fmtWhen(sec) {
+  if (!sec) return '';
+  const d = new Date(sec * 1000), n = new Date(), p2 = (x) => String(x).padStart(2, '0');
+  const hm = p2(d.getHours()) + ':' + p2(d.getMinutes());
+  return d.toDateString() === n.toDateString() ? hm : (d.getMonth() + 1) + '-' + d.getDate() + ' ' + hm;
+}
+function renderTasks(tasks) {
+  // 一打开就已经结束的（以前的记录、关窗口期间传完的）不用再刷新目录
+  if (firstRender) { firstRender = false; for (const t of tasks) if (t.state === 'done') finished.add(t.id); }
+  const box = $('#q-list');
+  if (!tasks.length) { box.textContent = ''; box.append(el('div', 'empty', '选中文件或文件夹，点上面的“发送”')); rows.clear(); }
+  else if (box.firstChild && box.firstChild.classList.contains('empty')) box.textContent = '';
+  const seen = new Set();
+  let active = 0, speedSum = 0;
+  for (const t of tasks) {
+    seen.add(t.id);
+    let r = rows.get(t.id);
+    if (!r) {
+      const row = el('div', 'qrow');
+      const nm = el('span', 'nm'); nm.append(el('span', 'dirn', t.up ? '↑' : '↓')); nm.insertAdjacentHTML('beforeend', t.dir ? ICON_DIR : ICON_FILE); nm.append(el('b', null, t.name)); nm.title = t.name;
+      const st = el('span', 'st'); st.innerHTML = '<i><u></u></i><em></em>';
+      const sz = el('span', 'num');
+      const src = el('span', 'path', '\u200e' + t.src), dst = el('span', 'path', '\u200e' + t.dst); src.title = t.src; dst.title = t.dst;
+      const op = el('span'); const btn = el('button', null, '取消'); btn.onclick = () => invoke('ft_cancel', { id: FT.id, task: t.id }).then(poll); op.append(btn);
+      row.append(nm, st, sz, src, dst, op);
+      box.append(row);
+      r = { row, st, sz, btn, done: t.done, at: performance.now(), speed: 0 };
+      rows.set(t.id, r);
+    }
+    const now = performance.now();
+    if (t.state === 'running' && now - r.at >= 900) { r.speed = Math.max(0, (t.done - r.done) / ((now - r.at) / 1000)); r.done = t.done; r.at = now; }
+    r.row.className = 'qrow ' + t.state;
+    const pct = t.size ? Math.min(100, (t.done / t.size) * 100) : t.state === 'done' ? 100 : 0;
+    $('u', r.st).style.width = pct + '%';
+    $('i', r.st).hidden = t.state !== 'running' && t.state !== 'waiting';
+    $('em', r.st).textContent =
+      t.state === 'waiting' ? (paused ? '已暂停' : '排队中') :
+      t.state === 'running' ? `${pct.toFixed(0)}%${r.speed ? ' · ' + fmtSize(Math.round(r.speed)) + '/秒' : ''}` :
+      (t.state === 'done' ? '已完成' : t.state === 'cancelled' ? '已取消' : '失败：' + t.msg) + (t.at ? ' · ' + fmtWhen(t.at) : '');
+    $('em', r.st).title = t.msg || '';
+    r.sz.textContent = t.dir && !t.size && t.state !== 'done' ? '--' : fmtSize(t.size);
+    r.btn.hidden = t.state !== 'running' && t.state !== 'waiting';
+    if (t.state === 'running') { active++; speedSum += r.speed; }
+    if (t.state === 'waiting') active++;
+    // 有任务刚做完：把接收的那一栏刷新一下，新文件马上看得到
+    if (t.state === 'done' && !finished.has(t.id)) { finished.add(t.id); (t.up ? R : L).reload(); }
+  }
+  for (const [id, r] of rows) if (!seen.has(id)) { r.row.remove(); rows.delete(id); }
+  const done = tasks.filter((t) => t.state === 'done').length, bad = tasks.filter((t) => t.state === 'failed').length;
+  $('#q-sum').textContent = tasks.length ? `共 ${tasks.length} 项 · 已完成 ${done}${bad ? ' · 失败 ' + bad : ''}${active ? ' · 进行中 ' + active : ''}${speedSum ? ' · ' + fmtSize(Math.round(speedSum)) + '/秒' : ''}` : '';
+  $('#q-cancel').disabled = !active;
+  $('#q-clear').disabled = !tasks.some((t) => !['running', 'waiting'].includes(t.state));
+}
+$('#q-pause').onclick = () => invoke('ft_pause', { id: FT.id, paused: !paused }).then(poll);
+$('#q-cancel').onclick = () => invoke('ft_cancel', { id: FT.id, task: 0 }).then(poll);
+$('#q-clear').onclick = () => invoke('ft_clear', { id: FT.id }).then(poll);
+
+async function poll() {
+  let s;
+  try { s = await invoke('ft_state', { id: FT.id }); } catch (e) { s = { state: 'closed', message: String(e), tasks: [], paused: false }; }
+  paused = !!s.paused;
+  $('#q-pause').textContent = paused ? '全部开始' : '全部暂停';
+  const mask = $('#mask');
+  if (s.state === 'ready') {
+    mask.hidden = true;
+    if (!R.ready) { R.ready = true; R.load(null, false); }
+  } else {
+    R.ready = false;
+    mask.hidden = false;
+    mask.classList.toggle('err', s.state === 'closed');
+    mask.textContent = s.state === 'closed' ? (s.message || '连接已断开') + '。关掉这个窗口重新打开可以重连。' : '正在连接 ' + FT.remoteName + ' …';
+  }
+  if (s.state !== lastState) { lastState = s.state; syncSend(); }
+  renderTasks(s.tasks || []);
+}
+L.load(null, false);
+poll();
+setInterval(poll, 500);
+
+// 自测（只在命令行带 --files-test 启动时）：在真实窗口里把主要操作走一遍，结果交回本机程序打印
+if (FT.test) (async () => {
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const until = async (what, fn, secs) => { for (let i = 0; i < secs * 10; i++) { if (await fn()) return; await sleep(100); } throw new Error(what + '：' + secs + ' 秒没等到'); };
+  try {
+    await until('连接', () => R.ready && R.path != null, 40);
+    await L.load(FT.test);
+    const remoteHome = R.path;
+    await invoke('ft_mkdir', { id: FT.id, remote: true, dir: remoteHome, name: 'sd-win-test-' + Date.now() }).then((p) => R.load(p));
+    for (const it of L.entries) L.sel.add(it.name);
+    L.render();
+    const picked = L.sel.size, enabled = !sendL.disabled;
+    sendL.click();
+    await until('上传', async () => { const s = await invoke('ft_state', { id: FT.id }); if (s.tasks.some((t) => t.state === 'failed')) throw new Error('有任务失败：' + s.tasks.find((t) => t.state === 'failed').msg); return s.tasks.length && s.tasks.every((t) => t.state === 'done'); }, 120);
+    await sleep(1200);
+    const rows = document.querySelectorAll('#q-list .qrow').length, doneRows = document.querySelectorAll('#q-list .qrow.done').length;
+    await R.reload();
+    invoke('ft_test_report', { text: `通过：本机目录 ${L.path} 里选中 ${picked} 项，发送按钮可用=${enabled}；传输列表 ${rows} 行，其中已完成 ${doneRows} 行；远端 ${R.path} 现在有 [${R.entries.map((e) => e.name).join(', ')}]；摘要“${$('#q-sum').textContent}”` });
+  } catch (e) { invoke('ft_test_report', { text: '失败：' + e }); }
+})();
+</script>
+</body>
+</html>

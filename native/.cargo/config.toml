@@ -1,0 +1,46 @@
+# ScreenCaptureKit 需要 macOS 12.3+；设成 13 也免去链接旧版 Swift 兼容库
+[env]
+MACOSX_DEPLOYMENT_TARGET = "13.0"
+
+# 在 Mac 上交叉编译 Windows 版（mingw-w64）
+[target.x86_64-pc-windows-gnu]
+linker = "x86_64-w64-mingw32-gcc"
+# C++ 运行库（OpenH264 用到）静态链进 exe，Windows 上不用再附带 libstdc++-6.dll
+rustflags = ["-L", "native=/opt/homebrew/opt/mingw-w64/toolchain-x86_64/x86_64-w64-mingw32/lib", "-C", "link-arg=-static-libgcc", "-C", "link-arg=-static-libstdc++", "-C", "link-arg=-static"]
+
+[env.CXXSTDLIB_x86_64_pc_windows_gnu]
+value = "static=stdc++"
+
+# Windows 7 兼容版（标准库要用 nightly 的 -Zbuild-std 现编）。
+# win/mingw-msvcrt/ 下放的是 mingw 的 libmsvcrt-os.a（改名成 libmsvcrt.a），排在搜索路径最前面：
+# Rust 链接时点名要 -lmsvcrt，而 mingw 自带的那份 libmsvcrt.a 实际指向通用 C 运行库。
+# -mcrtdll=msvcrt-os：链接系统自带的老 C 运行库 msvcrt.dll。mingw 默认用的“通用 C 运行库”在没打补丁的 Windows 7 上不存在
+[target.x86_64-win7-windows-gnu]
+linker = "x86_64-w64-mingw32-gcc"
+rustflags = ["-L", "native=/Volumes/数据/SuperDesk/native/win/mingw-msvcrt/x86_64", "-L", "native=/opt/homebrew/opt/mingw-w64/toolchain-x86_64/x86_64-w64-mingw32/lib", "-C", "link-arg=-static-libgcc", "-C", "link-arg=-static-libstdc++", "-C", "link-arg=-static", "-C", "link-arg=-mcrtdll=msvcrt-os"]
+
+[target.i686-win7-windows-gnu]
+linker = "i686-w64-mingw32-gcc"
+rustflags = ["-L", "native=/Volumes/数据/SuperDesk/native/win/mingw-msvcrt/i686", "-L", "native=/opt/homebrew/opt/mingw-w64/toolchain-i686/i686-w64-mingw32/lib", "-C", "link-arg=-static-libgcc", "-C", "link-arg=-static-libstdc++", "-C", "link-arg=-static", "-C", "link-arg=-mcrtdll=msvcrt-os"]
+
+# 依赖里的 C 代码也按老 C 运行库编译，和链接时保持一致
+[env.CFLAGS_x86_64_win7_windows_gnu]
+value = "-mcrtdll=msvcrt-os"
+[env.CFLAGS_i686_win7_windows_gnu]
+value = "-mcrtdll=msvcrt-os"
+# OpenH264 是 C++ 写的：同样按老运行库编，C++ 运行库静态链进 exe
+# （C++ 代码不能加 -mcrtdll=msvcrt-os 来编：这套 mingw 的 C++ 头文件是按新运行库配置的，加了编不过。
+#  按默认方式编出来的目标文件在链接时由 libmsvcrt-os 里的兼容层接到老运行库上，最终仍只依赖 msvcrt.dll）
+[env.CXXSTDLIB_x86_64_win7_windows_gnu]
+value = "static=stdc++"
+[env.CXXSTDLIB_i686_win7_windows_gnu]
+value = "static=stdc++"
+# cc 不认识 win7 这两个目标名，告诉它用哪个 C++ 编译器和打包工具
+[env.CXX_x86_64_win7_windows_gnu]
+value = "x86_64-w64-mingw32-g++"
+[env.AR_x86_64_win7_windows_gnu]
+value = "x86_64-w64-mingw32-ar"
+[env.CXX_i686_win7_windows_gnu]
+value = "i686-w64-mingw32-g++"
+[env.AR_i686_win7_windows_gnu]
+value = "i686-w64-mingw32-ar"

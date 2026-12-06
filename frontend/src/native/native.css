@@ -1,0 +1,58 @@
+/* 原生主窗口骨架 */
+body{overflow:hidden;user-select:none;-webkit-user-select:none;cursor:default}
+*{scrollbar-width:none}
+::-webkit-scrollbar{width:0;height:0;display:none}
+[data-tauri-drag-region]{-webkit-app-region:drag}
+.app{display:flex;height:100vh}
+.right{flex:1;min-width:0;display:flex;flex-direction:column}
+.topbar{height:46px;flex:none;display:flex;align-items:center;gap:10px;padding:0 22px;border-bottom:1px solid var(--line);background:var(--card)}
+.topbar b{font-size:15px}
+.topbar .v{font-size:12.5px;color:var(--muted);pointer-events:none}
+.topbar .v.new{color:var(--warn)}
+.main-scroll{flex:1;min-height:0}
+.main{padding:18px 22px 22px}
+.main.fixed{flex:1;min-height:0;display:flex}
+.page{max-width:880px;display:flex;flex-direction:column;gap:12px}
+.page.wide{max-width:1000px}
+.sec{display:flex;align-items:center;gap:8px;margin:14px 0 8px;font-size:13px;font-weight:600;color:var(--muted)}
+.sec small{font-weight:400}
+.card-title{font-size:13px;font-weight:600;color:var(--muted);margin:0 0 8px}
+.empty{color:var(--muted);padding:30px 0;text-align:center}
+/* 小卡片（最近连接、RDP 地址） */
+.recent{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:10px}
+.rc{display:flex;gap:10px;align-items:center;background:var(--card);border:1px solid var(--line);border-radius:12px;padding:10px 12px;cursor:pointer;transition:border-color .15s,transform .15s}
+.rc:hover{border-color:var(--brand);transform:translateY(-1px)}
+.rc .os{width:34px;height:34px;border-radius:9px;background:var(--card2);display:flex;align-items:center;justify-content:center;font-size:11px;font-weight:700;color:var(--muted);flex:none;position:relative}
+.rc .os i{position:absolute;right:-2px;bottom:-2px;width:10px;height:10px;border-radius:50%;background:var(--muted);border:2px solid var(--card)}
+.rc .os i.on{background:var(--brand)}
+.rc .rb{min-width:0}
+.rc b{display:block;font-size:13.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.rc small{font:11.5px var(--mono);color:var(--muted)}
+/* 检测结果里的一行（勾 / 叹号 / 叉 + 标题 + 说明） */
+.perm{display:flex;align-items:flex-start;gap:8px;padding:6px 0}
+.perm .grow small{display:block;color:var(--muted);font-size:12px;line-height:1.35;user-select:text;-webkit-user-select:text}
+.badge{flex:none;width:20px;height:20px;border-radius:50%;display:inline-flex;align-items:center;justify-content:center;font-size:12px;font-weight:700;color:#fff;background:var(--muted);margin-top:1px}
+.badge.ok{background:var(--ok)}.badge.warn{background:var(--warn)}.badge.fail,.badge.no{background:var(--bad)}.badge.skip,.badge.na{background:#5c6570}
+.kv{display:grid;grid-template-columns:repeat(2,1fr);gap:8px;margin-top:10px}
+.kv div{background:var(--card2);border-radius:9px;padding:8px 10px}
+.kv b{display:block;font-size:17px;font-weight:650;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.kv b.sm{font-size:13px;line-height:22px}
+.kv span{font-size:11.5px;color:var(--muted)}
+.kv .bad b{color:var(--bad)}.kv .mid b{color:var(--warn)}
+.err{color:var(--bad);font-size:12.5px;min-height:18px;margin:6px 0 0}
+.ok-msg{color:var(--ok)}
+
+/* ---------------- 窄窗口（窗口铺在手机的虚拟屏上、或者被拖得很窄）----------------
+   侧栏收成底部的一排页签，内容单列；断点 720：再宽就是正常的左右两栏 */
+@media(max-width:720px){
+  .app{flex-direction:column}
+  .right{order:1;min-height:0}
+  .topbar{height:42px;padding:0 14px}
+  .mac .topbar{padding-left:82px}
+  .topbar .v{display:none}
+  .topbar .v.new{display:block;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .main{padding:12px 12px 16px}
+  .page,.page.wide{max-width:none}
+  .recent{grid-template-columns:repeat(auto-fill,minmax(150px,1fr))}
+  .kv{grid-template-columns:1fr}
+}

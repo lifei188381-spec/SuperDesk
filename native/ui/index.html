@@ -1,0 +1,1387 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SuperDesk</title>
+<style>
+:root{--bg:#f6f7f9;--card:#fff;--fg:#1c2127;--muted:#6b7480;--line:#e3e6ea;--brand:#A32931;--brand-d:#8A2229;--warn:#e8590c;--bad:#e03131}
+@media(prefers-color-scheme:dark){:root{--bg:#16191d;--card:#20242a;--fg:#e9ecef;--muted:#939ba6;--line:#30363e}}
+*{box-sizing:border-box}
+body{margin:0;font:14px/1.5 -apple-system,"Segoe UI","Microsoft YaHei",sans-serif;background:var(--bg);color:var(--fg);user-select:none;-webkit-user-select:none;cursor:default}
+main{padding:18px 18px 12px;display:flex;flex-direction:column;gap:12px;min-height:100vh}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px}
+h1{font-size:13px;font-weight:600;color:var(--muted);margin:0 0 6px}
+.code{font:600 34px/1.2 ui-monospace,Menlo,Consolas,monospace;letter-spacing:1px;user-select:text;-webkit-user-select:text;cursor:text}
+.row{display:flex;align-items:center;gap:8px}
+.dot{width:9px;height:9px;border-radius:50%;background:var(--muted);flex:none}
+.dot.online{background:var(--brand)}.dot.connecting{background:#f59f00}.dot.offline,.dot.stopped{background:var(--bad)}
+.muted{color:var(--muted);font-size:12.5px}
+button{font:inherit;border:1px solid var(--line);background:var(--card);color:var(--fg);border-radius:8px;padding:8px 14px;cursor:pointer}
+button:hover{border-color:var(--brand)}
+button.primary{background:var(--brand);border-color:var(--brand);color:#fff;font-weight:600}
+button.primary:hover{background:var(--brand-d)}
+button.link{border:0;background:none;padding:0;color:var(--muted);text-decoration:underline;font-size:12.5px}
+button:disabled{opacity:.55;cursor:default}
+.grow{flex:1}
+label{display:block;font-size:12.5px;color:var(--muted);margin-top:10px}
+select{width:100%;margin-top:4px;font:inherit;padding:7px 9px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--fg)}
+.tn{padding:8px 0;border-bottom:1px solid var(--line)}
+.tn code{font:12.5px ui-monospace,Menlo,Consolas,monospace;user-select:text;-webkit-user-select:text;cursor:text}
+.tag{display:inline-block;font-size:11.5px;padding:1px 7px;border-radius:9px;background:var(--muted);color:#fff;margin-left:6px}
+.tag.ok{background:var(--brand)}.tag.warn{background:#f59f00}.tag.fail{background:var(--bad)}
+input{width:100%;margin-top:4px;font:inherit;padding:7px 9px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--fg)}
+input:focus{outline:2px solid var(--brand);outline-offset:-1px}
+.perm{display:flex;align-items:center;gap:8px;padding:6px 0}
+.perm .grow small{display:block;color:var(--muted);font-size:12px;line-height:1.35;user-select:text;-webkit-user-select:text}
+.perm{align-items:flex-start}
+.perm button{padding:4px 10px;font-size:12.5px;flex:none}
+.badge{flex:none;width:20px;height:20px;border-radius:50%;display:inline-flex;align-items:center;justify-content:center;font-size:12px;font-weight:700;color:#fff;background:var(--muted);margin-top:1px}
+.badge.ok{background:var(--ok)}.badge.warn{background:#f59f00}.badge.fail,.badge.no{background:var(--bad)}.badge.skip,.badge.na{background:var(--muted)}
+.grade{display:flex;gap:12px;align-items:center;margin:10px 0 6px;padding:10px 12px;border-radius:10px;background:var(--bg)}
+.g-level{font:700 30px/1 ui-monospace,Menlo,Consolas,monospace;color:var(--brand);min-width:34px;text-align:center}
+.g-level.bad{color:var(--bad)}.g-level.mid{color:#f59f00}
+ol{margin:4px 0 0;padding-left:20px;font-size:12.5px;user-select:text;-webkit-user-select:text}ol li{margin-bottom:5px}
+.note{font-size:12.5px;padding:8px 10px;border-radius:8px;background:color-mix(in srgb,var(--warn) 12%,transparent);color:var(--warn)}
+.err{color:var(--bad);font-size:12.5px;min-height:18px;margin:6px 0 0}
+footer{margin-top:auto;display:flex;justify-content:space-between;align-items:center}
+[hidden]{display:none!important}
+details summary{cursor:pointer;font-weight:600}
+
+html,body{height:100%}
+body{display:flex;overflow:hidden}
+aside{width:196px;flex:none;border-right:1px solid var(--line);display:flex;flex-direction:column;padding:14px 10px 10px;background:var(--card)}
+.brand{display:flex;align-items:center;gap:8px;font-weight:700;font-size:15px;padding:2px 8px 12px}
+.brand i{width:22px;height:22px;border-radius:6px;background:var(--brand);display:inline-block}
+nav h2{font-size:11.5px;font-weight:600;color:var(--muted);margin:12px 8px 4px;letter-spacing:.5px}
+nav a{display:flex;align-items:center;gap:8px;padding:7px 10px;border-radius:8px;cursor:pointer;color:var(--fg);font-size:13.5px}
+nav a:hover{background:var(--bg)}
+nav a.on{background:color-mix(in srgb,var(--brand) 16%,transparent);color:var(--brand-d);font-weight:600}
+nav a .n{margin-left:auto;font-size:11.5px;color:var(--muted);font-weight:400}
+.acct{margin-top:auto;border-top:1px solid var(--line);padding:10px 8px 0;font-size:12.5px}
+main{flex:1;min-height:0;overflow:auto;padding:18px 22px 20px;display:block}
+/* 右半边：顶上一条页头（当前页名 + 版本与更新），下面是页面内容。页头同时是拖动窗口的把手 */
+.right{flex:1;min-width:0;display:flex;flex-direction:column}
+.topbar{height:46px;flex:none;display:flex;align-items:center;gap:10px;padding:0 22px;border-bottom:1px solid var(--line);background:var(--card)}
+.topbar b{font-size:15px}
+.topbar .v{font-size:12.5px;color:var(--muted);pointer-events:none}
+.topbar .v.new{color:var(--warn)}
+/* macOS 上红黄绿按钮浮在左侧栏顶部：给它们留出位置 */
+.mac aside{padding-top:42px}
+[data-tauri-drag-region]{-webkit-app-region:drag}
+main>section{max-width:860px}
+main h3{font-size:17px;margin:0 0 12px}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));gap:12px}
+.dev{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px;display:flex;flex-direction:column;gap:10px}
+.dev.off{opacity:.6}
+.dev .top{display:flex;gap:10px;align-items:center}
+.dev .os{width:38px;height:38px;border-radius:9px;background:var(--bg);display:flex;align-items:center;justify-content:center;font-size:11.5px;font-weight:700;color:var(--muted);flex:none}
+.dev .nm{font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.dev .id{font:12px ui-monospace,Menlo,Consolas,monospace;color:var(--muted);user-select:text;-webkit-user-select:text}
+.dev .star{margin-left:auto;border:0;background:none;font-size:17px;padding:2px 4px;color:var(--muted);cursor:pointer}
+.dev .star.on{color:#f59f00}
+.dev .acts{display:flex;gap:6px;flex-wrap:wrap}
+.dev .acts button{padding:5px 10px;font-size:12.5px}
+.radio{display:flex;gap:8px;align-items:flex-start;margin-top:10px;color:var(--fg);font-size:13.5px;cursor:pointer}
+.radio input{width:auto;margin:3px 0 0}
+.radio small{display:block;color:var(--muted);font-size:12px;line-height:1.4}
+.check{display:flex;gap:8px;align-items:center;color:var(--fg);font-size:13px;margin-top:8px}
+.check input{width:auto;margin:0}
+.danger{margin-top:12px;padding:12px 14px;border:1.5px solid var(--bad);border-radius:10px;background:color-mix(in srgb,var(--bad) 8%,transparent);font-size:13px}
+.danger ul{margin:8px 0 4px;padding-left:18px}.danger li{margin-bottom:5px}
+#toast{position:fixed;left:50%;bottom:22px;transform:translateX(-50%);background:#22272e;color:#fff;padding:9px 16px;border-radius:9px;font-size:13px;z-index:20;max-width:80vw}
+#scrim{position:fixed;inset:0;background:rgba(0,0,0,.28);z-index:9}
+#drawer{position:fixed;top:0;right:0;bottom:0;width:400px;max-width:92vw;background:var(--card);border-left:1px solid var(--line);box-shadow:-8px 0 24px rgba(0,0,0,.14);padding:18px 18px 14px;overflow:auto;z-index:10}
+.tbl{width:100%;border-collapse:collapse;font-size:12.5px;margin-top:8px}
+.tbl th{text-align:left;color:var(--muted);font-weight:500;padding:5px 6px;border-bottom:1px solid var(--line)}
+.tbl td{padding:6px;border-bottom:1px solid var(--line);vertical-align:middle;user-select:text;-webkit-user-select:text}
+.tbl button{padding:3px 8px;font-size:12px}.tbl input[type=checkbox]{width:auto;margin:0 3px 0 0}
+.tbl label{display:inline-flex;align-items:center;margin:0 10px 0 0;color:var(--fg);font-size:12.5px}
+.cnt{display:inline-block;min-width:16px;padding:0 4px;margin-left:4px;border-radius:8px;background:var(--brand);color:#fff;font-size:11px;line-height:16px;text-align:center}
+.kv{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin-top:10px}
+.kv div{background:var(--bg);border-radius:9px;padding:8px 10px}
+.kv b{display:block;font-size:17px;font-weight:650;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.kv b.sm{font-size:13px;line-height:22px}
+.kv span{font-size:11.5px;color:var(--muted)}
+.kv .bad b{color:var(--bad)}.kv .mid b{color:#f59f00}
+.empty{color:var(--muted);padding:30px 0;text-align:center}
+.logincard{max-width:380px}
+/* 滚动条：系统自带的一律隐藏（它在需要滚动时会挤占内容宽度），改用脚本画的一条细滚动条，
+   浮在内容上方、不参与排版；鼠标移到区域上或滚动时出现，可以拖 */
+*{scrollbar-width:none}
+::-webkit-scrollbar{width:0;height:0;display:none}
+.osb{position:fixed;width:6px;border-radius:3px;background:color-mix(in srgb,var(--muted) 55%,transparent);opacity:0;transition:opacity .25s,width .12s,margin-left .12s;z-index:9;pointer-events:none;touch-action:none}
+.osb:hover,.osb.drag{width:9px;margin-left:-3px;background:color-mix(in srgb,var(--muted) 80%,transparent)}
+main.fixed{overflow:hidden}
+/* 首页 */
+main>section#p-home{max-width:980px}
+.hero{display:grid;grid-template-columns:1fr;gap:14px}
+.self{position:relative;overflow:hidden;border-radius:16px;padding:26px 28px;color:#fff;background:linear-gradient(125deg,#6E1A1F 0%,#A32931 52%,#E0777C 100%);box-shadow:0 10px 30px color-mix(in srgb,var(--brand) 28%,transparent)}
+.self::before,.self::after{content:"";position:absolute;border-radius:50%;background:rgba(255,255,255,.09);pointer-events:none}
+.self::before{width:340px;height:340px;right:-90px;top:-150px}
+.self::after{width:220px;height:220px;right:120px;bottom:-140px}
+.self h1{color:rgba(255,255,255,.78);font-size:12.5px;margin:0 0 6px;letter-spacing:.5px}
+.self .two{position:relative;z-index:1;display:flex;gap:26px;align-items:stretch;flex-wrap:wrap}
+.self .code{font-size:46px;color:#fff;letter-spacing:2px}
+.self .vbox{background:rgba(255,255,255,.16);border:1px solid rgba(255,255,255,.22);border-radius:12px;padding:12px 18px;backdrop-filter:blur(4px);-webkit-backdrop-filter:blur(4px);margin-left:auto;min-width:210px}
+.self .vcode{font-size:30px;color:#fff}
+.self button.link{color:rgba(255,255,255,.85)}
+.self .st{position:relative;z-index:1;display:flex;align-items:center;gap:8px;margin-top:16px;font-size:13.5px}
+.self .st .dot{box-shadow:0 0 0 3px rgba(255,255,255,.25)}
+.self .st .dot.online{background:#d3f9d8}
+.self .muted{color:rgba(255,255,255,.72)}
+.self.off{background:linear-gradient(125deg,#495057 0%,#868e96 60%,#adb5bd 100%);box-shadow:none}
+/* 被控的三档开关：分段按钮 */
+.seg{margin-left:auto;display:flex;padding:3px;border-radius:18px;background:rgba(0,0,0,.18);border:1px solid rgba(255,255,255,.25)}
+.seg button{border:0;background:none;color:rgba(255,255,255,.82);padding:5px 14px;border-radius:15px;font-size:12.5px;transition:background .15s,color .15s}
+.seg button:hover{color:#fff}
+.seg button.on{background:#fff;color:#6E1A1F;font-weight:600;box-shadow:0 1px 4px rgba(0,0,0,.15)}
+.self.off .seg button.on{color:#495057}
+.self .sw{margin-left:auto;border:1px solid rgba(255,255,255,.4);background:rgba(255,255,255,.14);color:#fff;border-radius:16px;padding:5px 14px;font-size:12.5px;display:flex;align-items:center;gap:7px}
+.self .sw:hover{background:rgba(255,255,255,.26);border-color:#fff}
+.self .sw i{width:26px;height:14px;border-radius:7px;background:rgba(255,255,255,.35);position:relative;display:inline-block;transition:background .15s}
+.self .sw i::after{content:"";position:absolute;top:2px;left:2px;width:10px;height:10px;border-radius:50%;background:#fff;transition:left .15s}
+.self .sw.on i{background:#d3f9d8}.self .sw.on i::after{left:14px}
+#login-dlg{position:fixed;left:50%;top:50%;transform:translate(-50%,-50%);width:380px;max-width:92vw;background:var(--card);border:1px solid var(--line);border-radius:16px;box-shadow:0 16px 48px rgba(0,0,0,.28);padding:22px;z-index:12}
+#login-dlg .x{position:absolute;right:14px;top:12px;border:0;background:none;font-size:18px;color:var(--muted);padding:2px 6px}
+.acct .who{display:flex;align-items:center;gap:8px}
+.acct .av{width:28px;height:28px;border-radius:50%;background:color-mix(in srgb,var(--brand) 18%,transparent);color:var(--brand-d);display:flex;align-items:center;justify-content:center;font-weight:700;font-size:13px;flex:none}
+.self .cp{border:1px solid rgba(255,255,255,.35);background:rgba(255,255,255,.14);color:#fff;border-radius:7px;padding:3px 10px;font-size:12px;margin-left:12px;vertical-align:middle}
+.self .cp:hover{background:rgba(255,255,255,.26);border-color:#fff}
+.conn{padding:20px 22px 16px!important}
+.conn h1{font-size:14px;color:var(--fg);margin-bottom:12px}
+/* 控制设备：两个带小标题的输入框 + 主按钮。输入框是白底细边框，聚焦时描一圈品牌色，不再用灰底 */
+.ccbox{display:flex;gap:10px;align-items:stretch;flex-wrap:wrap}
+.fld{flex:1;min-width:190px;margin:0;display:flex;flex-direction:column;justify-content:center;border:1.5px solid var(--line);border-radius:12px;background:var(--card);padding:7px 14px 6px;cursor:text;transition:border-color .15s,box-shadow .15s}
+.fld.big{flex:1.25}
+.fld:hover{border-color:color-mix(in srgb,var(--brand) 45%,var(--line))}
+.fld:focus-within{border-color:var(--brand);box-shadow:0 0 0 3px color-mix(in srgb,var(--brand) 18%,transparent)}
+.fld span{font-size:11.5px;color:var(--muted);line-height:1.3}
+.fld input{border:0;background:none;padding:0;margin:1px 0 0;width:100%;font-size:16px;border-radius:0;color:var(--fg)}
+.fld input:focus{outline:none}
+.fld input::placeholder{color:color-mix(in srgb,var(--muted) 55%,transparent);font-weight:400;letter-spacing:0}
+.fld.big input{font:600 21px/1.3 ui-monospace,Menlo,Consolas,monospace;letter-spacing:1.5px}
+.ccbox>button{padding:0 26px;border-radius:12px;font-size:15px;min-height:54px}
+.ccsub{display:flex;align-items:center;gap:16px;margin-top:10px;min-height:20px;font-size:12.5px;color:var(--muted)}
+.ccsub .err{margin:0;min-height:0;margin-left:auto}
+.tiles{display:grid;grid-template-columns:repeat(3,1fr);gap:14px}
+@media(max-width:860px){.tiles{grid-template-columns:1fr}}
+.tile{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:16px 18px;cursor:pointer;display:flex;gap:14px;align-items:center;transition:border-color .15s,transform .15s}
+.tile:hover{border-color:var(--brand);transform:translateY(-1px)}
+.tile .ic{width:44px;height:44px;border-radius:12px;display:flex;align-items:center;justify-content:center;flex:none;background:color-mix(in srgb,var(--brand) 14%,transparent);color:var(--brand-d)}
+.tile .ic.b{background:color-mix(in srgb,#4c6ef5 14%,transparent);color:#4c6ef5}
+.tile .ic.o{background:color-mix(in srgb,#f59f00 16%,transparent);color:#e67700}
+.tile b{display:block;font-size:20px;font-weight:650;line-height:1.25}
+.tile span{font-size:12.5px;color:var(--muted)}
+.recent{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:10px}
+.rc{display:flex;gap:10px;align-items:center;background:var(--card);border:1px solid var(--line);border-radius:12px;padding:10px 12px;cursor:pointer;transition:border-color .15s}
+.rc:hover{border-color:var(--brand)}
+.rc .os{width:34px;height:34px;border-radius:9px;background:var(--bg);display:flex;align-items:center;justify-content:center;font-size:11px;font-weight:700;color:var(--muted);flex:none;position:relative}
+.rc .os i{position:absolute;right:-2px;bottom:-2px;width:10px;height:10px;border-radius:50%;background:var(--muted);border:2px solid var(--card)}
+.rc .os i.on{background:var(--brand)}
+.rc b{display:block;font-size:13.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.rc small{font:11.5px ui-monospace,Menlo,Consolas,monospace;color:var(--muted)}
+.vcode{font:600 22px/1.2 ui-monospace,Menlo,Consolas,monospace;letter-spacing:2px;user-select:text;-webkit-user-select:text;cursor:text}
+.sec{display:flex;align-items:center;gap:8px;margin:18px 0 8px;font-size:13px;font-weight:600;color:var(--muted)}
+.sec small{font-weight:400}
+.dev .nm small{font-weight:400;color:var(--muted);margin-left:6px}
+.dev .more{margin-left:auto;border:0;background:none;font-size:18px;line-height:1;padding:2px 6px;color:var(--muted);cursor:pointer;border-radius:6px}
+.dev .more:hover{background:var(--bg);color:var(--fg)}
+.tabs{display:flex;gap:4px;margin-bottom:10px}
+.tabs button{border:0;background:none;padding:4px 10px;border-radius:7px;color:var(--muted)}
+.tabs button.on{background:color-mix(in srgb,var(--brand) 16%,transparent);color:var(--brand-d);font-weight:600}
+#dlg{position:fixed;left:50%;top:50%;transform:translate(-50%,-50%);width:360px;max-width:92vw;background:var(--card);border:1px solid var(--line);border-radius:14px;box-shadow:0 12px 40px rgba(0,0,0,.25);padding:18px;z-index:12}
+/* 信号图标：四格信号，悬停展开网络检测详情 */
+.sig{position:relative;margin-left:auto;padding:4px 6px;border-radius:7px;cursor:default}
+.sig:hover{background:var(--bg)}
+.sig svg{display:block}
+.sig rect{fill:var(--line)}
+.sig[data-l="4"] rect{fill:var(--ok)}
+.sig[data-l="3"] rect:nth-child(-n+3){fill:#82c91e}
+.sig[data-l="2"] rect:nth-child(-n+2){fill:#f59f00}
+.sig[data-l="1"] rect:nth-child(-n+1){fill:var(--bad)}
+.sig[data-l="0"] rect{fill:color-mix(in srgb,var(--bad) 45%,var(--line))}
+.sig.busy svg{animation:blink 1s ease-in-out infinite}
+@keyframes blink{50%{opacity:.35}}
+.sig .pop{display:none;position:absolute;left:calc(100% + 6px);top:-6px;width:440px;max-height:80vh;overflow:auto;background:var(--card);border:1px solid var(--line);border-radius:12px;box-shadow:0 10px 32px rgba(0,0,0,.2);padding:14px;z-index:8;font-weight:400;font-size:13px}
+.sig:hover .pop,.sig .pop.pin{display:block}
+.sig .pop::before{content:"";position:absolute;left:-12px;top:0;width:12px;height:100%}
+.sig .kv{grid-template-columns:repeat(2,1fr)}
+/* 我的设备：左边设备树，右边这台设备的全部操作 */
+main>section#p-devices{max-width:none;display:flex;gap:14px;height:100%}
+.tree{width:290px;flex:none;overflow:auto;background:var(--card);border:1px solid var(--line);border-radius:12px;padding:8px}
+.tg{display:flex;align-items:center;gap:6px;padding:7px 8px 4px;font-size:12px;font-weight:600;color:var(--muted);cursor:pointer}
+.tg i,.tr i.fold{font-style:normal;width:12px;display:inline-block;text-align:center;font-size:10px;color:var(--muted);flex:none}
+.tr{display:flex;align-items:flex-start;gap:7px;padding:6px 8px;border-radius:8px;cursor:pointer}
+.tr:hover{background:var(--bg)}
+.tr.on{background:color-mix(in srgb,var(--brand) 16%,transparent)}
+.tr .dot{margin-top:6px}
+.tr .dot.on{background:var(--brand)}
+.tr.off .tn1{color:var(--muted)}
+.tr .tn1{font-weight:600;font-size:13.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.tr .tn2{font:11.5px ui-monospace,Menlo,Consolas,monospace;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.tr.child{margin-left:18px}
+.pane{flex:1;min-width:0;overflow:auto;padding-right:4px}
+.tin{border:1px solid transparent;background:none;font-weight:650;font-size:18px;padding:1px 6px;margin:0 0 0 -7px;width:100%;border-radius:6px;color:#fff;text-shadow:0 1px 6px rgba(0,0,0,.45)}
+.tin:hover{border-color:rgba(255,255,255,.35)}.tin:focus{background:rgba(0,0,0,.35);outline:none;border-color:rgba(255,255,255,.6)}
+.pv{position:relative;background:linear-gradient(135deg,#1c2430,#2b3a4d);border-radius:14px;overflow:hidden;aspect-ratio:16/9;max-height:62vh;width:100%;border:1px solid var(--line)}
+.pv img,.pv iframe{position:absolute;inset:0;width:100%;height:100%;border:0}
+.pv img{object-fit:cover;transition:filter .3s,transform .3s}
+.pv iframe{z-index:4;background:#000}
+.pv .shade{position:absolute;inset:0;background:linear-gradient(180deg,rgba(0,0,0,.42) 0%,rgba(0,0,0,0) 26%,rgba(0,0,0,0) 55%,rgba(0,0,0,.38) 100%);pointer-events:none;transition:background .3s}
+/* 鼠标移到“进入桌面”上：底图虚化压暗，把散开的按钮衬出来；离线的设备一直是虚化的 */
+.pv.fanopen img,.pv.dis img{filter:blur(9px) brightness(.82);transform:scale(1.06)}
+.pv.dis img{filter:blur(9px) grayscale(.5) brightness(.75)}
+.ptop{position:absolute;left:16px;right:14px;top:12px;z-index:5;display:flex;gap:10px;align-items:flex-start}
+.pname{display:flex;align-items:center;gap:6px;min-width:0}.pname .tin{flex:0 1 auto;min-width:3em}
+.pill{flex:none;display:inline-flex;align-items:center;gap:6px;background:rgba(0,0,0,.55);color:#fff;border-radius:12px;padding:2px 10px 2px 8px;font-size:12px;backdrop-filter:blur(4px);-webkit-backdrop-filter:blur(4px)}
+.pill::before{content:"";width:8px;height:8px;border-radius:50%;background:#adb5bd}
+.pill.ok::before{background:#40c057}
+#pd-info{color:rgba(255,255,255,.85);font:12px ui-monospace,Menlo,Consolas,monospace;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;text-shadow:0 1px 4px rgba(0,0,0,.5);user-select:text;-webkit-user-select:text}
+#pd-more{position:relative;flex:none;width:28px;height:28px;border-radius:50%;display:flex;align-items:center;justify-content:center;font-size:18px;color:#fff;background:rgba(0,0,0,.35);cursor:default}
+#pd-more:hover{background:rgba(0,0,0,.6)}
+#pd-more .pop{display:none;position:absolute;right:0;top:calc(100% + 6px);z-index:7;background:var(--card);border:1px solid var(--line);border-radius:10px;box-shadow:0 8px 24px rgba(0,0,0,.25);padding:10px 14px;min-width:260px;font-size:12.5px;color:var(--fg);cursor:auto}
+#pd-more:hover .pop{display:block}
+#pd-more .pop::before{content:"";position:absolute;left:0;right:0;top:-8px;height:8px}
+#pd-pop div{display:flex;justify-content:space-between;gap:18px;padding:2px 0;white-space:nowrap;user-select:text;-webkit-user-select:text}
+#pd-pop div span:first-child{color:var(--muted)}
+.pv .hint{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);z-index:2;color:#fff;font-size:15px;background:rgba(0,0,0,.5);padding:8px 18px;border-radius:18px;pointer-events:none}
+.pv .stop{position:absolute;top:10px;right:12px;z-index:6;background:rgba(0,0,0,.6);color:#fff;border-color:transparent;padding:5px 12px;font-size:12.5px;border-radius:14px}
+.pv .when{position:absolute;left:14px;bottom:10px;z-index:1;color:#e9ecef;font-size:11.5px;background:rgba(0,0,0,.45);padding:2px 8px;border-radius:8px;pointer-events:none}
+/* “进入桌面”和从它身上散开的功能按钮。.enter 这一块是悬停的范围：按钮散开后鼠标往上移过去不会收回 */
+.enter{position:absolute;left:50%;bottom:9%;transform:translateX(-50%);width:460px;max-width:96%;height:190px;z-index:3;display:flex;align-items:flex-end;justify-content:center;pointer-events:none}
+.enter.open{pointer-events:auto}
+#pv-go{pointer-events:auto;display:flex;align-items:center;gap:10px;border:0;background:none;color:#fff;font-size:22px;font-weight:600;letter-spacing:1px;padding:10px 22px;border-radius:26px;text-shadow:0 2px 10px rgba(0,0,0,.5);transition:background .2s,transform .2s}
+#pv-go svg{transition:transform .2s}
+.enter.open #pv-go,#pv-go:hover{background:rgba(255,255,255,.2);backdrop-filter:blur(6px);-webkit-backdrop-filter:blur(6px)}
+.enter.open #pv-go svg{transform:translateX(5px)}
+.fan{position:absolute;left:50%;bottom:8px;width:0;height:0}
+.fan button{position:absolute;left:0;bottom:0;width:88px;margin-left:-44px;display:flex;flex-direction:column;align-items:center;gap:6px;border:0;background:none;color:#fff;font-size:12.5px;padding:0;opacity:0;transform:translate(0,0) scale(.3);transition:transform .32s cubic-bezier(.2,.9,.3,1.35),opacity .18s;text-shadow:0 1px 5px rgba(0,0,0,.6)}
+.fan button i{width:48px;height:48px;border-radius:50%;background:rgba(255,255,255,.22);border:1px solid rgba(255,255,255,.35);display:flex;align-items:center;justify-content:center;backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);transition:background .15s,transform .15s}
+.fan button i svg{width:22px;height:22px}
+.fan button:hover i{background:rgba(255,255,255,.42);transform:scale(1.08)}
+.enter.open .fan button{opacity:1}
+.enter.open .fan button:nth-child(1){transform:translate(-168px,-58px) scale(1);transition-delay:0s}
+.enter.open .fan button:nth-child(2){transform:translate(-58px,-104px) scale(1);transition-delay:.04s}
+.enter.open .fan button:nth-child(3){transform:translate(58px,-104px) scale(1);transition-delay:.08s}
+.enter.open .fan button:nth-child(4){transform:translate(168px,-58px) scale(1);transition-delay:.12s}
+.tcards{display:grid;grid-template-columns:repeat(auto-fill,minmax(270px,1fr));gap:10px}
+.tcard{position:relative;display:flex;gap:12px;align-items:center;background:var(--card);border:1px solid var(--line);border-radius:12px;padding:12px 14px;transition:border-color .15s,box-shadow .15s}
+.tcard:hover{border-color:color-mix(in srgb,var(--brand) 60%,var(--line));box-shadow:0 4px 14px rgba(0,0,0,.07)}
+.tcard .app{position:relative;width:42px;height:42px;border-radius:11px;display:flex;align-items:center;justify-content:center;flex:none;color:#fff}
+.tcard .app svg{width:22px;height:22px}
+/* 连接状态收成应用图标右下角的一个小圆点 */
+.tcard .st{position:absolute;right:-3px;bottom:-3px;width:12px;height:12px;border-radius:50%;background:var(--muted);border:2.5px solid var(--card)}
+.tcard .st.ok{background:var(--ok)}.tcard .st.warn{background:#f59f00}.tcard .st.fail{background:var(--bad)}
+.tcard .st.wait{background:#f59f00;animation:blink 1s ease-in-out infinite}
+.tcard .tb{flex:1;min-width:0}
+.tcard input{display:block;width:100%;border:1px solid transparent;background:none;font-weight:600;font-size:14px;padding:1px 5px;margin:0 0 0 -6px;border-radius:5px}
+.tcard input:hover{border-color:var(--line)}.tcard input:focus{background:var(--bg)}
+.tcard .ty{font-size:11.5px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.tcard code{display:block;font:11.5px ui-monospace,Menlo,Consolas,monospace;margin-top:2px;color:var(--fg);user-select:text;-webkit-user-select:text;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+/* 操作按钮平时不显示，鼠标移到卡片上时直接出现在卡片右侧 */
+.tcard .ops{position:absolute;right:8px;top:8px;display:flex;gap:4px;opacity:0;transform:translateY(-2px);transition:opacity .12s,transform .12s;pointer-events:none}
+.tcard:hover .ops,.tcard .ops.keep{opacity:1;transform:none;pointer-events:auto}
+.tcard .ops button{width:28px;height:28px;padding:0;border-radius:8px;display:flex;align-items:center;justify-content:center;background:var(--card);box-shadow:0 1px 4px rgba(0,0,0,.1)}
+.tcard .ops button svg{width:15px;height:15px}
+.tcard .ops button.del:hover{border-color:var(--bad);color:var(--bad)}
+.tcard .ops button.sure{width:auto;padding:0 10px;background:var(--bad);border-color:var(--bad);color:#fff;font-size:12px}
+</style>
+</head>
+<body>
+<aside data-tauri-drag-region>
+  <div class="brand" data-tauri-drag-region><i></i>SuperDesk
+    <span class="sig busy" id="sig" data-l="">
+      <svg width="20" height="16" viewBox="0 0 20 16"><rect x="0" y="11" width="3.5" height="5" rx="1"/><rect x="5.5" y="7.5" width="3.5" height="8.5" rx="1"/><rect x="11" y="4" width="3.5" height="12" rx="1"/><rect x="16.5" y="0" width="3.5" height="16" rx="1"/></svg>
+      <div class="pop" id="sig-pop">
+        <div class="row"><h1 class="grow" style="margin:0">网络状态</h1><span class="muted" id="sig-when"></span></div>
+        <div id="net-idle" class="muted" style="margin-top:6px">正在检测…</div>
+        <div id="net-result" hidden>
+          <div class="grade"><span id="g-level" class="g-level"></span><div><b id="g-title"></b><div class="muted" id="g-text"></div></div></div>
+          <div class="kv" id="net-kv"></div>
+          <div class="perm"><span id="n-p2p-badge" class="badge"></span><span class="grow"><b>点对点直连</b><small id="n-p2p"></small></span></div>
+          <details style="margin-top:6px"><summary style="font-weight:500;font-size:13px">检测明细</summary><div id="net-steps"></div></details>
+          <div id="net-advice-box" hidden><h1 style="margin-top:10px">排障建议</h1><ol id="net-advice"></ol></div>
+          <div class="muted" id="net-note" style="margin-top:6px"></div>
+        </div>
+        <div class="row" style="margin-top:10px"><button id="btn-net">完整检测（含测速，约 15 秒）</button><span class="muted">每 5 分钟自动检测一次</span></div>
+      </div>
+    </span>
+  </div>
+  <nav>
+    <a data-page="home">首页</a>
+    <a data-page="devices">我的设备</a>
+    <a data-page="settings">设置</a>
+    <h2 id="nav-plug-h" hidden>插件</h2>
+    <a data-page="rdp" id="nav-rdp" hidden>远程桌面</a>
+    <h2 id="nav-admin-h" hidden>管理</h2>
+    <a data-page="admin" id="nav-admin" hidden>用户与设备</a>
+  </nav>
+  <div class="acct">
+    <div class="who" id="acct-who" hidden><span class="av" id="acct-av"></span><div style="min-width:0"><div id="acct-state" style="font-weight:600;color:var(--fg);white-space:nowrap;overflow:hidden;text-overflow:ellipsis"></div><button id="tn-logout" class="link">退出登录</button></div></div>
+    <button id="acct-login" class="primary" style="width:100%" hidden>登录 / 注册</button>
+  </div>
+</aside>
+<div class="right">
+<header class="topbar" data-tauri-drag-region><b id="pg-title" data-tauri-drag-region>首页</b><span class="grow" data-tauri-drag-region></span><span class="v" id="ver"></span><span class="v" id="upd"></span></header>
+<main>
+  <section id="p-home" hidden>
+    <div class="hero">
+      <div class="card" id="v-setup" hidden>
+        <h1>还没有安装被控端</h1>
+        <p id="setup-text">安装后，这台电脑会在开机时自动上线，可以随时被远程控制。</p>
+        <p id="setup-move" class="note" hidden>请先把 SuperDesk 拖进“应用程序”文件夹，再从“应用程序”里打开它。</p>
+        <button id="btn-install" class="primary">安装到这台电脑</button>
+        <p id="setup-err" class="err"></p>
+      </div>
+      <div class="self" id="v-main" hidden>
+        <div class="two">
+          <div>
+            <h1>本机设备码</h1>
+            <div><span class="code" id="code">—</span><button class="cp" id="code-copy">复制</button></div>
+          </div>
+          <div class="vbox">
+            <h1 id="vc-label">验证码</h1>
+            <div class="row" style="align-items:baseline"><span class="vcode" id="vcode">—</span><button id="vc-refresh" class="link">换一个</button></div>
+          </div>
+        </div>
+        <div class="st"><span id="dot" class="dot"></span><span id="st-text">…</span><span class="muted" id="st-sub"></span>
+          <div class="seg" id="ctl-seg">
+            <button data-m="all" title="同账号的设备直接可连；其他人凭设备码加验证码 / 访问密码也可以连">全部可控</button>
+            <button data-m="account" title="只有登录了同一个账号的设备能连这台电脑，凭设备码来的一律回绝">仅同账号</button>
+            <button data-m="off" title="这台电脑从服务器下线，任何人都连不进来；本机仍然可以去控制别的设备">关闭</button>
+          </div></div>
+      </div>
+      <div class="card conn">
+        <h1>远程控制另一台设备</h1>
+        <div class="ccbox">
+          <label class="fld big"><span>设备码</span><input id="cc-id" placeholder="000 000 000" inputmode="numeric" maxlength="13" spellcheck="false" autocomplete="off"></label>
+          <label class="fld"><span>验证码 / 访问密码</span><input id="cc-pass" placeholder="同账号的设备不用填" autocomplete="off" spellcheck="false"></label>
+          <button id="cc-go" class="primary">远程控制</button>
+        </div>
+        <div class="ccsub">也可以<button id="cc-view" class="link">仅观看</button><button id="cc-files" class="link">传输文件</button><span id="cc-msg" class="err"></span></div>
+      </div>
+      <div class="tiles" id="tiles" hidden>
+        <div class="tile" id="tl-dev"><span class="ic"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg></span><div><b id="tl-dev-n">—</b><span id="tl-dev-s">我的设备</span></div></div>
+        <div class="tile" id="tl-tn"><span class="ic b"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12h16M14 6l6 6-6 6"/><path d="M4 6v12"/></svg></span><div><b id="tl-tn-n">—</b><span id="tl-tn-s">端口隧道</span></div></div>
+        <div class="tile" id="tl-net"><span class="ic o"><svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor"><rect x="3" y="15" width="3.5" height="6" rx="1"/><rect x="8.5" y="11" width="3.5" height="10" rx="1"/><rect x="14" y="7" width="3.5" height="14" rx="1"/><rect x="19.5" y="3" width="3.5" height="18" rx="1" opacity=".35"/></svg></span><div><b id="tl-net-n">检测中</b><span id="tl-net-s">网络状态</span></div></div>
+      </div>
+      <div id="recent-box" hidden>
+        <div class="sec" style="margin:6px 0 8px">最近连接</div>
+        <div class="recent" id="recent"></div>
+      </div>
+    </div>
+
+    <!-- 只在缺授权时出现；都授权了就不显示 -->
+    <div class="card" id="perms" style="margin-top:12px" hidden>
+      <h1>还差系统授权</h1>
+      <div class="perm" id="perm-screen"><span class="badge no">!</span><span class="grow">录屏与系统录音<small>没有它，别人连上来只能看到黑屏</small></span><button data-perm="screen">去授权</button></div>
+      <div class="perm" id="perm-access"><span class="badge no">!</span><span class="grow">辅助功能<small>没有它，别人连上来不能操作键盘和鼠标</small></span><button data-perm="access">去授权</button></div>
+      <div class="muted">点“去授权”会打开系统设置的对应页面，把 SuperDesk 的开关打开即可；录屏权限打开后需要重启一次被控端。</div>
+    </div>
+
+    <div id="home-guest" class="muted" style="margin-top:14px" hidden>登录后可以看到自己账号下的设备、给设备加备注和分组、使用端口隧道。<button id="home-login" class="link">现在登录</button></div>
+  </section>
+
+  <section id="p-devices" hidden>
+    <div id="dv-need" class="empty grow" hidden>登录后这里会列出你的设备。<br><br><button id="dv-login" class="primary">登录 / 注册</button></div>
+    <div class="tree" id="tree"></div>
+    <div class="pane">
+      <div id="pane-empty" class="empty">在左边选一台设备。<br><br>在另一台电脑上装好 SuperDesk 并登录同一个账号，它就会出现在左边；也可以在“首页”输入设备码直接连接。</div>
+      <div id="pane-body" hidden>
+        <!-- 设备卡片：对方的桌面壁纸做底，名称和状态浮在左上角，中间下方是“进入桌面”，鼠标移上去其余功能从它身上散开 -->
+        <div class="pv" id="pv">
+          <img id="pv-img" hidden>
+          <div class="shade"></div>
+          <div class="ptop">
+            <div class="grow" style="min-width:0"><div class="pname"><input id="pd-name" class="tin" maxlength="40" title="点这里改备注名"><span id="pd-state" class="pill"></span></div><div id="pd-info"></div></div>
+            <span id="pd-more">⋮<div class="pop"><div id="pd-pop"></div><button id="pd-edit" style="margin-top:8px;width:100%">分组 / 访问密码</button><button id="pd-term" style="margin-top:6px;width:100%">远程终端</button></div></span>
+          </div>
+          <span class="hint" id="pv-hint" hidden></span>
+          <span class="when" id="pv-when" hidden></span>
+          <div class="enter" id="pv-enter">
+            <div class="fan" id="pd-acts"></div>
+            <button id="pv-go">进入桌面<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12h15M13 6l6 6-6 6"/></svg></button>
+          </div>
+          <button class="stop" id="pv-stop" hidden>停止观看</button>
+          <button class="stop" id="pv-wake" hidden style="top:auto;bottom:16px;right:auto;left:50%;transform:translateX(-50%);padding:7px 18px;font-size:13.5px" title="让同一局域网里在线的设备代发开机信号（这台电脑要开启网络唤醒）">远程开机</button>
+        </div>
+        <div id="pd-tn">
+          <div class="sec">端口隧道<small id="tn-sum"></small><span class="grow"></span><button id="tn-new" class="link">+ 添加隧道</button></div>
+          <div id="tn-form" class="card" style="margin-bottom:10px" hidden>
+            <div class="row" style="align-items:flex-end;flex-wrap:wrap">
+              <label style="margin:0;width:150px">名称（可不填）<input id="tn-name" maxlength="30" placeholder="例如：财务数据库"></label>
+              <label style="margin:0;flex:1;min-width:210px">类型<select id="tn-kind"><option value="forward">端口转发：本机端口 → 对方内网地址</option><option value="socks">SOCKS5 代理：访问对方整个内网</option></select></label>
+              <label style="margin:0;flex:1;min-width:170px" id="tn-target-box">对方内网的目标<input id="tn-target" placeholder="192.168.1.50:3389" spellcheck="false"></label>
+              <button id="tn-add" class="primary" style="flex:none">添加</button><button id="tn-cancel" style="flex:none">取消</button>
+            </div>
+            <p id="tn-msg" class="err"></p>
+          </div>
+          <div id="tn-cards" class="tcards"></div>
+          <div id="tn-empty" class="muted">还没有隧道。隧道把对方内网里的端口“搬”到本机，或开一个代理访问对方整个内网；优先点对点直连，打不通自动走中继。</div>
+        </div>
+        <div id="pd-notn" class="muted" style="margin-top:16px" hidden>只有同账号的设备、或加了分组的设备才能开端口隧道。点右上角“分组 / 密码”给它加一个分组即可。</div>
+      </div>
+    </div>
+  </section>
+
+
+  <section id="p-rdp" hidden>
+    <div class="card conn">
+      <h1>连接远程桌面（RDP）</h1>
+      <div class="ccrow">
+        <input id="rd-addr" placeholder="地址，例如 192.168.1.50 或 192.168.1.50:3389" spellcheck="false" autocapitalize="off" style="font:600 18px/1.3 ui-monospace,Menlo,Consolas,monospace">
+        <input id="rd-name" placeholder="备注名（可不填）" maxlength="30" style="flex:0 1 220px;min-width:140px;font-size:15px">
+        <button id="rd-go" class="primary">连接</button>
+      </div>
+      <p id="rd-msg" class="err"></p>
+      <div class="muted">这一页用的是 RDP 插件，在 SuperDesk 自己的窗口里打开（“我的设备”里隧道卡片上的“打开”走的是系统的远程桌面程序）。对较老的 Windows 兼容还不完善。<br>这里填的是这台电脑自己能直接连到的地址（同一个局域网里的机器，或有公网地址的机器）。要连对方内网里的机器，在“我的设备”里给对应设备加一条指向它 3389 端口的隧道，下面会自动列出来。</div>
+    </div>
+    <div id="rd-tn-box" hidden><div class="sec">经隧道（对方内网里的远程桌面）</div><div class="recent" id="rd-tn"></div></div>
+    <div id="rd-rec-box" hidden><div class="sec">最近连过的地址<span class="grow"></span><button id="rd-clear" class="link">清空</button></div><div class="recent" id="rd-rec"></div></div>
+  </section>
+
+  <section id="p-admin" hidden>
+    <div class="card">
+      <div class="row"><h1 class="grow" style="margin:0">账号</h1></div>
+      <table class="tbl" id="ad-users"></table>
+      <div class="row" style="margin-top:10px;align-items:flex-end">
+        <label class="grow" style="margin:0">账号名<input id="ad-name" maxlength="30" spellcheck="false"></label>
+        <label class="grow" style="margin:0">初始密码（至少 8 位）<input id="ad-pw" type="password" autocomplete="new-password"></label>
+        <label style="margin:0;width:110px;flex:none">角色<select id="ad-role"><option value="user">普通用户</option><option value="admin">管理员</option></select></label>
+        <button id="ad-add" class="primary" style="flex:none">添加</button>
+      </div>
+    </div>
+    <div class="card" style="margin-top:12px">
+      <h1>邀请码</h1>
+      <div class="muted">把邀请码发给别人，对方在登录页选“用邀请码注册”就能自己建一个普通账号。</div>
+      <table class="tbl" id="ad-invites"></table>
+      <div class="row" style="margin-top:10px;align-items:flex-end">
+        <label class="grow" style="margin:0">备注（给谁用的）<input id="iv-note" maxlength="40"></label>
+        <label style="margin:0;width:110px;flex:none">可用次数<input id="iv-max" type="number" min="1" max="1000" value="1"></label>
+        <label style="margin:0;width:130px;flex:none">有效天数（0 不限）<input id="iv-days" type="number" min="0" max="3650" value="7"></label>
+        <button id="iv-add" class="primary" style="flex:none">生成</button>
+      </div>
+    </div>
+    <div class="card" style="margin-top:12px">
+      <h1>设备归属</h1>
+      <div class="muted">在哪个账号下登录了客户端，设备就自动归到那个账号名下。也可以在这里手动调整：勾选谁，这台设备就出现在谁的“我的设备”里，不用密码就能连。</div>
+      <table class="tbl" id="ad-devices"></table>
+    </div>
+    <div class="card" style="margin-top:12px">
+      <div class="row"><h1 class="grow" style="margin:0">操作记录</h1><button id="ad-refresh">刷新</button></div>
+      <table class="tbl" id="ad-audit"></table>
+    </div>
+    <p id="ad-msg" class="err"></p>
+  </section>
+
+  <section id="p-settings" hidden>
+    <div class="card">
+      <label>设备名称<input id="f-name" maxlength="40"></label>
+      <label>服务器地址<input id="f-server" placeholder="ws://example.com:8765" spellcheck="false" autocapitalize="off"></label>
+      <label>接入密钥<input id="f-key" type="password" placeholder="留空表示不修改" autocomplete="off"></label>
+      <p id="save-msg" class="err"></p>
+      <div class="row"><button id="btn-save" class="primary">保存并重新连接</button><span class="grow"></span><button id="btn-uninstall" class="link">卸载被控端</button></div>
+    </div>
+
+    <div class="card" style="margin-top:12px">
+      <h1>别人凭设备码访问这台电脑</h1>
+      <div class="muted">同一个账号下的设备互相连接不需要密码。其他人输入这台电脑的设备码时，按下面的方式核对。连续输错 5 次会锁定 10 分钟。要完全不接受凭设备码访问，把首页的开关拨到“仅同账号”。</div>
+      <label class="radio"><input type="radio" name="am" value="temp"> <span><b>临时验证码</b>（推荐）<small>6 位数字，显示在首页，被控端每次启动换一个，也可以手动换</small></span></label>
+      <label class="radio"><input type="radio" name="am" value="fixed"> <span><b>固定密码</b><small>自己设一个密码，适合没人守着的机器</small></span></label>
+      <label class="radio"><input type="radio" name="am" value="both"> <span><b>两种都可以</b><small>验证码和固定密码都认</small></span></label>
+      <label id="am-pass-box">固定密码（至少 6 位）<input id="am-pass" type="password" autocomplete="new-password" placeholder=""></label>
+      <p id="am-msg" class="err"></p>
+      <button id="am-save" class="primary">保存</button>
+    </div>
+
+    <div class="card" id="langet-card" style="margin-top:12px" hidden>
+      <h1>给同一个内网里的其他电脑安装</h1>
+      <div class="muted">在那台电脑的浏览器里打开下面的地址，就能下载安装包，页面上还有一条可以直接粘贴到命令行的一键安装命令。那台电脑不需要能上外网：安装包经这台电脑转发，装好后也会自动借这台电脑上线。</div>
+      <div class="row" style="margin-top:8px"><code id="langet-url" class="grow" style="user-select:all;word-break:break-all"></code><button id="langet-copy">复制</button></div>
+    </div>
+
+    <div class="card" style="margin-top:12px">
+      <h1>别人经这台电脑访问内网（端口隧道）</h1>
+      <label class="radio"><input type="radio" name="tp" value="ask"> <span><b>每次询问</b>（推荐）<small>有人请求时在这台电脑上弹窗，由你选择是否同意和允许多久，默认 2 小时，到期自动断开</small></span></label>
+      <label class="radio"><input type="radio" name="tp" value="always"> <span><b>无需同意</b><small>能连上这台电脑的人都可以随时进入它所在的内网，没有提示、没有时限</small></span></label>
+      <label class="radio"><input type="radio" name="tp" value="deny"> <span><b>禁止</b><small>不允许经这台电脑访问内网</small></span></label>
+      <div id="tp-warn" class="danger" hidden>
+        <b>请确认你清楚这意味着什么：</b>
+        <ul>
+          <li>这台电脑所在的整个内部网络，将对能连上它的人<b>长期开放</b>：远程桌面、数据库、文件服务器、路由器和摄像头的管理页面，凡是这台电脑连得到的都能访问。</li>
+          <li>访问时这台电脑上<b>不会有任何提示</b>，也没有自动到期。</li>
+          <li>所有访问在内网里看起来都是这台电脑发出的，事后很难追查是谁做的。</li>
+          <li>账号密码或这台电脑的访问密码一旦泄露，等于这个内网对外敞开。</li>
+          <li>如果这不是你自己的网络，开启前应当取得网络负责人的明确同意。</li>
+        </ul>
+        <label class="check"><input type="checkbox" id="tp-ack"> 我已了解上述风险，并且有权为这个网络做这个决定</label>
+        <div class="row" style="margin-top:8px"><button id="tp-confirm" class="primary" disabled>开启免同意</button><button id="tp-cancel">取消</button></div>
+      </div>
+      <p id="tp-msg" class="err"></p>
+      <!-- 远程终端：别人能不能在这台电脑上开命令行 -->
+      <h4 style="margin:14px 0 6px">远程终端</h4>
+      <label class="radio"><input type="radio" name="tm" value="allow"> <span><b>同账号可直接打开</b>（默认）<small>同账号的设备和管理员可以直接打开命令行；凭验证码来访的人每次都要你在这台电脑上同意</small></span></label>
+      <label class="radio"><input type="radio" name="tm" value="ask"> <span><b>每次询问</b><small>任何人打开终端前都在这台电脑上弹窗，由你决定是否同意</small></span></label>
+      <label class="radio"><input type="radio" name="tm" value="deny"> <span><b>禁止</b><small>不允许远程打开这台电脑的命令行</small></span></label>
+      <p id="tm-msg" class="err"></p>
+    </div>
+
+    <div class="card" style="margin-top:12px">
+      <div class="row"><h1 class="grow" style="margin:0">插件</h1><button id="pl-refresh" class="link">刷新</button></div>
+      <div class="muted">按需安装的附加功能。装了对应的插件，隧道卡片上的“打开”就会在 SuperDesk 自己的窗口里打开，而不是调用系统里的其他程序。</div>
+      <div id="pl-list" style="margin-top:6px"></div>
+      <p id="pl-msg" class="err"></p>
+    </div>
+
+    <div class="card" style="margin-top:12px" id="pw-card" hidden>
+      <h1>修改我的登录密码</h1>
+      <label>原密码<input id="pw-old" type="password" autocomplete="current-password"></label>
+      <label>新密码（至少 8 位）<input id="pw-new" type="password" autocomplete="new-password"></label>
+      <p id="pw-msg" class="err"></p>
+      <button id="pw-save" class="primary">修改密码</button>
+    </div>
+    <div class="muted" style="margin-top:10px">远控窗口有问题时，可以<button id="btn-browser" class="link">在系统浏览器里打开控制台</button>。</div>
+  </section>
+</main>
+</div>
+<div id="toast" hidden></div>
+<div id="scrim" hidden></div>
+<div id="login-dlg" hidden>
+  <button class="x" id="login-x" title="关闭">×</button>
+  <div class="tabs"><button id="tab-login" class="on">登录</button><button id="tab-reg">用邀请码注册</button></div>
+  <div class="muted" id="login-tip"></div>
+  <label>账号<input id="tn-user" placeholder="admin" autocapitalize="off" spellcheck="false"></label>
+  <label>密码<input id="tn-pw" type="password" placeholder="至少 8 位"></label>
+  <label id="reg-box" hidden>邀请码<input id="tn-invite" autocapitalize="characters" spellcheck="false" placeholder="向管理员索取"></label>
+  <p id="login-msg" class="err"></p>
+  <button id="tn-login-btn" class="primary" style="width:100%">登录</button>
+</div>
+<div id="dlg" hidden>
+  <h3 style="margin:0 0 4px" id="dlg-title"></h3>
+  <div class="muted" id="dlg-sub"></div>
+  <label>备注名<input id="dlg-remark" maxlength="40" placeholder="不填就显示设备自己的名字"></label>
+  <label id="dlg-tag-box">分组<input id="dlg-tag" maxlength="20" list="dlg-tags" placeholder="例如：公司、客户 A（留空表示不分组）"><datalist id="dlg-tags"></datalist></label>
+  <label id="dlg-pass-box">访问密码（固定密码或当前验证码）<input id="dlg-pass" autocomplete="off" spellcheck="false"></label>
+  <div class="muted" id="dlg-tip" style="margin-top:8px"></div>
+  <div class="row" style="margin-top:14px"><button id="dlg-save" class="primary">保存</button><button id="dlg-cancel">取消</button><span class="grow"></span><button id="dlg-remove" class="link">从列表里移除</button></div>
+</div>
+<script>
+const invoke = window.__TAURI__.core.invoke;
+const $ = (id) => document.getElementById(id);
+const el = (tag, text, attrs) => { const e = document.createElement(tag); if (text != null) e.textContent = text; Object.assign(e, attrs || {}); return e; };
+const TEXT = { online: '在线，可以被远程控制', connecting: '正在连接服务器…', offline: '未连接', stopped: '被控端没有运行', disabled: '被控已关闭，别人连不到这台电脑' };
+let filled = false, autoInstallTried = false, selfId = '', lastS = null;
+
+function fmtCode(id) { return id ? id.replace(/(\d{3})(?=\d)/g, '$1 ') : '—'; }
+let toastTimer; function toast(m) { const t = $('toast'); t.textContent = m; t.hidden = false; clearTimeout(toastTimer); toastTimer = setTimeout(() => (t.hidden = true), 4000); }
+
+// ---------- 本机状态 ----------
+async function refresh() {
+  let s;
+  try { s = await invoke('get_state'); } catch (e) { return; }
+  lastS = s;
+  // 后台已升级而界面还是旧的：自动重启界面（有远控窗口开着时不动，等关了再说）。
+  // 注意：这一行在 0.11.0 重写页面时丢过一次，导致界面一直停在“正在自动升级”
+  if (s.status && s.status.version && s.status.version !== s.version) invoke('restart_if_updated').catch(() => {});
+  const mac = s.platform === 'macos';
+  $('v-setup').hidden = s.installed;
+  $('v-main').hidden = !s.installed;
+  $('setup-move').hidden = !s.needsMove;
+  $('btn-install').hidden = s.needsMove;
+  $('setup-text').textContent = mac
+    ? '安装后，这台 Mac 会在登录时自动上线，可以随时被远程控制。'
+    : '安装后，这台电脑会在开机时自动上线，可以随时被远程控制（包括锁屏和登录界面）。';
+  $('ver').textContent = '版本 ' + s.version; selfId = s.id;
+  // 还没装被控端（macOS 首次打开）：不等人去点按钮，自动装上。只自动试一次，失败了留给页面上的按钮
+  if (!s.installed && !s.needsMove && !autoInstallTried) {
+    autoInstallTried = true;
+    invoke('install_agent').then(refresh).catch((e) => { $('setup-err').textContent = String(e); });
+  }
+  // 设置页的两组单选：没有正在改的时候跟随实际配置
+  if ($('tp-warn').hidden) document.querySelectorAll('input[name=tp]').forEach((r) => (r.checked = r.value === s.tunnelPolicy));
+  document.querySelectorAll('input[name=tm]').forEach((r) => (r.checked = r.value === (s.termPolicy || 'allow')));
+  if (!amDirty) { document.querySelectorAll('input[name=am]').forEach((r) => (r.checked = r.value === s.access.mode)); amSync(); }
+  if (!filled) { $('f-name').value = s.name; $('f-server').value = s.server; filled = true; }
+  $('btn-uninstall').textContent = mac ? '停用被控端' : '卸载 SuperDesk';
+  // 系统授权：只在缺的时候出现
+  const p = mac && s.installed && s.perms ? s.perms : null;
+  $('perm-screen').hidden = !p || p.screen; $('perm-access').hidden = !p || p.access;
+  $('perms').hidden = !p || (p.screen && p.access);
+  if (!s.installed) return;
+
+  $('code').textContent = fmtCode(s.id);
+  $('langet-card').hidden = !s.lanGet; $('langet-url').textContent = s.lanGet || '';
+  const a = s.access, st = s.status || {};
+  // 验证码只在“全部可控”时有意义；另外两档下说明现在是什么状态
+  const guest = (s.controlMode || 'all') === 'all' && a.mode !== 'off';
+  const temp = guest && (a.mode === 'temp' || a.mode === 'both');
+  $('vc-label').textContent = temp ? '验证码' : guest ? '访问方式' : '凭设备码访问';
+  $('vcode').textContent = temp ? (a.code ? a.code.replace(/(\d{3})(\d{3})/, '$1 $2') : '…') : guest ? '固定密码' : s.controlMode === 'off' ? '被控已关闭' : '不接受';
+  $('vcode').style.fontSize = temp ? '' : '18px'; $('vcode').style.letterSpacing = temp ? '' : '0';
+  $('vc-refresh').hidden = !temp;
+  $('dot').className = 'dot ' + (st.state || 'stopped');
+  // 被控三档：以标记文件为准（被控端一两秒内跟上）
+  const cm = s.controlMode || 'all';
+  $('v-main').classList.toggle('off', cm === 'off');
+  document.querySelectorAll('#ctl-seg button').forEach((b) => b.classList.toggle('on', b.dataset.m === cm));
+  if (cm === 'off' && st.state !== 'disabled') st.state = 'disabled';
+  $('st-text').textContent = st.sessions > 0 ? `正在被远程控制（${st.sessions} 个连接）` : (TEXT[st.state] || st.state);
+  $('st-sub').textContent = ' · ' + (st.state === 'offline' && st.message ? st.message + ' · ' : '') + s.name + (guest && a.mode === 'both' ? ' · 固定密码也可用' : '');
+}
+
+async function act(btn, errEl, fn) {
+  btn.disabled = true; errEl.textContent = '';
+  try { await fn(); } catch (e) { errEl.textContent = String(e); }
+  btn.disabled = false; refresh();
+}
+
+$('btn-install').onclick = (e) => act(e.target, $('setup-err'), () => invoke('install_agent'));
+$('btn-browser').onclick = (e) => act(e.target, $('save-msg'), () => invoke('open_browser'));
+$('btn-save').onclick = (e) => act(e.target, $('save-msg'), async () => {
+  await invoke('save_settings', { server: $('f-server').value, key: $('f-key').value, name: $('f-name').value });
+  $('f-key').value = ''; $('save-msg').textContent = '已保存';
+});
+$('btn-uninstall').onclick = (e) => act(e.target, $('save-msg'), () => invoke('uninstall_agent'));
+document.querySelectorAll('[data-perm]').forEach((b) => b.onclick = () => invoke('open_perm', { kind: b.dataset.perm }));
+document.querySelectorAll('#ctl-seg button').forEach((b) => b.onclick = async () => {
+  const m = b.dataset.m;
+  try {
+    await invoke('set_control', { mode: m });
+    toast({ all: '全部可控：同账号直接连，其他人凭设备码加验证码也可以连', account: '仅同账号可控：凭设备码来的一律回绝', off: '已关闭被控：这台电脑已从服务器下线' }[m]);
+  } catch (e) { toast(String(e)); }
+  refresh();
+});
+$('langet-copy').onclick = () => { const u = $('langet-url').textContent; if (u) navigator.clipboard.writeText(u).then(() => toast('地址已复制'), () => toast('复制失败')); };
+$('code-copy').onclick = () => { if (selfId) navigator.clipboard.writeText(selfId).then(() => toast('设备码已复制'), () => toast('复制失败')); };
+$('vc-refresh').onclick = () => invoke('refresh_code').then(() => { $('vcode').textContent = '…'; setTimeout(refresh, 1500); }).catch((e) => toast(String(e)));
+
+// ---------- 凭设备码访问的方式 ----------
+let amDirty = false;
+function amSync() {
+  const v = (document.querySelector('input[name=am]:checked') || {}).value;
+  $('am-pass-box').hidden = !(v === 'fixed' || v === 'both');
+  $('am-pass').placeholder = lastS && lastS.access.fixed ? '已经设过；留空表示不改' : '';
+}
+document.querySelectorAll('input[name=am]').forEach((r) => r.onchange = () => { amDirty = true; amSync(); });
+$('am-pass').oninput = () => (amDirty = true);
+$('am-save').onclick = (e) => act(e.target, $('am-msg'), async () => {
+  await invoke('set_access', { mode: document.querySelector('input[name=am]:checked').value, pass: $('am-pass').value });
+  $('am-pass').value = ''; amDirty = false; $('am-msg').textContent = '已保存';
+});
+
+// ---------- 远程终端设置 ----------
+document.querySelectorAll('input[name=tm]').forEach((r) => r.onchange = async () => {
+  $('tm-msg').textContent = '';
+  try { await invoke('set_term_policy', { policy: r.value }); $('tm-msg').textContent = '已保存'; } catch (e) { $('tm-msg').textContent = String(e); }
+  refresh();
+});
+
+// ---------- 隧道授权方式 ----------
+async function setPolicy(policy) {
+  $('tp-msg').textContent = '';
+  try { await invoke('set_tunnel_policy', { policy }); $('tp-msg').textContent = '已保存'; } catch (e) { $('tp-msg').textContent = String(e); }
+  $('tp-warn').hidden = true; $('tp-ack').checked = false; $('tp-confirm').disabled = true; refresh();
+}
+document.querySelectorAll('input[name=tp]').forEach((r) => r.onchange = () => {
+  // 免同意要先看完风险说明、勾选确认才生效；其余两种直接保存
+  if (r.value === 'always') { $('tp-warn').hidden = false; } else setPolicy(r.value);
+});
+$('tp-ack').onchange = () => ($('tp-confirm').disabled = !$('tp-ack').checked);
+$('tp-confirm').onclick = () => setPolicy('always');
+$('tp-cancel').onclick = () => { $('tp-warn').hidden = true; $('tp-ack').checked = false; $('tp-confirm').disabled = true; refresh(); };
+
+// ---------- 网络状态（信号图标）----------
+const MARK = { ok: '✓', warn: '!', fail: '×', skip: '–' };
+function row(state, title, detail) {
+  const d = el('div', null, { className: 'perm' });
+  const t = el('span', null, { className: 'grow' });
+  t.append(el('b', title), el('small', detail));
+  d.append(el('span', MARK[state] || '?', { className: 'badge ' + state }), t); return d;
+}
+const SIG_LEVEL = { S: 4, A: 4, B: 3, C: 2, D: 1, '×': 0, '-': 0 };
+let netBusy = false, netFull = null;   // netFull：最近一次完整检测的速率，轻量检测不测速，沿用它
+function showNet(r) {
+  const m = { ...(r.metrics || {}) };
+  if (r.quick && netFull) { m.upMbps = netFull.upMbps; m.downMbps = netFull.downMbps; m.udpLoss = netFull.udpLoss; }
+  if (!r.quick) netFull = r.metrics;
+  const num = (v, unit) => v == null ? '—' : v + unit;
+  const cell = (label, value, cls, small) => { const d = el('div'); if (cls) d.className = cls; const b = el('b', value); if (small) b.className = 'sm'; d.append(b, el('span', label)); return d; };
+  const lvl = (v, mid, bad, rev) => v == null ? '' : (rev ? v < bad : v > bad) ? 'bad' : (rev ? v < mid : v > mid) ? 'mid' : '';
+  const NAT = { public: '公网直连', cone: '锥形（适合直连）', symmetric: '对称型（难直连）', blocked: 'UDP 不通', unknown: '未测出' };
+  $('net-kv').replaceChildren(
+    cell('延迟', num(m.rtt, ' ms'), lvl(m.rtt, 60, 150)),
+    cell('抖动 / 丢包', (m.jitter == null ? '—' : m.jitter + ' ms') + ' / ' + (m.loss == null ? '—' : m.loss + '%'), lvl(m.loss, 3, 8)),
+    cell('上行（被控时用）', m.upMbps == null ? '点下面测速' : m.upMbps + ' Mbps', lvl(m.upMbps, 10, 3, true), m.upMbps == null),
+    cell('下行（控制别人时用）', m.downMbps == null ? '点下面测速' : m.downMbps + ' Mbps', lvl(m.downMbps, 10, 3, true), m.downMbps == null),
+    cell('NAT 类型', NAT[m.nat] || '—', m.nat === 'blocked' ? 'bad' : m.nat === 'symmetric' ? 'mid' : '', true),
+    cell('大流量 UDP 丢包', m.udpLoss == null ? '点下面测速' : m.udpLoss + '%', lvl(m.udpLoss, 3, 8), true),
+    cell('公网出口', m.public || '—', '', true),
+    cell('本机地址 · IPv6 · 代理', (m.local || '—') + ' · ' + (m.ipv6 ? '有' : '无') + ' · ' + (m.proxy ? '经过代理' : '无'), m.proxy ? 'mid' : '', true),
+  );
+  $('g-level').textContent = r.grade.level; $('g-title').textContent = '连接质量：' + r.grade.title; $('g-text').textContent = r.grade.text;
+  $('g-level').className = 'g-level ' + ({ S: '', A: '', B: 'mid', C: 'mid' }[r.grade.level] ?? 'bad');
+  const lv = r.p2p.level;
+  $('n-p2p-badge').className = 'badge ' + (lv === 'direct' ? 'ok' : lv === 'none' ? 'fail' : 'warn');
+  $('n-p2p-badge').textContent = lv === 'direct' ? '✓' : lv === 'none' ? '×' : '!';
+  $('n-p2p').textContent = r.p2p.text;
+  $('net-steps').replaceChildren(...r.steps.map((x) => row(x.state, x.title, x.detail)));
+  const adv = r.advice.filter((a) => a !== '没有发现问题');
+  $('net-advice').replaceChildren(...adv.map((a) => el('li', a)));
+  $('net-advice-box').hidden = !adv.length;
+  $('net-note').textContent = r.quick ? '' : (r.note || '');
+  $('net-idle').hidden = true; $('net-result').hidden = false;
+  $('sig').dataset.l = SIG_LEVEL[r.grade.level] ?? 0;
+  $('tl-net-n').textContent = r.grade.level === '×' ? '连不上' : r.grade.title + '（' + r.grade.level + '）';
+  $('tl-net-s').textContent = '网络状态' + (m.rtt != null ? ' · 延迟 ' + m.rtt + ' ms' : '');
+  $('sig-when').textContent = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) + (r.quick ? '' : ' 完整检测');
+}
+async function netCheck(full) {
+  if (netBusy) return;
+  netBusy = true; $('sig').classList.add('busy');
+  const btn = $('btn-net'); if (full) { btn.disabled = true; btn.textContent = '检测中，约 15 秒…'; }
+  try {
+    // 兜底：一分钟还没结果就当失败，不让界面一直停在“检测中”
+    const r = await Promise.race([invoke(full ? 'net_diagnose' : 'net_quick'), new Promise((_, rej) => setTimeout(() => rej('超过一分钟没有结果'), 60000))]);
+    showNet(r);
+  } catch (err) {
+    if ($('net-result').hidden) $('net-idle').textContent = '检测失败：' + err;
+    $('sig').dataset.l = 0;
+  }
+  netBusy = false; $('sig').classList.remove('busy');
+  btn.disabled = false; btn.textContent = '完整检测（含测速，约 15 秒）';
+}
+$('btn-net').onclick = () => netCheck(true);
+// 点一下图标把详情钉住（再点收起），方便去点里面的按钮和展开明细
+$('sig').onclick = (e) => { if (!e.target.closest('.pop')) $('sig-pop').classList.toggle('pin'); };
+document.addEventListener('click', (e) => { if (!e.target.closest('#sig')) $('sig-pop').classList.remove('pin'); });
+setTimeout(() => netCheck(false), 1500); setInterval(() => netCheck(false), 5 * 60000);
+
+// ---------- 浮动滚动条 ----------
+// 给一个可滚动的区域配一条浮在上面的滚动条：位置按区域在窗口里的实际位置算，所以不占区域自己的宽度
+function overlayScroll(c) {
+  const th = el('div', null, { className: 'osb' }); document.body.append(th);
+  let hideT = null, drag = null;
+  const place = () => {
+    const r = c.getBoundingClientRect(), sh = c.scrollHeight, ch = c.clientHeight;
+    if (sh <= ch + 1 || r.height < 40 || !c.offsetParent) { th.style.opacity = 0; th.style.pointerEvents = 'none'; return false; }
+    const h = Math.max(30, (r.height - 8) * ch / sh);
+    th.style.height = h + 'px'; th.style.left = (r.right - 9) + 'px';
+    th.style.top = (r.top + 4 + (r.height - 8 - h) * (c.scrollTop / (sh - ch))) + 'px';
+    return true;
+  };
+  const show = () => {
+    if (!place()) return;
+    th.style.opacity = 1; th.style.pointerEvents = 'auto';
+    clearTimeout(hideT); if (!drag) hideT = setTimeout(() => { th.style.opacity = 0; th.style.pointerEvents = 'none'; }, 1300);
+  };
+  c.addEventListener('scroll', show, { passive: true });
+  c.addEventListener('mouseenter', show);
+  c.addEventListener('mouseleave', () => { if (!drag) { clearTimeout(hideT); hideT = setTimeout(() => { th.style.opacity = 0; th.style.pointerEvents = 'none'; }, 400); } });
+  th.addEventListener('mouseenter', () => clearTimeout(hideT));
+  th.addEventListener('mouseleave', show);
+  th.addEventListener('pointerdown', (e) => { drag = { y: e.clientY, top: c.scrollTop }; th.classList.add('drag'); th.setPointerCapture(e.pointerId); e.preventDefault(); });
+  th.addEventListener('pointermove', (e) => {
+    if (!drag) return;
+    const r = c.getBoundingClientRect(), room = r.height - 8 - th.offsetHeight;
+    if (room > 0) c.scrollTop = drag.top + (e.clientY - drag.y) * (c.scrollHeight - c.clientHeight) / room;
+  });
+  const end = () => { if (drag) { drag = null; th.classList.remove('drag'); show(); } };
+  th.addEventListener('pointerup', end); th.addEventListener('pointercancel', end);
+  window.addEventListener('resize', () => { if (th.style.opacity === '1') place(); });
+}
+for (const c of [document.querySelector('main'), $('tree'), document.querySelector('.pane'), $('sig-pop')]) overlayScroll(c);
+
+// ---------- 页面切换 ----------
+let page = 'home', loggedIn = false, lastT = null, isAdmin = false;
+const PAGE_TITLE = { home: '首页', devices: '我的设备', settings: '设置', admin: '用户与设备', rdp: '远程桌面' };
+if (/Mac/.test(navigator.userAgent)) document.documentElement.classList.add('mac');
+function showPage(p) {
+  page = p; $('pg-title').textContent = PAGE_TITLE[p] || '';
+  document.querySelectorAll('nav a').forEach((a) => a.classList.toggle('on', a.dataset.page === p));
+  for (const id of ['home', 'devices', 'admin', 'settings', 'rdp']) $('p-' + id).hidden = p !== id;
+  if (p === 'rdp') renderRdp();
+  document.querySelector('main').classList.toggle('fixed', p === 'devices');
+  if (p === 'settings') loadPlugins();
+  if (p !== 'devices') stopWatch();
+  if (p === 'admin') loadAdmin();
+}
+document.querySelectorAll('nav a').forEach((a) => a.onclick = () => showPage(a.dataset.page));
+
+// ---------- 输入设备码连接 ----------
+const call = (msg) => invoke('server_call', { msg });
+// 远程开机：服务器在同一局域网里找一台在线的被控端代发魔术包。接口：call({ type: 'wake', device }) → { relays: [名字], macs }
+async function wakeDevice(d, btn) {
+  if (btn) btn.disabled = true;
+  try { const r = await call({ type: 'wake', device: d.id }); toast('已经让“' + r.relays.join('、') + '”发出开机信号，稍等一两分钟看设备是否上线'); }
+  catch (e) { toast('开机失败：' + String(e).replace(/^Error:\s*/, '')); }
+  if (btn) setTimeout(() => (btn.disabled = false), 5000);
+}
+const digits = (v) => String(v || '').replace(/\D/g, '');
+$('cc-id').oninput = () => { const d = digits($('cc-id').value).slice(0, 9); $('cc-id').value = d.replace(/(\d{3})(?=\d)/g, '$1 '); };
+async function connectByCode(btn, mode, view, files) {
+  btn.disabled = true; $('cc-msg').textContent = '';
+  try {
+    const id = digits($('cc-id').value), pass = $('cc-pass').value.trim();
+    if (id.length !== 9) throw '设备码是 9 位数字';
+    if (id === selfId) throw '这是本机的设备码';
+    if (!loggedIn) { openLogin(); throw '请先登录（或用邀请码注册一个账号）'; }
+    const d = await call({ type: 'device-peek', device: id });
+    const saved = lastT && lastT.book && lastT.book[id] && lastT.book[id].pass;
+    if (!d.mine) {
+      if (!d.guestOk) throw '对方的客户端版本太旧，不支持凭设备码访问，请让对方先升级';
+      if (!pass && !saved) throw '请输入对方的验证码或访问密码';
+      // 连过的设备记进“最近连接”，密码一并记住（下次点卡片直接连；隧道也用它）
+      await invoke('book_set', { id, patch: { name: d.name, platform: d.platform, last: Date.now(), ...(pass ? { pass } : {}) } });
+    }
+    await invoke('open_remote', { device: id, name: d.name, mode, view, files, pass: pass || null });
+    $('cc-pass').value = '';
+  } catch (e) { $('cc-msg').textContent = String(e); }
+  btn.disabled = false; refreshTunnels();
+}
+$('cc-go').onclick = (e) => connectByCode(e.target, 'office', false, false);
+$('cc-view').onclick = (e) => connectByCode(e.target, 'office', true, false);
+$('cc-files').onclick = (e) => connectByCode(e.target, 'office', false, true);
+for (const id of ['cc-id', 'cc-pass']) $(id).onkeydown = (e) => { if (e.key === 'Enter') $('cc-go').click(); };
+
+// ---------- 我的设备：左边设备树 ----------
+const OSN = { darwin: 'Mac', win32: 'Win', windows: 'Win', linux: 'Linux' };
+const OSFULL = { darwin: 'macOS', win32: 'Windows', windows: 'Windows', linux: 'Linux' };
+const ago = (ts) => { if (!ts) return ''; const m = Math.floor((Date.now() - ts) / 60000); return m < 1 ? '刚刚' : m < 60 ? m + ' 分钟前' : m < 1440 ? Math.floor(m / 60) + ' 小时前' : m < 2880 ? '昨天' : new Date(ts).toLocaleDateString([], { month: '2-digit', day: '2-digit' }); };
+let treeKey = '', selId = localStorage.getItem('sel') || '', devIndex = new Map(), allTags = [];
+const folded = new Set(JSON.parse(localStorage.getItem('folded') || '[]'));
+const toggleFold = (k) => { folded.has(k) ? folded.delete(k) : folded.add(k); localStorage.setItem('folded', JSON.stringify([...folded])); treeKey = ''; if (lastT) renderTree(lastT); };
+function deviceGroups(t) {
+  const book = t.book || {};
+  const byId = new Map(t.devices.map((d) => [d.id, d]));
+  const info = (id) => { const d = byId.get(id), b = book[id] || {}; return { id, name: (d && d.name) || b.name || id, platform: (d && d.platform) || b.platform || '', via: (d && d.via) || '', lan: (d && d.lan) || '', pub: (d && d.pub) || '', parent: (d && d.parent) || '', version: (d && d.version) || '', seen: (d && d.seen) || 0, online: !!(d && d.online !== false), mine: !!(d && d.mine), guestOk: !d || d.guestOk !== false, remark: b.remark || '', tag: b.tag || '', last: b.last || 0, pass: !!b.pass, admin: !!(d && d.admin), wp: (d && d.wp) || 0, wol: !!(d && d.wol) }; };
+  const sortFn = (a, b) => b.online - a.online || (a.remark || a.name).localeCompare(b.remark || b.name);
+  const mine = t.devices.filter((d) => d.mine).map((d) => info(d.id)).sort((a, b) => (b.id === selfId) - (a.id === selfId) || sortFn(a, b));
+  const others = Object.keys(book).filter((id) => !(byId.get(id) || {}).mine).map(info);
+  const tags = [...new Set(others.filter((d) => d.tag).map((d) => d.tag))].sort((a, b) => a.localeCompare(b));
+  const groups = [];
+  if (mine.length) groups.push({ title: '同账号的设备', list: mine });
+  tags.forEach((tag) => groups.push({ title: tag, list: others.filter((d) => d.tag === tag).sort(sortFn) }));
+  const hist = others.filter((d) => !d.tag && d.last).sort((a, b) => b.last - a.last).slice(0, 12);
+  if (hist.length) groups.push({ title: '最近连接', list: hist });
+  // 经某台设备桥接上线的子内网设备，跟着它的桥接点走：桥接点在哪个分组，它就挂在那个分组里桥接点的下面
+  const where = new Map(); groups.forEach((g) => g.list.forEach((d) => where.set(d.id, g)));
+  for (const d of t.devices) {
+    const pg = d.parent && where.get(d.parent);
+    if (!pg || d.id === selfId) continue;
+    const cg = where.get(d.id);
+    if (cg === pg) continue;
+    if (cg) cg.list = cg.list.filter((x) => x.id !== d.id);
+    pg.list.push(info(d.id)); where.set(d.id, pg);
+  }
+  for (let i = groups.length - 1; i >= 0; i--) if (!groups[i].list.length) groups.splice(i, 1);
+  // 管理员能看到其余所有登记过的设备：单独一组，不和“同账号”混在一起
+  const shown = new Set(groups.flatMap((g) => g.list.map((d) => d.id)));
+  const rest = t.devices.filter((d) => d.admin && !d.mine && !shown.has(d.id)).map((d) => info(d.id)).sort(sortFn);
+  // 这一组里的子内网设备，如果它的桥接点已经在前面某个分组里，同样挂过去
+  const restKeep = [];
+  for (const d of rest) { const pg = d.parent && where.get(d.parent); if (pg) { pg.list.push(d); where.set(d.id, pg); } else restKeep.push(d); }
+  if (restKeep.length) groups.push({ title: '其他设备（管理员可见）', list: restKeep });
+  return { groups, tags };
+}
+function renderTree(t) {
+  const { groups, tags } = deviceGroups(t);
+  allTags = tags;
+  devIndex = new Map(groups.flatMap((g) => g.list.map((d) => [d.id, d])));
+  if (selId && !devIndex.has(selId)) selId = '';
+  // 第一次进来默认选第一台不是本机的在线设备
+  if (!selId) { const first = [...devIndex.values()].find((d) => d.id !== selfId && d.online) || [...devIndex.values()][0]; if (first) selId = first.id; }
+  renderPane();
+  // “几分钟前”会随时间变，所以按分钟取整也算进去；没变化就不重画，免得打断点击
+  const key = JSON.stringify(groups) + selId + selfId + [...folded].join() + Math.floor(Date.now() / 60000) + t.tunnels.map((x) => x.device).join();
+  if (key === treeKey) return;
+  treeKey = key;
+  const tnCount = (id) => t.tunnels.filter((x) => x.device === id).length;
+  const rowOf = (d, kids, child) => {
+    const r = el('div', null, { className: 'tr' + (d.online ? '' : ' off') + (d.id === selId ? ' on' : '') + (child ? ' child' : '') });
+    // 名下挂着子内网设备的：前面给一个折叠箭头
+    const fold = el('i', kids ? (folded.has('d:' + d.id) ? '▸' : '▾') : '', { className: 'fold' });
+    if (kids) fold.onclick = (e) => { e.stopPropagation(); toggleFold('d:' + d.id); };
+    const body = el('div'); body.style.minWidth = '0'; body.style.flex = '1';
+    // 第一行：名称 + 右侧的上次连接时间；第二行：设备码 · 对方内网地址
+    const l1 = el('div'); l1.style.cssText = 'display:flex;align-items:baseline;gap:6px';
+    const n1 = el('span', (d.remark || d.name) + (d.id === selfId ? '（本机）' : ''), { className: 'tn1' }); n1.style.flex = '1';
+    l1.append(n1);
+    if (kids) l1.append(el('span', '+' + kids, { className: 'muted', title: kids + ' 台子内网设备' }));
+    if (tnCount(d.id)) l1.append(el('span', tnCount(d.id), { className: 'cnt', title: '隧道数' }));
+    const when = d.last ? ago(d.last) : !d.online && d.seen ? '离线' : '';
+    if (when) { const w = el('span', when, { className: 'muted', title: d.last ? '上次连接' : '' }); w.style.cssText = 'font-size:11.5px;flex:none'; l1.append(w); }
+    const bits = [fmtCode(d.id)]; if (d.lan) bits.push(d.lan);
+    body.append(l1, el('div', bits.join(' · '), { className: 'tn2' }));
+    r.append(fold, el('span', null, { className: 'dot' + (d.online ? ' on' : ''), title: d.online ? '在线' : '离线' }), body);
+    r.title = `${d.name}\n设备码 ${fmtCode(d.id)}${d.lan ? '\n内网地址 ' + d.lan : ''}${d.via ? '\n经 ' + d.via + ' 桥接上线' : ''}${d.last ? '\n上次连接 ' + new Date(d.last).toLocaleString() : ''}`;
+    r.onclick = () => select(d.id);
+    return r;
+  };
+  $('tree').replaceChildren(...groups.flatMap((g) => {
+    const gk = 'g:' + g.title, closed = folded.has(gk);
+    const head = el('div', null, { className: 'tg' }); head.append(el('i', closed ? '▸' : '▾'), el('span', `${g.title}（${g.list.length}）`));
+    head.onclick = () => toggleFold(gk);
+    if (closed) return [head];
+    // 经另一台设备桥接上线的子内网设备，折叠到它的桥接点下面
+    const ids = new Set(g.list.map((d) => d.id));
+    const kidsOf = (id) => g.list.filter((d) => d.parent === id);
+    const rows = [];
+    for (const d of g.list) {
+      if (d.parent && ids.has(d.parent)) continue;
+      const kids = kidsOf(d.id);
+      rows.push(rowOf(d, kids.length, false));
+      if (kids.length && !folded.has('d:' + d.id)) kids.forEach((k) => rows.push(rowOf(k, 0, true)));
+    }
+    return [head, ...rows];
+  }));
+  if (!groups.length) $('tree').replaceChildren(el('div', '还没有设备', { className: 'empty' }));
+}
+function select(id) {
+  if (id === selId) return;
+  stopWatch(); selId = id; localStorage.setItem('sel', id); paneKey = ''; tnKey = ''; treeKey = '';
+  $('tn-form').hidden = true;
+  if (lastT) renderTree(lastT);
+}
+
+// ---------- 我的设备：右边这台设备 ----------
+let paneKey = '', thumbFor = '', thumbAt = 0;
+const cur = () => devIndex.get(selId);
+function renderPane() {
+  const d = cur();
+  $('pane-empty').hidden = !!d; $('pane-body').hidden = !d;
+  if (!d) return;
+  const isSelf = d.id === selfId;
+  const key = JSON.stringify(d) + isSelf + Math.floor(Date.now() / 60000);
+  if (key !== paneKey) {
+    paneKey = key;
+    if (document.activeElement !== $('pd-name')) $('pd-name').value = d.remark || d.name;
+    $('pd-name').placeholder = d.name; fitName();
+    $('pd-state').textContent = isSelf ? '本机' : d.online ? '在线' : '离线'; $('pd-state').className = 'pill ' + (d.online ? 'ok' : '');
+    // 头部只留两行：名称一行，最要紧的几项一行；其余放进右边“i”的悬停卡片里
+    const kind = d.mine ? '同账号' : d.tag ? d.tag : d.admin ? '管理员可见' : '凭设备码访问';
+    const line = [fmtCode(d.id)]; if (d.lan) line.push(d.lan); line.push(kind);
+    if (d.last) line.push('上次连接 ' + ago(d.last)); else if (!d.online && d.seen) line.push('最后在线 ' + ago(d.seen));
+    $('pd-info').textContent = line.join('  ·  ');
+    const rows = [['设备码', fmtCode(d.id)], ['设备名', d.name], ['系统', OSFULL[d.platform] || '未知'], ['客户端版本', d.version || '—'], ['内网地址', d.lan || '—']];
+    if (d.pub) rows.push(['公网出口', d.pub]);
+    if (d.via) rows.push(['上线方式', '经 ' + d.via + ' 桥接']);
+    rows.push(['归属', kind], ['上次连接', d.last ? new Date(d.last).toLocaleString() : '—']);
+    if (!d.online && d.seen) rows.push(['最后在线', new Date(d.seen).toLocaleString()]);
+    $('pd-pop').replaceChildren(...rows.map(([k, v]) => { const r = el('div'); r.append(el('span', k), el('span', v)); return r; }));
+    $('pd-edit').hidden = d.mine;    $('pd-edit').hidden = d.mine;
+    // 远程终端（独立窗口 term.html）：对方在线、不是本机才能开；权限由对方电脑自己把关（设置、同意弹窗）
+    $('pd-term').disabled = !(d.online && !isSelf);
+    $('pd-term').onclick = async () => {
+      if (!d.mine && !d.admin && !d.pass) { openDlg(d, allTags, '先填上这台设备的验证码或访问密码'); return; }
+      try { await invoke('open_term', { device: d.id, name: d.remark || d.name }); } catch (e) { toast(String(e)); }
+    };
+    // 功能按钮
+    const can = d.online && !isSelf;
+    const open = (mode, view, files) => async () => {
+      if (!d.mine && !d.admin && !d.pass) { openDlg(d, allTags, '先填上这台设备的验证码或访问密码'); return; }
+      stopWatch();
+      await invoke('open_remote', { device: d.id, name: d.remark || d.name, mode, view, files, pass: null });
+    };
+    // 文件传输：对方是 0.12.15 及以上就开独立的双栏文件传输窗口（不带画面）；更老的版本不支持，退回远控窗口里的文件面板
+    const newEnough = (v) => { const p = String(v || '').split('.').map((x) => parseInt(x, 10) || 0); return p[0] > 0 || p[1] > 12 || (p[1] === 12 && p[2] >= 15); };
+    const openFiles = async () => {
+      if (!newEnough(d.version)) return toast('对方的版本太旧（' + (d.version || '未知') + '），升级到 0.12.15 以上才能传文件');
+      await invoke('open_files', { device: d.id, name: d.remark || d.name });
+    };
+    // 散开的四个功能：页内看一眼、窗口观看、游戏模式、文件传输。“进入桌面”本身就是远程控制
+    const FAN = [
+      ['页内预览', '<path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/>', async () => startWatch()],
+      ['观看模式', '<rect x="3" y="5" width="18" height="12" rx="2"/><path d="M10 9l5 2.5-5 2.5z" fill="currentColor"/><path d="M8 21h8"/>', open('office', true, false)],
+      ['游戏模式', '<rect x="2" y="7" width="20" height="11" rx="5"/><path d="M7 11v3M5.5 12.5h3M15.5 11.5h.01M18 13.5h.01"/>', open('game', false, false)],
+      ['文件传输', '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><path d="M9 13h6M13 11l2 2-2 2"/>', openFiles],
+    ];
+    $('pd-acts').replaceChildren(...FAN.map(([label, icon, fn]) => {
+      const b = el('button'); const i = el('i'); i.innerHTML = SVG(icon); b.append(i, el('span', label));
+      b.onclick = (e) => { closeFan(); tnAct(b, fn); };
+      return b;
+    }));
+    popout = open('office', false, false);
+    $('pv-enter').hidden = !can;
+    $('pd-tn').hidden = !(d.mine || d.tag || d.admin) || isSelf; $('pd-notn').hidden = d.mine || !!d.tag || d.admin || isSelf;
+    $('pv').classList.toggle('dis', !can);
+    $('pv-hint').textContent = isSelf ? '这是本机' : '设备离线'; $('pv-hint').hidden = can || !!watching;
+    $('pv-wake').hidden = !(d.wol && !d.online && !isSelf) || !!watching; $('pv-wake').onclick = () => wakeDevice(d, $('pv-wake'));
+  }
+  // 底图：优先用对方的桌面壁纸（设备自己传上来的，清楚而且不暴露桌面上开着的东西）；没有壁纸的退回显示最后一帧画面
+  if (!watching && loggedIn) {
+    const id = d.id;
+    if (d.wp) {
+      const c = wallCache.get(id);
+      if (c && c.wp === d.wp) { if (shownImg !== id + ':w' + d.wp) { $('pv-img').src = c.data; $('pv-img').hidden = false; $('pv-when').hidden = true; shownImg = id + ':w' + d.wp; } }
+      else if (wallBusy !== id + d.wp) {
+        wallBusy = id + d.wp;
+        if (shownImg.split(':')[0] !== id) { $('pv-img').hidden = true; $('pv-when').hidden = true; shownImg = ''; }
+        invoke('wall_get', { id, wp: d.wp }).then((r) => { if (r && r.data) { wallCache.set(id, { wp: d.wp, data: r.data }); paneKey = ''; } }).catch(() => {}).finally(() => { if (wallBusy === id + d.wp) setTimeout(() => (wallBusy = ''), 5000); });
+      }
+    } else if (!isSelf && (thumbFor !== id || Date.now() - thumbAt > 30000)) {
+      if (thumbFor !== id) { $('pv-img').hidden = true; $('pv-when').hidden = true; shownImg = ''; }
+      thumbFor = id; thumbAt = Date.now();
+      call({ type: 'thumb-get', device: id }).then((r) => {
+        if (selId !== id || watching) return;
+        $('pv-img').hidden = !r; $('pv-when').hidden = !r;
+        if (r) { $('pv-img').src = r.data; $('pv-when').textContent = '最后画面 · ' + ago(r.at); shownImg = id + ':t'; }
+      }).catch(() => {});
+    } else if (isSelf && shownImg.split(':')[0] !== id) { $('pv-img').hidden = true; $('pv-when').hidden = true; shownImg = ''; }
+  }
+  renderTunnels();
+}
+const wallCache = new Map(); let wallBusy = '', shownImg = '';
+// 启动后把各台设备的壁纸预先取好（有磁盘缓存的几乎不花时间），切换设备时就能立刻显示
+let wallWarm = false;
+async function warmWalls() {
+  if (wallWarm || !loggedIn || !lastT) return; wallWarm = true;
+  for (const d of lastT.devices) {
+    if (!d.wp || (wallCache.get(d.id) || {}).wp === d.wp) continue;
+    try { const r = await invoke('wall_get', { id: d.id, wp: d.wp }); if (r && r.data) { wallCache.set(d.id, { wp: d.wp, data: r.data }); if (d.id === selId) paneKey = ''; } } catch (e) {}
+  }
+  // 之后每分钟再看一遍：有设备新传了壁纸或换了壁纸就补上
+  setTimeout(() => { wallWarm = false; }, 60000);
+}
+// “进入桌面”的悬停展开
+const closeFan = () => { $('pv-enter').classList.remove('open'); $('pv').classList.remove('fanopen'); };
+$('pv-go').onmouseenter = () => { $('pv-enter').classList.add('open'); $('pv').classList.add('fanopen'); };
+$('pv-enter').onmouseleave = closeFan;
+$('pv-go').onclick = () => { closeFan(); popout().catch((e) => toast(String(e))); };
+// 名称输入框的宽度跟着文字走（汉字按 1 个字宽、其余按 0.62 个字宽估），在线状态才能紧跟在名字后面
+function fitName() { const i = $('pd-name'), t = i.value || i.placeholder || ''; let w = 0; for (const ch of t) w += ch.charCodeAt(0) > 255 ? 1 : 0.62; i.style.width = `calc(${Math.max(w, 2).toFixed(2)}em + 16px)`; }
+$('pd-name').addEventListener('input', fitName); $('pd-name').addEventListener('blur', () => setTimeout(fitName, 0));
+$('pd-name').onchange = async () => {
+  const d = cur(); if (!d) return;
+  const v = $('pd-name').value.trim();
+  await invoke('book_set', { id: d.id, patch: { name: d.name, platform: d.platform, remark: v && v !== d.name ? v : null } });
+  $('pd-name').blur(); toast(v && v !== d.name ? '备注名已保存' : '已恢复为设备自己的名字'); refreshTunnels();
+};
+$('pd-name').onkeydown = (e) => { if (e.key === 'Enter') $('pd-name').blur(); if (e.key === 'Escape') { const d = cur(); $('pd-name').value = d.remark || d.name; $('pd-name').blur(); } };
+$('pd-edit').onclick = () => { const d = cur(); if (d) openDlg(d, allTags); };
+
+// 预览框：单击在页面里观看（只看不操作、低码率）；双击弹出正式的远控窗口，页面里的这个随即停掉
+let watching = null, clickTimer = null, popout = async () => {};
+async function startWatch() {
+  const d = cur();
+  if (!d || watching || !d.online || d.id === selfId) return;
+  if (!d.mine && !d.admin && !d.pass) return openDlg(d, allTags, '先填上这台设备的验证码或访问密码');
+  let p; try { p = await invoke('embed_params', { device: d.id }); } catch (e) { return toast(String(e)); }
+  const f = document.createElement('iframe');
+  f.name = JSON.stringify(p.embed);   // 连接参数放在 name 里交给里面的页面，不经过网络
+  f.allow = 'autoplay'; f.src = p.url;
+  watching = f; $('pv').append(f);
+  $('pv-hint').hidden = true; $('pv-when').hidden = true; $('pv-stop').hidden = false; $('pv-enter').hidden = true; document.querySelector('#pv .ptop').hidden = true;
+  // 有的系统不让在页面里嵌入服务器的画面：5 秒没等到里面的页面报到，就改用独立窗口观看
+  helloTimer = setTimeout(() => {
+    if (watching !== f) return;
+    stopWatch(); toast('这台电脑上不能在页面里预览，已改用窗口观看');
+    invoke('open_remote', { device: d.id, name: d.remark || d.name, mode: 'office', view: true, files: false, pass: null }).catch((e) => toast(String(e)));
+  }, 5000);
+}
+let helloTimer = null;
+function stopWatch() {
+  clearTimeout(clickTimer); clearTimeout(helloTimer);
+  if (!watching) return;
+  watching.remove(); watching = null;
+  $('pv-stop').hidden = true; document.querySelector('#pv .ptop').hidden = false; paneKey = ''; thumbAt = Date.now() - 27000;   // 3 秒后取刚才留下的最后一帧
+}
+$('pv-stop').onclick = (e) => { e.stopPropagation(); stopWatch(); };
+window.addEventListener('message', (e) => {
+  if (!watching || e.source !== watching.contentWindow || !e.data) return;
+  if (e.data.sd === 'hello') clearTimeout(helloTimer);
+  if (e.data.sd === 'popout') popout().catch((x) => toast(String(x)));
+});
+
+// 分组 / 访问密码（别人的设备才有）
+let dlgDev = null;
+function openDlg(d, tags, tip) {
+  dlgDev = d;
+  $('dlg-title').textContent = d.remark || d.name; $('dlg-sub').textContent = fmtCode(d.id);
+  $('dlg-remark').value = d.remark; $('dlg-tag').value = d.tag; $('dlg-pass').value = '';
+  $('dlg-pass').placeholder = d.pass ? '已经记住；要换就填新的' : '';
+  $('dlg-tags').replaceChildren(...tags.map((t) => el('option', null, { value: t })));
+  $('dlg-tag-box').hidden = $('dlg-pass-box').hidden = $('dlg-remove').hidden = d.mine;
+  $('dlg-tip').textContent = tip || (d.mine ? '' : '加了分组的设备会固定留在“我的设备”里，并且可以开端口隧道。');
+  $('dlg').hidden = $('scrim').hidden = false;
+  setTimeout(() => (tip ? $('dlg-pass') : $('dlg-tag')).focus(), 50);
+}
+const closeDlg = () => { $('dlg').hidden = $('scrim').hidden = true; dlgDev = null; };
+$('dlg-cancel').onclick = closeDlg; $('scrim').onclick = () => { if (!$('login-dlg').hidden) closeLogin(); else closeDlg(); };
+document.addEventListener('keydown', (e) => { if (e.key !== 'Escape') return; if (!$('login-dlg').hidden) closeLogin(); else if (!$('dlg').hidden) closeDlg(); });
+$('dlg-save').onclick = async () => {
+  const d = dlgDev, patch = { name: d.name, platform: d.platform, remark: $('dlg-remark').value.trim() || null };
+  if (!d.mine) { patch.tag = $('dlg-tag').value.trim() || null; if ($('dlg-pass').value.trim()) patch.pass = $('dlg-pass').value.trim(); if (!d.last && !patch.tag) patch.last = Date.now(); }
+  await invoke('book_set', { id: d.id, patch }); closeDlg(); refreshTunnels();
+};
+$('dlg-remove').onclick = async () => { await invoke('book_remove', { id: dlgDev.id }); closeDlg(); refreshTunnels(); };
+for (const id of ['dlg-remark', 'dlg-tag', 'dlg-pass']) $(id).onkeydown = (e) => { if (e.key === 'Enter') $('dlg-save').click(); };
+
+// ---------- 端口隧道（挂在选中的设备下面，卡片式）----------
+const LINK = { direct: ['点对点直连', 'ok'], relay: ['经 UDP 中继', 'warn'], tcp: ['经服务器转发', 'warn'] };
+const fmtBytes = (n) => n < 1024 ? n + ' B' : n < 1048576 ? (n / 1024).toFixed(1) + ' KB' : n < 1073741824 ? (n / 1048576).toFixed(1) + ' MB' : (n / 1073741824).toFixed(2) + ' GB';
+let tnKey = '', tnRefs = new Map();
+// 按目标端口认出是什么应用：图标、颜色、类型名
+const SVG = (d) => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${d}</svg>`;
+const ICON = {
+  screen: SVG('<rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/>'),
+  term: SVG('<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 9l3 3-3 3M13 15h4"/>'),
+  db: SVG('<ellipse cx="12" cy="6" rx="8" ry="3"/><path d="M4 6v6c0 1.7 3.6 3 8 3s8-1.3 8-3V6"/><path d="M4 12v6c0 1.7 3.6 3 8 3s8-1.3 8-3v-6"/>'),
+  web: SVG('<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c3 3.2 3 14.8 0 18M12 3c-3 3.2-3 14.8 0 18"/>'),
+  file: SVG('<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>'),
+  net: SVG('<circle cx="6" cy="6" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="12" cy="18" r="2.5"/><path d="M7.5 8l3.5 7.5M16.5 8L13 15.5M8.5 6h7"/>'),
+  plug: SVG('<path d="M9 3v5M15 3v5M6 8h12v3a6 6 0 0 1-12 0zM12 17v4"/>'),
+  open: SVG('<path d="M14 4h6v6M20 4l-9 9"/><path d="M19 14v4a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h4"/>'),
+  copy: SVG('<rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/>'),
+  trash: SVG('<path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/>'),
+};
+const APPS = {
+  3389: ['RDP 远程桌面', 'screen', '#228be6'], 5900: ['VNC 远程桌面', 'screen', '#7950f2'], 5901: ['VNC 远程桌面', 'screen', '#7950f2'],
+  22: ['SSH 终端', 'term', '#343a40'], 23: ['Telnet', 'term', '#495057'],
+  3306: ['MySQL 数据库', 'db', '#e8590c'], 5432: ['PostgreSQL 数据库', 'db', '#1c7ed6'], 1433: ['SQL Server 数据库', 'db', '#c92a2a'], 1521: ['Oracle 数据库', 'db', '#d9480f'],
+  6379: ['Redis', 'db', '#e03131'], 27017: ['MongoDB', 'db', '#2f9e44'], 9200: ['Elasticsearch', 'db', '#f08c00'],
+  80: ['网页（HTTP）', 'web', '#0c8599'], 443: ['网页（HTTPS）', 'web', '#0c8599'], 8080: ['网页服务', 'web', '#0c8599'], 8443: ['网页服务', 'web', '#0c8599'], 8000: ['网页服务', 'web', '#0c8599'], 3000: ['网页服务', 'web', '#0c8599'],
+  445: ['文件共享（SMB）', 'file', '#f59f00'], 139: ['文件共享（SMB）', 'file', '#f59f00'], 21: ['FTP 文件传输', 'file', '#f59f00'], 5000: ['NAS 管理页', 'web', '#0c8599'], 5001: ['NAS 管理页', 'web', '#0c8599'],
+};
+const appOf = (x) => x.kind === 'socks' ? ['SOCKS5 代理 · 整个内网', 'net', '#5f3dc4'] : APPS[Number(String(x.target).split(':').pop())] || ['端口转发', 'plug', '#868e96'];
+function renderTunnels() {
+  const d = cur(), t = lastT; if (!d || !t) return;
+  const mine = t.tunnels.filter((x) => x.device === d.id);
+  $('tn-empty').hidden = mine.length > 0 || !$('tn-form').hidden;
+  $('tn-sum').textContent = mine.length ? `${mine.length} 条` : '';
+  // 卡片只在增删时重建；状态、流量原地更新——这样悬停着的按钮和正在输入的名称不会被打断
+  const key = d.id + mine.map((x) => x.id + x.target).join();
+  if (key !== tnKey) {
+    tnKey = key; tnRefs = new Map();
+    $('tn-cards').replaceChildren(...mine.map((x) => {
+      const [label, icon, color] = appOf(x);
+      const c = el('div', null, { className: 'tcard' });
+      const app = el('div', null, { className: 'app' }); app.style.background = color; app.innerHTML = ICON[icon];
+      const st = el('span', null, { className: 'st' }); app.append(st);
+      const body = el('div', null, { className: 'tb' });
+      const name = el('input', null, { maxLength: 30, placeholder: label.split(' · ')[0], title: '点这里改名称' });
+      name.onchange = () => { invoke('tunnel_rename', { id: x.id, name: name.value }); name.blur(); };
+      name.onkeydown = (e) => { if (e.key === 'Enter') name.blur(); };
+      const ty = el('div', null, { className: 'ty' });
+      const addr = el('code');
+      body.append(name, ty, addr);
+      // 悬停时直接出现在卡片上的操作按钮：打开、删除（要再点一次确认）
+      const ops = el('div', null, { className: 'ops' });
+      const local = (x.kind === 'socks' ? 'socks5://' : '') + '127.0.0.1:' + x.localPort;
+      // 打开：按应用类型直接调起远程桌面 / 终端 / 浏览器；没有对应程序的（数据库、代理等）改为复制本机地址
+      const cp = el('button', null, { title: '打开（' + label.split(' · ')[0] + '）' }); cp.innerHTML = ICON.open;
+      cp.onclick = () => invoke('tunnel_open', { id: x.id, title: (x.name || label.split(' · ')[0]) + ' · ' + (cur() ? cur().remark || cur().name : '') }).then((m) => {
+        toast(m);
+      }, (e) => navigator.clipboard.writeText(local).then(() => toast(e + '，已复制本机地址 ' + local), () => toast(String(e))));
+      const del = el('button', null, { className: 'del', title: '删除这条隧道' }); del.innerHTML = ICON.trash;
+      let armed = null;
+      const disarm = () => { clearTimeout(armed); armed = null; del.className = 'del'; del.innerHTML = ICON.trash; ops.classList.remove('keep'); };
+      del.onclick = () => {
+        if (!armed) { del.className = 'del sure'; del.textContent = '确认删除'; ops.classList.add('keep'); armed = setTimeout(disarm, 3000); return; }
+        disarm(); invoke('tunnel_remove', { id: x.id }).then(refreshTunnels);
+      };
+      ops.append(cp, del);
+      c.append(app, body, ops);
+      tnRefs.set(x.id, { st, name, ty, addr, label });
+      return c;
+    }));
+  }
+  for (const x of mine) {
+    const r = tnRefs.get(x.id); if (!r) continue;
+    const [txt, cls] = x.waiting ? ['等待对方同意…', 'wait'] : x.error ? ['出错：' + x.error, 'fail'] : !x.online ? ['设备离线', 'fail'] : LINK[x.link] || ['空闲，用到时自动连接', ''];
+    r.st.className = 'st ' + cls; r.st.title = txt;
+    if (document.activeElement !== r.name) r.name.value = x.name || '';
+    // 第二行：应用类型 + 当前状态（有流量时带上流量）
+    r.ty.textContent = r.label + ' · ' + (x.link ? `${txt} · ↑${fmtBytes(x.sent)} ↓${fmtBytes(x.received)}` : txt);
+    r.ty.title = r.ty.textContent + (x.link && x.until ? '\n对方授权到 ' + new Date(x.until * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '') + (x.link ? `\n${x.conns} 个连接` : '');
+    r.addr.textContent = '127.0.0.1:' + x.localPort + (x.kind === 'socks' ? '' : '  →  ' + x.target);
+  }
+}
+$('tn-new').onclick = () => { $('tn-form').hidden = false; $('tn-msg').textContent = ''; $('tn-empty').hidden = true; $('tn-name').focus(); };
+$('tn-cancel').onclick = () => { $('tn-form').hidden = true; renderTunnels(); };
+$('tn-kind').onchange = () => { $('tn-target-box').hidden = $('tn-kind').value === 'socks'; };
+const tnAct = async (btn, fn) => {
+  btn.disabled = true; $('tn-msg').textContent = '';
+  // 添加隧道的表单开着时错误显示在表单里，否则用底部的提示条
+  try { await fn(); } catch (e) { if ($('tn-form').hidden) toast(String(e)); else $('tn-msg').textContent = String(e); }
+  btn.disabled = false; refreshTunnels();
+};
+$('tn-add').onclick = (e) => tnAct(e.target, async () => {
+  // 本机端口由程序随机分配（传 0），添加后显示在卡片上
+  await invoke('tunnel_add', { kind: $('tn-kind').value, device: selId, localPort: 0, target: $('tn-target').value, name: $('tn-name').value });
+  $('tn-target').value = $('tn-name').value = ''; $('tn-form').hidden = true; toast('隧道已添加，本机端口已自动分配');
+});
+
+async function refreshTunnels() {
+  let t; try { t = await invoke('tunnel_state'); } catch (e) { return; }
+  lastT = t;
+  loggedIn = t.state !== 'need_login';
+  const u = t.user || {}; isAdmin = u.role === 'admin';
+  $('acct-state').textContent = t.state === 'online' ? `${u.name || ''}${isAdmin ? '（管理员）' : ''}` : '正在连接服务器…';
+  $('acct-av').textContent = (u.name || '?').slice(0, 1).toUpperCase();
+  $('acct-who').hidden = !loggedIn; $('acct-login').hidden = loggedIn; $('home-guest').hidden = loggedIn;
+  if (loggedIn && !$('login-dlg').hidden) closeLogin();
+  $('nav-admin').hidden = $('nav-admin-h').hidden = !(loggedIn && isAdmin);
+  $('pw-card').hidden = !loggedIn;
+  if (page === 'admin' && !(loggedIn && isAdmin)) showPage('home');
+  $('dv-need').hidden = loggedIn; $('tree').hidden = !loggedIn; document.querySelector('#p-devices .pane').hidden = !loggedIn;
+  if (loggedIn) renderTree(t); else stopWatch();
+  renderHome(t); warmWalls();
+}
+// 首页下半部分：设备 / 隧道 / 网络三块概览，加上最近连接过的设备
+let homeKey = '';
+function renderHome(t) {
+  $('tiles').hidden = !loggedIn; if (!loggedIn) { $('recent-box').hidden = true; return; }
+  const all = [...devIndex.values()].filter((d) => d.id !== selfId);
+  $('tl-dev-n').textContent = `${all.filter((d) => d.online).length} / ${all.length}`; $('tl-dev-s').textContent = '我的设备 · 在线 / 全部';
+  const live = t.tunnels.filter((x) => x.link).length;
+  $('tl-tn-n').textContent = t.tunnels.length + ' 条'; $('tl-tn-s').textContent = '端口隧道' + (t.tunnels.length ? ` · ${live} 条已连通` : '');
+  const rec = all.filter((d) => d.last).sort((a, b) => b.last - a.last).slice(0, 8);
+  $('recent-box').hidden = !rec.length;
+  const key = JSON.stringify(rec.map((d) => [d.id, d.remark || d.name, d.online, Math.floor((Date.now() - d.last) / 60000)]));
+  if (key === homeKey) return; homeKey = key;
+  $('recent').replaceChildren(...rec.map((d) => {
+    const c = el('div', null, { className: 'rc', title: '点击查看这台设备' });
+    const os = el('div', OSN[d.platform] || 'PC', { className: 'os' }); os.append(el('i', null, { className: d.online ? 'on' : '' }));
+    const b = el('div'); b.style.minWidth = '0'; b.append(el('b', d.remark || d.name), el('small', fmtCode(d.id) + ' · ' + ago(d.last)));
+    c.append(os, b); c.onclick = () => { showPage('devices'); select(d.id); };
+    return c;
+  }));
+}
+$('tl-dev').onclick = () => showPage('devices');
+$('tl-tn').onclick = () => { const x = lastT && lastT.tunnels[0]; showPage('devices'); if (x) select(x.device); };
+$('tl-net').onclick = (e) => { e.stopPropagation(); $('sig-pop').classList.add('pin'); };
+
+// ---------- 插件 ----------
+async function loadPlugins() {
+  let list; try { list = await invoke('plugins_list'); } catch (e) { $('pl-msg').textContent = String(e); return; }
+  if (!list.length) { $('pl-list').replaceChildren(el('div', '服务器上还没有可用的插件。', { className: 'muted' })); return; }
+  $('pl-list').replaceChildren(...list.map((p) => {
+    const r = el('div', null, { className: 'perm' });
+    const t = el('span', null, { className: 'grow' });
+    t.append(el('b', p.name + '  ' + p.version), el('small', (p.desc || '') + (p.size ? `（约 ${(p.size / 1048576).toFixed(1)} MB）` : '')));
+    const st = el('span', p.installed ? (p.outdated ? '已安装 ' + p.installed + '，有新版' : '已安装') : p.available ? '未安装' : '不支持本机系统', { className: 'tag ' + (p.installed && !p.outdated ? 'ok' : p.installed ? 'warn' : '') });
+    st.style.marginTop = '3px';
+    const act = async (b, cmd, doing) => { b.disabled = true; const old = b.textContent; b.textContent = doing; $('pl-msg').textContent = ''; try { await invoke(cmd, { id: p.id }); } catch (e) { $('pl-msg').textContent = String(e); b.textContent = old; b.disabled = false; return; } loadPlugins(); syncPluginNav(); };
+    r.append(el('span', p.installed ? '✓' : '+', { className: 'badge ' + (p.installed ? 'ok' : 'skip') }), t, st);
+    if (p.available && (!p.installed || p.outdated)) { const b = el('button', p.installed ? '更新' : '安装', { className: 'primary' }); b.onclick = () => act(b, 'plugin_install', '正在下载…'); r.append(b); }
+    if (p.installed) { const b = el('button', '卸载'); b.onclick = () => act(b, 'plugin_remove', '正在卸载…'); r.append(b); }
+    return r;
+  }));
+}
+$('pl-refresh').onclick = loadPlugins;
+// 装了哪些插件：决定左侧栏里出不出现它们的页面。启动时查一次，装卸之后再查
+async function syncPluginNav() {
+  let list = []; try { list = await invoke('plugins_list'); } catch (e) {}
+  const has = (id) => list.some((p) => p.id === id && p.installed);
+  $('nav-rdp').hidden = !has('rdp'); $('nav-plug-h').hidden = !has('rdp');
+  if (page === 'rdp' && !has('rdp')) showPage('settings');
+}
+setTimeout(syncPluginNav, 800);
+
+// ---------- 远程桌面插件自己的页面：自由输入地址连接 ----------
+const rdRecent = () => { try { return JSON.parse(localStorage.getItem('rdp_recent') || '[]'); } catch (e) { return []; } };
+const rdCard = (title, sub, online, fn) => {
+  const c = el('div', null, { className: 'rc', title: '点击连接' });
+  const os = el('div', 'RDP', { className: 'os' }); if (online != null) os.append(el('i', null, { className: online ? 'on' : '' }));
+  const b = el('div'); b.style.minWidth = '0'; b.append(el('b', title), el('small', sub));
+  c.append(os, b); c.onclick = fn; return c;
+};
+async function rdOpen(target, title, remember) {
+  $('rd-msg').textContent = '';
+  try {
+    await invoke('plugin_open', { id: 'rdp', target, title: title || null });
+    if (remember) { const list = rdRecent().filter((x) => x.addr !== target); list.unshift({ addr: target, name: title || '', at: Date.now() }); localStorage.setItem('rdp_recent', JSON.stringify(list.slice(0, 12))); renderRdp(); }
+  } catch (e) { $('rd-msg').textContent = String(e); }
+}
+function renderRdp() {
+  // 指向 3389 的隧道：直接点开，走的是本机的隧道端口
+  const tn = (lastT ? lastT.tunnels : []).filter((x) => x.kind !== 'socks' && String(x.target).endsWith(':3389'));
+  $('rd-tn-box').hidden = !tn.length;
+  $('rd-tn').replaceChildren(...tn.map((x) => rdCard(x.name || x.target, `${x.deviceName} · ${x.target}`, x.online, () => rdOpen('127.0.0.1:' + x.localPort, (x.name || x.target) + ' · ' + x.deviceName, false))));
+  const rec = rdRecent();
+  $('rd-rec-box').hidden = !rec.length;
+  $('rd-rec').replaceChildren(...rec.map((x) => rdCard(x.name || x.addr, x.name ? x.addr + ' · ' + ago(x.at) : ago(x.at), null, () => rdOpen(x.addr, x.name, true))));
+}
+$('rd-go').onclick = () => { const a = $('rd-addr').value.trim(); if (!a) { $('rd-msg').textContent = '请输入地址'; return; } rdOpen(a, $('rd-name').value.trim(), true); };
+for (const id of ['rd-addr', 'rd-name']) $(id).onkeydown = (e) => { if (e.key === 'Enter') $('rd-go').click(); };
+$('rd-clear').onclick = () => { localStorage.removeItem('rdp_recent'); renderRdp(); };
+
+// ---------- 登录 / 注册 ----------
+let regMode = false;
+// 登录是一个弹窗：从左下角的账号区（或其他提示登录的地方）点开
+function openLogin() { setReg(false); $('login-dlg').hidden = $('scrim').hidden = false; setTimeout(() => $('tn-user').focus(), 50); }
+function closeLogin() { $('login-dlg').hidden = true; if ($('dlg').hidden) $('scrim').hidden = true; }
+for (const id of ['acct-login', 'home-login', 'dv-login']) $(id).onclick = openLogin;
+$('login-x').onclick = closeLogin;
+function setReg(on) {
+  regMode = on; $('tab-login').classList.toggle('on', !on); $('tab-reg').classList.toggle('on', on);
+  $('reg-box').hidden = !on; $('tn-login-btn').textContent = on ? '注册并登录' : '登录'; $('login-msg').textContent = '';
+  $('tn-user').placeholder = on ? '2–30 位，字母、数字或汉字' : 'admin';
+  $('login-tip').textContent = on ? '向管理员要一个邀请码，就可以自己建一个账号。' : '登录后可以看到自己账号下的设备、给设备加备注和分组、使用端口隧道。';
+}
+$('tab-login').onclick = () => setReg(false); $('tab-reg').onclick = () => setReg(true);
+$('tn-login-btn').onclick = (e) => act(e.target, $('login-msg'), async () => {
+  if (regMode) await invoke('tunnel_register', { username: $('tn-user').value, password: $('tn-pw').value, invite: $('tn-invite').value });
+  else await invoke('tunnel_login', { username: $('tn-user').value, password: $('tn-pw').value });
+  $('tn-pw').value = $('tn-invite').value = ''; refreshTunnels();
+});
+for (const id of ['tn-pw', 'tn-invite']) $(id).onkeydown = (e) => { if (e.key === 'Enter') $('tn-login-btn').click(); };
+$('tn-logout').onclick = (e) => act(e.target, $('login-msg'), async () => { await invoke('tunnel_logout'); treeKey = paneKey = ''; refreshTunnels(); });
+
+// ---------- 用户与设备（管理员）----------
+const fmtTime = (ts) => ts ? new Date(ts).toLocaleString([], { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }) : '—';
+const ACTION = { login: '登录', register: '注册', connect: '远程控制', tunnel: '端口隧道', ssh: 'SSH 网关', 'user-add': '添加账号', 'user-update': '修改账号', 'user-del': '删除账号', 'device-assign': '设备归属', 'device-forget': '移除设备', 'device-bind': '设备登录账号', 'device-unbind': '设备退出账号', 'invite-add': '生成邀请码', 'invite-del': '删除邀请码', 'password-change': '修改密码', wake: '远程开机', 'term-open': '打开远程终端', 'term-close': '关闭远程终端', 'term-denied': '远程终端被拒', 'privacy-on': '开启隐私屏', 'privacy-off': '关闭隐私屏', 'privacy-denied': '隐私屏被拒' };
+async function adminDo(fn) { $('ad-msg').textContent = ''; try { await fn(); } catch (e) { $('ad-msg').textContent = String(e); } loadAdmin(); }
+async function loadAdmin() {
+  let users, devices, log, invites;
+  try { [users, devices, log, invites] = await Promise.all([call({ type: 'users-list' }), call({ type: 'devices-all' }), call({ type: 'audit-get' }), call({ type: 'invite-list' }).catch(() => [])]); }
+  catch (e) { $('ad-msg').textContent = String(e); return; }
+  const head = (...h) => { const tr = el('tr'); h.forEach((x) => tr.append(el('th', x))); return tr; };
+  $('ad-users').replaceChildren(head('账号', '角色', '状态', '操作'), ...users.map((u) => {
+    const tr = el('tr'); const ops = el('td');
+    const b = (label, fn) => { const x = el('button', label); x.style.marginRight = '6px'; x.onclick = () => adminDo(fn); ops.append(x); };
+    b('重置密码', async () => { const pw = $('ad-pw').value; if (pw.length < 8) throw '先在下面“初始密码”一栏填好新密码（至少 8 位），再点重置'; await call({ type: 'user-update', id: u.id, password: pw }); $('ad-pw').value = ''; $('ad-msg').textContent = `${u.name} 的密码已重置`; });
+    b(u.role === 'admin' ? '降为普通用户' : '升为管理员', () => call({ type: 'user-update', id: u.id, role: u.role === 'admin' ? 'user' : 'admin' }));
+    b(u.disabled ? '启用' : '停用', () => call({ type: 'user-update', id: u.id, disabled: !u.disabled }));
+    b('删除', () => call({ type: 'user-del', id: u.id }));
+    tr.append(el('td', u.name), el('td', u.role === 'admin' ? '管理员' : '普通用户'), el('td', u.disabled ? '已停用' : '正常'), ops); return tr;
+  }));
+  $('ad-invites').replaceChildren(head('邀请码', '备注', '已用 / 次数', '到期', '用它注册的账号', ''), ...invites.map((v) => {
+    const tr = el('tr'); const ops = el('td');
+    const x = el('button', '删除'); x.onclick = () => adminDo(() => call({ type: 'invite-del', code: v.code })); ops.append(x);
+    const dead = (v.max && v.used >= v.max) || (v.expires && v.expires < Date.now());
+    const c = el('td'); c.append(el('code', v.code)); if (dead) c.append(el('span', '已失效', { className: 'tag' }));
+    tr.append(c, el('td', v.note || '—'), el('td', `${v.used || 0} / ${v.max}`), el('td', v.expires ? fmtTime(v.expires) : '不限'), el('td', (v.users || []).join('、') || '—'), ops); return tr;
+  }));
+  $('ad-devices').replaceChildren(head('设备', '设备码', '版本', '状态', '归到谁的名下', ''), ...devices.sort((a, b) => b.online - a.online || a.name.localeCompare(b.name)).map((d) => {
+    const tr = el('tr'); const who = el('td'); const ops = el('td');
+    users.forEach((u) => { const l = el('label'); const c = el('input', null, { type: 'checkbox', checked: d.owners.includes(u.id) });
+      c.onchange = () => adminDo(() => call({ type: 'device-assign', device: d.id, owners: c.checked ? [...d.owners, u.id] : d.owners.filter((x) => x !== u.id) }));
+      l.append(c, document.createTextNode(u.name)); who.append(l); });
+    if (!d.online) { const x = el('button', '移除'); x.title = '从服务器上删掉这台设备的登记'; x.onclick = () => adminDo(() => call({ type: 'device-forget', device: d.id })); ops.append(x); }
+    tr.append(el('td', d.name || '未命名'), el('td', fmtCode(d.id)), el('td', d.version || '—'), el('td', d.online ? '在线' : '离线 · ' + fmtTime(d.last)), who, ops); return tr;
+  }));
+  $('ad-audit').replaceChildren(head('时间', '账号', '操作', '对象', '来源'), ...log.slice(0, 60).map((e) => { const tr = el('tr'); tr.append(el('td', fmtTime(e.ts)), el('td', e.user), el('td', ACTION[e.action] || e.action), el('td', e.detail), el('td', e.ip)); return tr; }));
+}
+$('ad-add').onclick = () => adminDo(async () => { await call({ type: 'user-add', name: $('ad-name').value, password: $('ad-pw').value, role: $('ad-role').value }); $('ad-name').value = $('ad-pw').value = ''; });
+$('iv-add').onclick = () => adminDo(async () => { const v = await call({ type: 'invite-add', note: $('iv-note').value, max: Number($('iv-max').value), days: Number($('iv-days').value) }); $('iv-note').value = ''; $('ad-msg').textContent = '邀请码已生成：' + v.code; });
+$('ad-refresh').onclick = loadAdmin;
+$('pw-save').onclick = (e) => act(e.target, $('pw-msg'), async () => { await call({ type: 'password-change', old: $('pw-old').value, new: $('pw-new').value }); $('pw-old').value = $('pw-new').value = ''; $('pw-msg').textContent = '密码已修改'; });
+
+refreshTunnels(); setInterval(refreshTunnels, 2000);
+refresh(); setInterval(refresh, 2000);
+// 启动页可由 --page 指定（home / devices / settings / admin）；home~ 表示顺便钉住网络详情（截图自检用）
+const startPage = location.hash.slice(1).replace('~', '');
+showPage(document.querySelector(`nav a[data-page="${startPage}"]`) ? startPage : 'home');
+if (location.hash === '#home~') $('sig-pop').classList.add('pin');
+// 版本提示每分钟刷新一次
+const checkVer = () => invoke('latest_version').then((v) => {
+  $('upd').textContent = v.newer ? `· 发现新版本 ${v.version}，正在自动升级（远控中会等会话结束）` : '· 已是最新';
+  $('upd').classList.toggle('new', !!v.newer);
+}).catch(() => {});
+checkVer(); setInterval(checkVer, 60000);
+document.addEventListener('contextmenu', (e) => e.preventDefault());
+</script>
+</body>
+</html>

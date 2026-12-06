@@ -1,0 +1,290 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<!-- 远控舞台（由旧的 index.html 改名而来）。进入方式：原生客户端窗口（__SD_EMBED）、页内预览（/?frame=1）、
+     网页控制台（console/ 经 window.name 传参打开 remote.html?go=1）、无线副屏（?ext=…）。直接打开本页会被送回控制台。
+     下面的登录页、设备列表、SSH 页已经停用（控制台接手了），留着只是因为 app.js 顶层还绑着这些元素，以后可以连同对应代码一起删。 -->
+<!-- 飞行记录仪：必须第一个加载，后面脚本的报错、连接、键盘时间线都靠它记 -->
+<script src="telemetry.js" data-src="remote"></script>
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover, interactive-widget=resizes-visual">
+<meta name="theme-color" content="#0e1116">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
+<meta name="apple-mobile-web-app-title" content="SuperDesk">
+<link rel="icon" href="icon.svg">
+<title>SuperDesk</title>
+<link rel="stylesheet" href="vendor/xterm.css">
+<link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="mobile.css">
+</head>
+<body>
+
+<!-- 登录 -->
+<section id="v-login" class="view">
+  <form id="login-form" class="card narrow">
+    <div class="brand"><img src="icon.svg" alt=""><span>SuperDesk</span></div>
+    <p class="muted">自建远程桌面 · SSH 网关</p>
+    <input id="login-user" placeholder="账号（管理员是 admin）" autocomplete="username" autocapitalize="off" autocorrect="off" spellcheck="false">
+    <input id="login-pw" type="password" placeholder="密码" autocomplete="current-password" required>
+    <input id="login-invite" placeholder="邀请码（向管理员索取）" autocapitalize="characters" autocorrect="off" spellcheck="false" hidden>
+    <button class="primary" type="submit" id="login-submit">登录</button>
+    <p id="login-err" class="err"></p>
+    <p class="muted small"><a href="#" id="login-reg" onclick="return false">用邀请码注册</a></p>
+    <div id="downloads" class="downloads" hidden>
+      <p class="muted">在要被控制的电脑上安装 SuperDesk（已内置服务器地址，装完即上线）：</p>
+      <div id="download-list"></div>
+      <p id="download-ver" class="muted small"></p>
+    </div>
+  </form>
+</section>
+
+<!-- 主页 -->
+<section id="v-home" class="view" hidden>
+  <header class="top">
+    <div class="brand small"><img src="icon.svg" alt=""><span>SuperDesk</span></div>
+    <nav class="tabs">
+      <button data-tab="devices" class="on">设备</button>
+      <button data-tab="ssh">SSH</button>
+    </nav>
+    <span id="conn-dot" class="dot" title="服务器连接状态"></span>
+    <button id="logout" class="ghost">退出</button>
+  </header>
+
+  <main id="tab-devices" class="page">
+    <div class="card" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:14px">
+      <b style="flex:none">输入设备码连接</b>
+      <input id="code-id" placeholder="设备码" inputmode="numeric" maxlength="13" style="flex:1;min-width:120px;margin:0">
+      <input id="code-pass" placeholder="验证码或访问密码" autocomplete="off" style="flex:1;min-width:140px;margin:0">
+      <button id="code-go" class="primary" style="flex:none">连接</button>
+    </div>
+    <div id="device-list" class="grid"></div>
+    <p id="device-empty" class="empty">暂无在线设备。<br>在要被控制的电脑上装好 SuperDesk 并登录同一个账号，它就会出现在这里；也可以在上面输入设备码直接连接。</p>
+  </main>
+
+  <main id="tab-ssh" class="page" hidden>
+    <div class="cols">
+      <form id="ssh-form" class="card">
+        <h3>新建 SSH 连接</h3>
+        <div class="row">
+          <label class="grow">主机<input id="ssh-host" placeholder="192.168.1.10 或域名" required autocapitalize="off" autocorrect="off"></label>
+          <label class="w80">端口<input id="ssh-port" type="number" value="22" min="1" max="65535"></label>
+        </div>
+        <label>用户名<input id="ssh-user" required autocapitalize="off" autocorrect="off" autocomplete="off"></label>
+        <label>密码<input id="ssh-pass" type="password" autocomplete="off" placeholder="使用私钥时可留空"></label>
+        <details>
+          <summary>使用私钥</summary>
+          <label>私钥内容<textarea id="ssh-key" rows="4" placeholder="-----BEGIN OPENSSH PRIVATE KEY-----" spellcheck="false"></textarea></label>
+          <label>私钥口令<input id="ssh-phrase" type="password" autocomplete="off"></label>
+        </details>
+        <label class="check"><input id="ssh-save" type="checkbox" checked> 记住主机和用户名（不保存密码）</label>
+        <button class="primary" type="submit">连接</button>
+      </form>
+      <div class="card">
+        <h3>常用主机</h3>
+        <div id="ssh-saved"></div>
+        <p id="ssh-saved-empty" class="muted">还没有保存的主机</p>
+      </div>
+    </div>
+  </main>
+</section>
+
+<!-- 远程桌面 -->
+<section id="v-remote" class="view dark" hidden>
+  <div id="stage">
+    <video id="screen" autoplay playsinline></video>
+    <img id="ext-ptr" alt="" hidden>
+    <div id="remote-msg" class="overlay-msg">正在连接…</div>
+  </div>
+  <!-- 远程终端面板（在网页里用；SuperDesk 自己的窗口里改开独立的终端窗口） -->
+  <div id="term-panel" hidden>
+    <div id="tp-grip" title="拖动调整高度"></div>
+    <div class="tp-head">
+      <div id="tp-tabs"></div>
+      <select id="tp-shell" title="新标签页用哪个 shell"></select>
+      <button id="tp-add" title="新标签页">＋</button>
+      <span class="grow"></span>
+      <button id="tp-dec" title="缩小字体">A−</button><button id="tp-inc" title="放大字体">A+</button>
+      <button id="tp-hide" title="收起终端面板（终端继续在后台运行）">收起</button>
+    </div>
+    <div id="tp-body"></div>
+  </div>
+  <input id="soft-kb" autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false">
+  <button id="bar-handle" title="工具栏">⋯</button>
+  <div id="bar" class="bar">
+    <span id="r-name" class="bar-title"></span>
+    <span id="r-stats" class="stats"></span>
+    <!-- 屏幕：标题栏左边像浏览器那样一块显示器一个标签页（标题是屏幕名称 + 分辨率），点一下切过去；
+         虚拟屏的标签上有 ×（关掉它），末尾的 ＋ 新建虚拟屏（见 app.js 和 vdisplay.js）。下拉框 #r-display 留着不显示，老代码还在读它的状态 -->
+    <span id="r-scr">
+      <select id="r-display" title="显示器" hidden></select><span id="r-tabs" class="scr-tabs" hidden></span>
+      <!-- 以前的远端分辨率（原始 / 跟随窗口 / 自定义）、虚拟屏开关等：控制端不再手动改被控端的分辨率，界面上不显示了。
+           元素留着不显示，vdisplay.js 还在读写它们 -->
+      <div id="r-scr-pop" hidden>
+        <label id="r-fit-row" hidden><span>远端分辨率</span>
+          <select id="r-fit" title="原始：不动远端的屏幕；跟随窗口：远端分辨率随本窗口（手机为屏幕）大小自动调整；自定义：手动选一个">
+            <option value="orig">原始</option>
+            <option value="fit">跟随窗口</option>
+            <option value="custom">自定义</option>
+          </select>
+        </label>
+        <label id="r-portrait-row" hidden><span>竖屏模式</span>
+          <input type="checkbox" id="r-portrait" title="远端也变成竖屏（默认手机上远端保持横屏、按长边适配）">
+        </label>
+        <label id="r-vd-row" hidden><span>虚拟屏</span>
+          <input type="checkbox" id="r-vd" title="给远端造一块虚拟显示器（没接显示器时会自动开启）">
+          <button id="r-vd-install" type="button" hidden>安装驱动</button>
+        </label>
+        <div id="r-vd-note" class="set-note" hidden></div>
+        <!-- 手机用虚拟屏时：内容区放大倍数（越大放得下越宽的窗口，字越小） -->
+        <label id="r-space-row" hidden><span>字号</span>
+          <select id="r-space" title="手机上虚拟屏的字号，只手动调：大和手机上自己的字差不多大；中、小放得下更宽的窗口，字小一些">
+            <option value="0.75">大</option>
+            <option value="0.87">中</option>
+            <option value="1">小</option>
+          </select>
+        </label>
+        <label id="r-rres-row" hidden><span>远端屏幕分辨率</span>
+          <select id="r-rres" title="把远端电脑的屏幕切到这个分辨率（没接显示器的机器默认分辨率很低，可以在这里调高）"></select>
+        </label>
+      </div>
+    </span>
+    <!-- 空白处：把后面的工具按钮全部推到右边；macOS 客户端上按住这里拖动窗口 -->
+    <span class="tb-drag"></span>
+    <!-- 模式：办公 / 游戏，两段的单选开关。下拉框 #r-mode 留着不显示，脚本照旧读写它，开关跟着它走 -->
+    <span id="r-mode-seg" class="tb-seg" role="radiogroup" aria-label="模式" title="模式">
+      <label><input type="radio" name="r-mode-seg" value="office" checked><span>办公</span></label>
+      <label><input type="radio" name="r-mode-seg" value="game"><span>游戏</span></label>
+      <select id="r-mode" title="模式" hidden>
+        <option value="office">办公</option>
+        <option value="game">游戏</option>
+      </select>
+    </span>
+    <!-- 画质：码率、帧率、分辨率收在一个下拉里，按钮上显示当前的选择 -->
+    <span class="tb-more">
+      <button id="r-set" title="画质：码率、帧率、分辨率"><span id="r-set-sum">画质</span> ▾</button>
+      <div id="r-set-pop" class="tb-pop set" hidden>
+        <label><span>码率</span>
+        <select id="r-quality" title="码率">
+          <option value="4000">流畅 4M</option>
+          <option value="10000" selected>高清 10M</option>
+          <option value="25000">超清 25M</option>
+          <option value="50000">原画 50M</option>
+        </select>
+        </label>
+        <label><span>帧率</span>
+        <select id="r-fps" title="帧率">
+          <option value="30">30 帧</option>
+          <option value="60" selected>60 帧</option>
+          <option value="120">120 帧</option>
+        </select>
+        </label>
+        <label><span>画面分辨率</span>
+        <select id="r-res" title="分辨率上限">
+          <option value="0">原生分辨率</option>
+          <option value="2160">最高 4K</option>
+          <option value="1440" selected>最高 2K</option>
+          <option value="1080">最高 1080p</option>
+          <option value="720">最高 720p</option>
+        </select>
+        </label>
+      </div>
+    </span>
+    <!-- 画面在本机怎么摆：适应窗口（等比缩放铺满，对方分辨率低时放大）/ 原始大小（一个像素对一个像素，放不下才缩小）。只改本机显示，不动对方 -->
+    <button id="r-scale" class="ico" type="button" title="适应窗口"><svg class="i-fit" viewBox="0 0 16 16"><path d="M9.5 2.5h4v4M13.5 2.5l-4.5 4.5M6.5 13.5h-4v-4M2.5 13.5 7 9"/></svg><b class="i-one">1:1</b></button>
+    <select id="r-keys" title="发送组合键">
+      <option value="">组合键</option>
+      <option value="control,alt,delete">Ctrl+Alt+Del</option>
+      <option value="meta,l">锁屏（Win+L）</option>
+      <option value="alt,tab">Alt+Tab</option>
+      <option value="alt,f4">Alt+F4</option>
+      <option value="meta">Win / ⌘</option>
+      <option value="meta,d">Win+D</option>
+      <option value="meta,space">⌘+空格</option>
+      <option value="control,shift,escape">任务管理器</option>
+      <option value="escape">Esc</option>
+      <option value="printscreen">PrtSc</option>
+    </select>
+    <!-- 不常用的开关收进“更多”，标题栏只留最常用的几样 -->
+    <span class="tb-more">
+      <button id="r-more" title="锁鼠、屏幕键盘、固定走中继等">更多 ▾</button>
+      <div id="r-pop" class="tb-pop" hidden>
+      <button id="r-lock" title="锁定鼠标（游戏视角用），Esc 退出">锁鼠</button>
+      <button id="r-kb" title="屏幕键盘">键盘</button>
+      <button id="r-swap" title="把本机 ⌘ 当作远端 Ctrl 发送（Mac 控 Windows 时默认开启）">⌘⇄Ctrl</button>
+      <button id="r-relay" title="固定走服务器中继（点对点线路丢包时更稳）；再点一次恢复自动选择">中继</button>
+      <button id="r-hud" class="on" title="显示或隐藏右上角的连接质量图标" hidden>监测</button>
+      <button id="r-term" title="远程终端：在对方电脑上开命令行（PowerShell / CMD / zsh），需要完全控制权限">终端</button>
+      <button id="r-report" title="遇到问题时点一下：把这次连接最近的运行记录（不含画面、按键和剪贴板内容）上报到你自己的服务器，方便排查">报告问题</button>
+      </div>
+    </span>
+    <!-- 剪贴板：发送 / 取回，以及最近传过的内容（点一条可以再发一次） -->
+    <span class="tb-more">
+      <button id="r-clip" class="ico" title="剪贴板"><svg viewBox="0 0 24 24"><rect x="6" y="4.5" width="12" height="16" rx="2"/><path d="M9.5 4.5V4a1.5 1.5 0 0 1 1.5-1.5h2A1.5 1.5 0 0 1 14.5 4v.5M9 10h6M9 13.5h6M9 17h3.5"/></svg></button>
+      <div id="r-clip-pop" class="tb-pop right" hidden>
+        <button id="r-paste" title="把本机剪贴板里的内容（文字、图片、文件）放进远端的剪贴板，然后在远端粘贴">本机剪贴板 → 远端</button>
+        <button id="r-copy" title="把远端剪贴板里的内容取回到本机的剪贴板">远端剪贴板 → 本机</button>
+        <label class="clip-auto" id="r-clip-auto-row" hidden title="两边一复制就同步到对方的剪贴板（本机复制的 200 MB 以内的文件也直接传过去）；同时开着几个远控窗口时只提示，点一下发到当前窗口的设备。关掉后本机复制了只提示、不自动发"><input type="checkbox" id="r-clip-auto"> 复制后自动同步</label>
+        <div id="r-clip-files" hidden></div>
+        <div class="clip-cap">最近</div>
+        <div id="r-clip-list"><div class="clip-empty">还没有传过内容</div></div>
+      </div>
+    </span>
+    <!-- 常用软件：列出远端可以启动的应用，点一下在远端打开 -->
+    <span class="tb-more">
+      <button id="r-apps" class="ico" title="在远端打开应用"><svg viewBox="0 0 24 24"><rect x="4" y="4" width="6.5" height="6.5" rx="1.6"/><rect x="13.5" y="4" width="6.5" height="6.5" rx="1.6"/><rect x="4" y="13.5" width="6.5" height="6.5" rx="1.6"/><rect x="13.5" y="13.5" width="6.5" height="6.5" rx="1.6"/></svg></button>
+      <div id="r-apps-pop" class="tb-pop right apps-pop" hidden>
+        <div class="apps-top"><input id="r-apps-q" placeholder="搜索应用" autocomplete="off" spellcheck="false"><button id="r-apps-refresh" class="ico" title="重新扫描远端的应用"><svg viewBox="0 0 24 24"><path d="M20 11a8 8 0 1 0-2.3 5.7M20 5v6h-6"/></svg></button></div>
+        <div id="r-apps-grid" class="apps-grid"><div class="clip-empty">正在读取远端的应用…</div></div>
+      </div>
+    </span>
+    <button id="r-ft" class="ico" title="文件传输（本机和远端各一栏，可传文件和文件夹）" hidden><svg viewBox="0 0 24 24"><path d="M3 7.5a2 2 0 0 1 2-2h4l2 2.2h8a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><path d="M12 16v-5M9.8 13l2.2-2.2 2.2 2.2"/></svg></button>
+    <!-- 声音：远端系统声音的开关、本机麦克风（图标由 audio.js 画） -->
+    <button id="r-spk" class="ico" hidden></button>
+    <button id="r-mic" class="ico" hidden></button>
+    <button id="r-full" class="ico" title="全屏"><svg viewBox="0 0 24 24"><path d="M4 9V5a1 1 0 0 1 1-1h4M15 4h4a1 1 0 0 1 1 1v4M20 15v4a1 1 0 0 1-1 1h-4M9 20H5a1 1 0 0 1-1-1v-4"/></svg></button>
+    <!-- 连接状态：信号图标 + 直连/中继 + 延迟；鼠标移上去展开详情，点一下可以钉住 -->
+    <div id="hudw" hidden>
+    <div id="hud-ico" title="连接质量（悬停看详情，点击钉住）"><svg width="18" height="14" viewBox="0 0 20 16"><rect x="0" y="11" width="3.5" height="5" rx="1"/><rect x="5.5" y="7.5" width="3.5" height="8.5" rx="1"/><rect x="11" y="4" width="3.5" height="12" rx="1"/><rect x="16.5" y="0" width="3.5" height="16" rx="1"/></svg><span id="hud-tag"></span></div>
+    <div id="hud"></div>
+  </div>
+    <button id="r-close" class="danger">断开</button>
+  </div>
+</section>
+
+<!-- SSH 终端 -->
+<section id="v-term" class="view dark" hidden>
+  <header class="top slim">
+    <span id="t-title" class="bar-title"></span>
+    <span class="spacer"></span>
+    <div id="t-keys" class="tkeys">
+      <button data-seq="\u001b">Esc</button>
+      <button data-seq="\t">Tab</button>
+      <button data-ctrl>Ctrl</button>
+      <button data-seq="\u001b[A">↑</button>
+      <button data-seq="\u001b[B">↓</button>
+      <button data-seq="\u001b[D">←</button>
+      <button data-seq="\u001b[C">→</button>
+    </div>
+    <button id="t-close" class="danger">断开</button>
+  </header>
+  <div id="term"></div>
+</section>
+
+<div id="toast" hidden></div>
+
+<script src="vendor/xterm.js"></script>
+<script src="vendor/addon-fit.js"></script>
+<script src="h265wc.js"></script>
+<script src="audio.js"></script>
+<script src="vdisplay.js"></script>
+<script src="identity.js"></script>
+<script src="app.js"></script>
+<script src="annotate.js"></script>
+<script src="security.js"></script>
+<script src="mobile.js"></script>
+<script src="gamepad.js"></script>
+</body>
+</html>

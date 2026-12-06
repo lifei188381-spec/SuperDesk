@@ -1,0 +1,138 @@
+/* 手机 / 平板上的远控画面（配合 mobile.js）。html.mobile 由 mobile.js 在触屏设备上加上 */
+
+/* 本机画的远端指针 */
+#m-ptr { position: fixed; left: 0; top: 0; z-index: 3; pointer-events: none; will-change: transform; filter: drop-shadow(0 0 1px rgba(0,0,0,.6)); }
+
+/* 手机上画面占满整屏，标题栏平时收起，从悬浮球菜单里点“工具栏”才滑下来盖在画面上 */
+.mobile #v-remote #stage { top: 0; }
+.mobile #v-remote .bar { transform: translateY(-110%); padding-top: env(safe-area-inset-top); height: calc(var(--tb) + env(safe-area-inset-top)); box-shadow: 0 6px 20px rgba(0,0,0,.4); }
+.mobile.bar-open #v-remote .bar { transform: none; }
+.mobile .fs #bar-handle, .mobile #bar-handle { display: none !important; }
+.mobile .bar select, .mobile .bar button { height: 30px; font-size: 13px; }
+/* 手机屏幕窄：标题栏换行排开（不横向滚动，否则下拉弹层会落在屏幕外），弹层贴着标题栏全宽展开 */
+.mobile #v-remote .bar { flex-wrap: wrap; height: auto; min-height: calc(var(--tb) + env(safe-area-inset-top)); overflow: visible; row-gap: 6px; padding-bottom: 6px; padding-left: max(8px, env(safe-area-inset-left)); padding-right: max(8px, env(safe-area-inset-right)); }
+.mobile #v-remote .bar .tb-drag { display: none; }
+.mobile #v-remote .bar .tb-more { position: static; }
+.mobile #v-remote .bar .tb-pop, .mobile #v-remote .bar .tb-pop.right { left: 8px; right: 8px; top: calc(100% + 6px); min-width: 0; max-width: none; max-height: 60vh; overflow-y: auto; }
+.mobile #v-remote .bar .tb-pop.set label span { width: 88px; }
+/* 画面在 transform 下缩放，不要过渡动画（跟手） */
+.mobile #screen { transition: none; will-change: transform; }
+
+/* 悬浮球 */
+#m-ball {
+  position: fixed; left: 0; top: 0; z-index: 9; width: 44px; height: 44px; padding: 0; border-radius: 50%;
+  display: grid; place-items: center; touch-action: none; user-select: none; -webkit-user-select: none;
+  background: rgba(23,27,34,.55); border: 1px solid rgba(255,255,255,.18); backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px);
+  opacity: .7; transition: transform .18s ease, opacity .15s;
+}
+#m-ball.drag { transition: none; opacity: 1; }
+#m-ball:active { opacity: 1; }
+#m-ball svg { width: 22px; height: 22px; fill: none; stroke: #e6e9ee; stroke-width: 1.8; stroke-linecap: round; }
+
+/* 悬浮菜单 */
+#m-menu {
+  position: fixed; z-index: 10; width: min(300px, calc(100vw - 16px)); padding: 10px; border-radius: 14px;
+  background: rgba(23,27,34,.96); border: 1px solid var(--line); box-shadow: 0 12px 32px rgba(0,0,0,.5);
+  display: flex; flex-direction: column; gap: 9px; user-select: none; -webkit-user-select: none;
+}
+#m-menu .seg { display: flex; background: #0f1319; border: 1px solid var(--line); border-radius: 10px; padding: 3px; gap: 3px; }
+#m-menu .seg button { flex: 1; border: 0; background: transparent; color: var(--muted); padding: 7px 0; font-size: 14px; border-radius: 8px; }
+#m-menu .seg button.on { background: #262d38; color: var(--text); }
+#m-menu .seg.size i { font-style: normal; font-size: 12.5px; color: var(--muted); align-self: center; padding: 0 8px 0 7px; }
+#m-menu .seg[hidden] { display: none; }
+#m-menu .grid { display: flex; gap: 7px; }
+#m-menu .grid button { flex: 1 1 0; min-width: 0; }
+#m-menu .grid button[hidden] { display: none; }
+#m-menu .grid button { display: flex; flex-direction: column; align-items: center; gap: 2px; padding: 8px 2px; font-size: 17px; line-height: 1.2; border-radius: 10px; }
+#m-menu .grid button span { font-size: 11.5px; color: var(--muted); }
+#m-menu .grid button.on { border-color: var(--accent); color: var(--accent); }
+#m-menu .tip { font-size: 11.5px; color: var(--muted); line-height: 1.5; }
+.pad-st { font-size: 12px; color: var(--muted); line-height: 1.5; padding: 2px 4px; white-space: normal; max-width: 280px; }
+.pad-st .ok { color: #4cd9a0; }
+.pad-st .bad { color: #ffb340; }
+.pad-st a { color: var(--accent); }
+.bar .tb-pop .pad-st { border-top: 1px solid var(--line); padding-top: 6px; margin-top: 2px; }
+
+/* 功能键条：贴在可视区域底部（软键盘弹出时贴在键盘上沿） */
+#m-keys {
+  position: fixed; left: 0; right: 0; top: 0; z-index: 8; padding: 5px 6px calc(5px + env(safe-area-inset-bottom));
+  background: rgba(18,21,27,.94); border-top: 1px solid var(--line); backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px);
+}
+.kb-on #m-keys { padding-bottom: 5px; }
+#m-keys .row { display: flex; gap: 5px; overflow-x: auto; scrollbar-width: none; -webkit-overflow-scrolling: touch; }
+#m-keys .row::-webkit-scrollbar { display: none; }
+#m-keys button { flex: none; min-width: 42px; height: 36px; padding: 0 10px; font-size: 14px; border-radius: 8px; background: #232a34; user-select: none; -webkit-user-select: none; }
+#m-keys button:active { background: #33404f; }
+#m-keys button.on { border-color: var(--accent); color: var(--accent); }
+#m-keys button.lock { background: var(--accent); border-color: var(--accent); color: #04130e; }
+
+/* ===== 方向按钮选的方向和手机实际方向不一致：整个远控画面转 90° 铺满（mobile.js 的 syncRot 加 html.rot，--rw / --rh 是转之前的宽高） ===== */
+html.rot #v-remote { inset: auto; left: 0; top: 0; right: auto; bottom: auto; width: var(--rw); height: var(--rh); min-height: 0;
+  transform-origin: 0 0; transform: translateX(var(--rh)) rotate(90deg); }
+/* 提示条在 #v-remote 外面：跟着转，贴在画面的底边（屏幕左边） */
+html.rot #toast { left: 44px; bottom: auto; top: 50%; transform: translate(-50%, -50%) rotate(90deg); max-width: 80vh; white-space: nowrap; }
+/* 画面转着时里面用到的 vw / vh 是反的：用转之后的宽高 */
+html.rot #m-menu { width: min(300px, calc(var(--rw) - 16px)); }
+html.rot #v-remote .bar .tb-pop, html.rot #v-remote .bar .tb-pop.right { max-height: calc(var(--rh) * 0.6); }
+/* 手机上没有全屏这回事 */
+.mobile #r-full { display: none !important; }
+
+/* 应用：平时是一个可拖动的气泡，显示对方当前应用的图标。浅色的毛玻璃底，不压一块黑 */
+#m-apps, #m-appwin { position: fixed; left: 0; top: 0; width: 46px; box-sizing: border-box; border-radius: 14px; overflow: hidden;
+  background: rgba(255,255,255,.2); border: 1px solid rgba(255,255,255,.34); box-shadow: 0 4px 16px rgba(0,0,0,.22);
+  backdrop-filter: blur(16px) saturate(1.5); -webkit-backdrop-filter: blur(16px) saturate(1.5);
+  touch-action: none; user-select: none; -webkit-user-select: none; }
+#m-apps { z-index: 9; height: 46px; padding: 0; display: grid; place-items: center; }
+#m-apps[hidden], #m-appwin[hidden] { display: none; }
+#m-apps svg { width: 22px; height: 22px; fill: none; stroke: #fff; stroke-width: 1.7; filter: drop-shadow(0 1px 2px rgba(0,0,0,.5)); }
+#m-apps img { width: 38px; height: 38px; border-radius: 10px; pointer-events: none; }
+#m-apps i { font-style: normal; font-size: 18px; color: #fff; text-shadow: 0 1px 3px rgba(0,0,0,.6); }
+/* 点开：气泡自己拉长成一条单列竖条（高度和位置带一点回弹），上下滑动滚动；收回时缩回气泡 */
+#m-appwin { z-index: 11; height: 46px; min-height: 42px; transition: height .38s cubic-bezier(.3,1.35,.45,1), transform .38s cubic-bezier(.3,1.35,.45,1); }
+#m-appwin .bd { height: 100%; overflow: hidden; touch-action: none; }
+#m-appwin .note { font-size: 10px; color: #fff; line-height: 1.35; padding: 6px 3px; text-align: center; text-shadow: 0 1px 3px rgba(0,0,0,.7); }
+#m-appwin .col { display: flex; flex-direction: column; }
+#m-appwin .it { position: relative; flex: none; width: 44px; height: 44px; display: grid; place-items: center; border-radius: 12px; }
+#m-appwin .it:active { background: rgba(255,255,255,.3); }
+#m-appwin .it.cur { background: rgba(255,255,255,.24); }
+#m-appwin .it img, #m-appwin .it .noico { width: 38px; height: 38px; border-radius: 10px; pointer-events: none; }
+#m-appwin .it .noico { display: grid; place-items: center; background: rgba(255,255,255,.3); color: #fff; font-style: normal; font-size: 18px; }
+#m-appwin .it.run::after { content: ''; position: absolute; top: 2px; right: 2px; width: 8px; height: 8px; border-radius: 50%; background: #4cd9a0; border: 1.5px solid rgba(255,255,255,.9); }
+
+/* 询问框（要不要装虚拟屏 / 要不要调对方分辨率） */
+#m-ask { position: fixed; inset: 0; z-index: 40; display: grid; place-items: center; background: rgba(0,0,0,.45); padding: 16px; }
+#m-ask .card { width: min(340px, 100%); background: rgba(22,26,33,.98); border: 1px solid var(--line); border-radius: 14px; padding: 16px; box-shadow: 0 12px 36px rgba(0,0,0,.6); }
+#m-ask p { margin: 0 0 14px; font-size: 14px; line-height: 1.6; }
+#m-ask .bt { display: flex; gap: 10px; }
+#m-ask .bt button { flex: 1; padding: 10px 0; border-radius: 10px; font-size: 14px; }
+#m-ask .bt button.pri { background: var(--brand, #A32931); border-color: transparent; color: #fff; }
+
+/* 远端焦点在输入框里、但浏览器不让自动弹键盘时：浮出来点一下弹键盘 */
+/* “键盘”气泡：常驻、可拖动，样子跟应用气泡一套；对方进了输入框时闪几秒，键盘弹着时描一圈品牌色 */
+#m-kbhint { position: fixed; z-index: 9; left: 0; top: 0; width: 46px; height: 46px; padding: 0; margin: 0; display: grid; place-items: center; box-sizing: border-box; border-radius: 14px;
+  background: rgba(255,255,255,.2); border: 1px solid rgba(255,255,255,.34); box-shadow: 0 4px 16px rgba(0,0,0,.22);
+  backdrop-filter: blur(16px) saturate(1.5); -webkit-backdrop-filter: blur(16px) saturate(1.5);
+  touch-action: none; user-select: none; -webkit-user-select: none; }
+#m-kbhint[hidden] { display: none; }
+#m-kbhint svg { width: 24px; height: 24px; fill: none; stroke: #fff; stroke-width: 1.7; stroke-linecap: round; filter: drop-shadow(0 1px 2px rgba(0,0,0,.5)); pointer-events: none; }
+#m-kbhint.on { border-color: var(--brand, #A32931); background: rgba(163,41,49,.55); }
+#m-kbhint.ping { animation: kbhint 1.2s ease-in-out infinite; }
+@keyframes kbhint { 50% { box-shadow: 0 0 0 7px rgba(163,41,49,.55), 0 4px 16px rgba(0,0,0,.22); background: rgba(163,41,49,.75); } }
+
+/* 放大阅读的反馈层：描边（进出时闪一下）、四条触边亮条、左下角小地图、顶部倍数提示。不接触摸 */
+#m-zfx { position: absolute; inset: 0; z-index: 4; pointer-events: none; }
+#m-zfx > i { position: absolute; display: block; }
+#m-zfx .frame { inset: 0; opacity: 0; transition: opacity .3s; box-shadow: inset 0 0 0 2px var(--brand, #A32931), inset 0 0 16px rgba(163,41,49,.5); }
+#m-zfx.on .frame { opacity: 1; animation: zfx-in .5s ease-out; }
+@keyframes zfx-in { 0% { box-shadow: inset 0 0 0 7px var(--brand, #A32931), inset 0 0 70px rgba(163,41,49,.9); } }
+#m-zfx .e { opacity: 0; transition: opacity .35s; }
+#m-zfx .e.hit { opacity: 1; transition: none; }
+#m-zfx .e.l { left: 0; top: 0; bottom: 0; width: 34px; background: linear-gradient(90deg, rgba(255,255,255,.6), transparent); }
+#m-zfx .e.r { right: 0; top: 0; bottom: 0; width: 34px; background: linear-gradient(270deg, rgba(255,255,255,.6), transparent); }
+#m-zfx .e.t { top: 0; left: 0; right: 0; height: 34px; background: linear-gradient(180deg, rgba(255,255,255,.6), transparent); }
+#m-zfx .e.b { bottom: 0; left: 0; right: 0; height: 34px; background: linear-gradient(0deg, rgba(255,255,255,.6), transparent); }
+#m-zfx .map { position: absolute; left: 10px; bottom: calc(12px + env(safe-area-inset-bottom)); background: rgba(0,0,0,.6); border: 1px solid rgba(255,255,255,.55); border-radius: 4px; opacity: 0; transition: opacity .45s; box-shadow: 0 2px 10px rgba(0,0,0,.5); }
+#m-zfx .map.show { opacity: 1; transition: opacity .12s; }
+#m-zfx .map b { position: absolute; box-sizing: border-box; background: rgba(255,255,255,.3); border: 1.5px solid #fff; border-radius: 2px; }
+#m-zfx .pill { position: absolute; left: 50%; top: calc(14px + env(safe-area-inset-top)); transform: translateX(-50%); padding: 6px 14px; border-radius: 16px; background: rgba(0,0,0,.72); color: #fff; font-size: 13px; white-space: nowrap; opacity: 0; transition: opacity .4s; }
+#m-zfx .pill.show { opacity: 1; transition: opacity .12s; }

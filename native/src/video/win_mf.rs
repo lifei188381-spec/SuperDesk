@@ -1,0 +1,2111 @@
+//! Windows 视频流水线：桌面采集 → NV12 → Media Foundation H.264 编码。
+//! 采集优先用 DXGI 桌面复制（能采到 UAC、锁屏、登录界面，前提是以 SYSTEM 身份运行），
+//! 不可用时（比如某些远程桌面会话）退回 Windows.Graphics.Capture。
+//! 编码器优先用显卡硬件编码（异步 MFT，事件驱动），没有就用系统自带的软件编码器（同步 MFT）。
+use super::{Codec, Encoded, Pipeline};
+use crate::capture::bgra_to_nv12;
+use anyhow::{anyhow, bail, Context, Result};
+use std::collections::VecDeque;
+use std::mem::ManuallyDrop;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Condvar, Mutex, Weak};
+use std::time::{Duration, Instant};
+use windows::core::Interface;
+#[cfg(not(feature = "win7"))]
+use windows::core::factory;
+#[cfg(not(feature = "win7"))]
+use windows::Graphics::Capture::{Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession};
+#[cfg(not(feature = "win7"))]
+use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
+#[cfg(not(feature = "win7"))]
+use windows::Graphics::DirectX::DirectXPixelFormat;
+use windows::Win32::Foundation::HMODULE;
+#[cfg(not(feature = "win7"))]
+use windows::Win32::Foundation::POINT;
+#[cfg(not(feature = "win7"))]
+use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, D3D11_CPU_ACCESS_READ,
+    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC,
+    D3D11_USAGE_STAGING,
+};
+use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
+use windows::Win32::Graphics::Dxgi::{
+    CreateDXGIFactory1, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1, IDXGIOutput1, IDXGIOutput5, IDXGIOutput6, IDXGIOutputDuplication,
+    IDXGIResource,
+    DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTDUPL_POINTER_SHAPE_INFO,
+};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT};
+use windows::Win32::Graphics::Gdi::{
+    BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER,
+    CAPTUREBLT, DIB_RGB_COLORS, HBITMAP, HDC, SRCCOPY,
+};
+#[cfg(not(feature = "win7"))]
+use windows::Win32::Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTOPRIMARY};
+use windows::Win32::UI::WindowsAndMessaging::{DrawIconEx, GetCursorInfo, GetIconInfo, CURSORINFO, CURSOR_SHOWING, DI_NORMAL, ICONINFO};
+use windows::Win32::Media::MediaFoundation::*;
+use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, COINIT_MULTITHREADED};
+use windows::Win32::Foundation::VARIANT_BOOL;
+use windows::Win32::System::Variant::{VARENUM, VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_BOOL, VT_UI4};
+#[cfg(not(feature = "win7"))]
+use windows::Win32::System::WinRT::Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess};
+#[cfg(not(feature = "win7"))]
+use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
+
+// ---------------- Media Foundation 的入口函数：用到时才加载 ----------------
+//
+// 这几个函数在 mfplat.dll 里。直接引用的话，程序启动时系统就要求这个库必须存在；而没装“桌面体验”的
+// Windows Server、N 版 Windows、精简版系统上没有它，结果是程序连启动都启动不了（弹“丢失 mfplat.dll”）。
+// 所以改成第一次用到时才去加载：没有这个库时程序照常运行，只是视频编码不可用，并能给出看得懂的原因。
+// 这里的同名函数会盖过上面整体引入的那几个。
+mod mfdyn {
+    use super::*;
+    use std::ffi::c_void;
+    use windows::core::{s, w, GUID, HRESULT};
+    use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+
+    fn sym(name: windows::core::PCSTR) -> windows::core::Result<unsafe extern "system" fn() -> isize> {
+        static LIB: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        let lib = *LIB.get_or_init(|| unsafe { LoadLibraryW(w!("mfplat.dll")).map(|m| m.0 as usize).unwrap_or(0) });
+        // “找不到指定的模块”。注意不能用带文字说明的 Error::new：它会引用一个 Windows 8 才有的系统库，Windows 7 上程序就起不来了
+        let missing = || windows::core::Error::from_hresult(HRESULT(0x8007007Eu32 as i32));
+        if lib == 0 {
+            return Err(missing());
+        }
+        unsafe { GetProcAddress(windows::Win32::Foundation::HMODULE(lib as *mut c_void), name) }.ok_or_else(missing)
+    }
+
+    #[allow(non_snake_case)]
+    pub unsafe fn MFStartup(version: u32, flags: u32) -> windows::core::Result<()> {
+        let f: unsafe extern "system" fn(u32, u32) -> HRESULT = std::mem::transmute(sym(s!("MFStartup"))?);
+        f(version, flags).ok()
+    }
+    #[allow(non_snake_case)]
+    pub unsafe fn MFShutdown() -> windows::core::Result<()> {
+        let f: unsafe extern "system" fn() -> HRESULT = std::mem::transmute(sym(s!("MFShutdown"))?);
+        f().ok()
+    }
+    #[allow(non_snake_case)]
+    pub unsafe fn MFCreateMediaType() -> windows::core::Result<IMFMediaType> {
+        let f: unsafe extern "system" fn(*mut *mut c_void) -> HRESULT = std::mem::transmute(sym(s!("MFCreateMediaType"))?);
+        let mut p = std::ptr::null_mut();
+        f(&mut p).ok()?;
+        Ok(IMFMediaType::from_raw(p))
+    }
+    #[allow(non_snake_case)]
+    pub unsafe fn MFCreateSample() -> windows::core::Result<IMFSample> {
+        let f: unsafe extern "system" fn(*mut *mut c_void) -> HRESULT = std::mem::transmute(sym(s!("MFCreateSample"))?);
+        let mut p = std::ptr::null_mut();
+        f(&mut p).ok()?;
+        Ok(IMFSample::from_raw(p))
+    }
+    #[allow(non_snake_case)]
+    pub unsafe fn MFCreateMemoryBuffer(len: u32) -> windows::core::Result<IMFMediaBuffer> {
+        let f: unsafe extern "system" fn(u32, *mut *mut c_void) -> HRESULT = std::mem::transmute(sym(s!("MFCreateMemoryBuffer"))?);
+        let mut p = std::ptr::null_mut();
+        f(len, &mut p).ok()?;
+        Ok(IMFMediaBuffer::from_raw(p))
+    }
+    #[allow(non_snake_case)]
+    pub unsafe fn MFTEnumEx(
+        category: GUID,
+        flags: MFT_ENUM_FLAG,
+        input: Option<*const MFT_REGISTER_TYPE_INFO>,
+        output: Option<*const MFT_REGISTER_TYPE_INFO>,
+        list: *mut *mut Option<IMFActivate>,
+        count: *mut u32,
+    ) -> windows::core::Result<()> {
+        type F = unsafe extern "system" fn(GUID, u32, *const MFT_REGISTER_TYPE_INFO, *const MFT_REGISTER_TYPE_INFO, *mut *mut Option<IMFActivate>, *mut u32) -> HRESULT;
+        let f: F = std::mem::transmute(sym(s!("MFTEnumEx"))?);
+        f(category, flags.0 as u32, input.unwrap_or(std::ptr::null()), output.unwrap_or(std::ptr::null()), list, count).ok()
+    }
+}
+use mfdyn::{MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFShutdown, MFStartup, MFTEnumEx};
+
+// ---------------- 采集 ----------------
+
+#[cfg(not(feature = "win7"))]
+struct WgcCapture {
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    pool: Direct3D11CaptureFramePool,
+    _session: GraphicsCaptureSession,
+    staging: Option<(ID3D11Texture2D, u32, u32)>,
+    out: (usize, usize),
+}
+
+#[cfg(not(feature = "win7"))]
+fn create_d3d() -> Result<(ID3D11Device, ID3D11DeviceContext)> {
+    let mut last = None;
+    // 有显卡用显卡；开发机这类只有基本显示适配器的机器退回 WARP 软件渲染
+    for driver in [D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP] {
+        match try_d3d(driver) {
+            Ok(v) => return Ok(v),
+            Err(e) => last = Some(e),
+        }
+    }
+    Err(last.unwrap())
+}
+
+#[cfg(not(feature = "win7"))]
+fn try_d3d(driver: D3D_DRIVER_TYPE) -> Result<(ID3D11Device, ID3D11DeviceContext)> {
+    let mut device = None;
+    let mut context = None;
+    unsafe {
+        D3D11CreateDevice(
+            None,
+            driver,
+            HMODULE::default(),
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            None,
+            D3D11_SDK_VERSION,
+            Some(&mut device),
+            None,
+            Some(&mut context),
+        )?;
+    }
+    Ok((device.ok_or_else(|| anyhow!("没有 D3D 设备"))?, context.ok_or_else(|| anyhow!("没有 D3D 上下文"))?))
+}
+
+#[cfg(not(feature = "win7"))]
+impl WgcCapture {
+    fn new(out_w: usize, out_h: usize) -> Result<Self> {
+        let (device, context) = create_d3d().context("创建 D3D11 设备失败")?;
+        let dxgi: IDXGIDevice = device.cast()?;
+        let winrt_device: IDirect3DDevice = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi)? }.cast()?;
+        // 采本线程设定的目标显示器（多显示器，见 displays.rs）；句柄无效时退回主屏
+        let target = crate::displays::capture_target();
+        let monitor = if target.handle != 0 {
+            windows::Win32::Graphics::Gdi::HMONITOR(target.handle as _)
+        } else {
+            unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) }
+        };
+        let interop = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
+        let item: GraphicsCaptureItem = unsafe { interop.CreateForMonitor(monitor)? };
+        let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
+            &winrt_device,
+            DirectXPixelFormat::B8G8R8A8UIntNormalized,
+            2,
+            item.Size()?,
+        )?;
+        let session = pool.CreateCaptureSession(&item)?;
+        let _ = session.SetIsCursorCaptureEnabled(true);
+        // Windows 11 起可以去掉采集时屏幕四周的黄框；旧系统不支持就忽略
+        let _ = session.SetIsBorderRequired(false);
+        session.StartCapture()?;
+        Ok(Self { device, context, pool, _session: session, staging: None, out: (out_w, out_h) })
+    }
+
+    /// 取下一帧并转成目标尺寸的 NV12；只在画面有变化时才有新帧
+    fn next(&mut self, timeout: Duration) -> Option<Vec<u8>> {
+        let deadline = Instant::now() + timeout;
+        let frame = loop {
+            if let Ok(f) = self.pool.TryGetNextFrame() {
+                break f;
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        };
+        let result = (|| -> Result<Vec<u8>> {
+            let access: IDirect3DDxgiInterfaceAccess = frame.Surface()?.cast()?;
+            let tex: ID3D11Texture2D = unsafe { access.GetInterface()? };
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            unsafe { tex.GetDesc(&mut desc) };
+            // CPU 读回用的暂存纹理，尺寸变了才重建
+            if self.staging.as_ref().map(|s| (s.1, s.2)) != Some((desc.Width, desc.Height)) {
+                let mut sd = desc;
+                sd.Usage = D3D11_USAGE_STAGING;
+                sd.BindFlags = 0;
+                sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+                sd.MiscFlags = 0;
+                sd.MipLevels = 1;
+                sd.ArraySize = 1;
+                let mut st = None;
+                unsafe { self.device.CreateTexture2D(&sd, None, Some(&mut st))? };
+                self.staging = Some((st.ok_or_else(|| anyhow!("创建暂存纹理失败"))?, desc.Width, desc.Height));
+            }
+            let staging = &self.staging.as_ref().unwrap().0;
+            unsafe {
+                self.context.CopyResource(staging, &tex);
+                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                self.context.Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+                let (sw, sh, stride) = (desc.Width as usize, desc.Height as usize, mapped.RowPitch as usize);
+                let src = std::slice::from_raw_parts(mapped.pData as *const u8, stride * sh);
+                let nv12 = bgra_to_nv12(src, sw, sh, stride, self.out.0, self.out.1);
+                self.context.Unmap(staging, 0);
+                Ok(nv12)
+            }
+        })();
+        let _ = frame.Close();
+        match result {
+            Ok(v) => Some(v),
+            Err(e) => {
+                log::warn!("读取采集帧失败：{e:#}");
+                None
+            }
+        }
+    }
+}
+
+// ---------------- 采集：DXGI 桌面复制 ----------------
+
+/// 鼠标指针：桌面复制的画面里不带指针，要自己画上去
+#[derive(Default)]
+struct Cursor {
+    visible: bool,
+    x: i32,
+    y: i32,
+    info: DXGI_OUTDUPL_POINTER_SHAPE_INFO,
+    shape: Vec<u8>,
+}
+
+/// 桌面复制“中断→重建”连发时的日志限流状态。
+/// 切分辨率、切桌面的那半秒里复制会反复中断重建，每秒能刷上百行，把环形日志缓冲冲掉；
+/// 所以一轮连发里只记第一条，之后静默计数，连发结束时补一条汇总。只管日志，不影响重建本身
+#[derive(Default)]
+struct ReopenBurst {
+    /// 这一轮连发的开始时间和最近一次中断的时间（None = 不在连发中）
+    start: Option<Instant>,
+    last: Option<Instant>,
+    /// 这一轮里中断了几次（含第一次），以及最后一次的错误
+    count: u32,
+    last_err: String,
+    /// 这一轮里是否已经记过“已跟随到输入桌面”
+    follow_logged: bool,
+    /// 上次记进日志的输入桌面名：名字真的变了才再记
+    logged_desktop: Option<String>,
+}
+
+impl ReopenBurst {
+    /// 记一次中断。返回 true 表示这是一轮连发的第一次，调用方照常记日志
+    fn hit(&mut self, err: String) -> bool {
+        let now = Instant::now();
+        if self.last.is_some_and(|t| now - t > Duration::from_secs(1)) {
+            self.finish();
+        }
+        let first = self.start.is_none();
+        if first {
+            self.start = Some(now);
+            self.count = 0;
+            self.follow_logged = false;
+        }
+        self.count += 1;
+        self.last = Some(now);
+        self.last_err = err;
+        first
+    }
+
+    /// 连发结束（取到一帧，或距上一次中断超过约 1 秒）：中断不止一次就补一条汇总
+    fn finish(&mut self) {
+        let (Some(start), Some(last)) = (self.start.take(), self.last.take()) else { return };
+        if self.count > 1 {
+            log::info!(
+                "桌面复制 {:.1} 秒内中断重建了 {} 次（最后一次：{}）",
+                (last - start).as_secs_f32(),
+                self.count,
+                self.last_err
+            );
+        }
+        self.count = 0;
+        self.last_err.clear();
+    }
+
+    /// 超过约 1 秒没再中断，就当这一轮结束了
+    fn expire(&mut self) {
+        if self.last.is_some_and(|t| t.elapsed() > Duration::from_secs(1)) {
+            self.finish();
+        }
+    }
+
+    /// 重建成功后要不要记“已跟随到输入桌面”：桌面名真的变了，或者是这一轮连发里的第一次（不在连发中也算）
+    fn should_log_follow(&mut self, desktop: &Option<String>) -> bool {
+        let log = *desktop != self.logged_desktop || self.start.is_none() || !self.follow_logged;
+        if log {
+            self.logged_desktop = desktop.clone();
+            if self.start.is_some() {
+                self.follow_logged = true;
+            }
+        }
+        log
+    }
+}
+
+struct DdaCapture {
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    output: IDXGIOutput1,
+    dupl: Option<IDXGIOutputDuplication>,
+    staging: Option<(ID3D11Texture2D, u32, u32)>,
+    /// 最近一帧桌面画面（BGRA），指针移动但画面没变时复用
+    bgra: Vec<u8>,
+    size: (usize, usize),
+    cursor: Cursor,
+    /// 上次出帧时“指针画法”的版本号
+    cursor_gen: u32,
+    min_interval: Duration,
+    last_out: Instant,
+    /// 当前跟随的输入桌面名，以及上次检查的时间
+    desktop: Option<String>,
+    desktop_checked: Instant,
+    /// 各环节累计耗时（微秒）：限速等待、等桌面出新画面、从显卡读回、颜色转换；以及帧数
+    timing: [u64; 4],
+    timed_frames: u32,
+    /// 刚建立采集时遇到全黑的首帧，已经重试了几次；以及下次重试的时间
+    black_tries: u32,
+    retry_at: Option<Instant>,
+    /// 显示器处于 HDR 模式时的处理情况（空字符串表示没开 HDR），给监测卡片看
+    hdr: String,
+    /// HDR 时用来把浮点画面换算回普通画面的查找表
+    hdr_lut: Option<Vec<u8>>,
+    /// “中断→重建”连发时的日志限流
+    burst: ReopenBurst,
+}
+
+/// 系统设置里的“SDR 内容亮度”（尼特）。HDR 桌面上普通内容的白色就在这个亮度
+fn sdr_white_nits() -> Option<f32> {
+    use windows::Win32::Devices::Display::{
+        DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QueryDisplayConfig, DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL,
+        DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SDR_WHITE_LEVEL, QDC_ONLY_ACTIVE_PATHS,
+    };
+    unsafe {
+        let (mut np, mut nm) = (0u32, 0u32);
+        if GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut np, &mut nm).0 != 0 {
+            return None;
+        }
+        let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); np as usize];
+        let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); nm as usize];
+        if QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &mut np, paths.as_mut_ptr(), &mut nm, modes.as_mut_ptr(), None).0 != 0 {
+            return None;
+        }
+        // 取所有在用显示器里最高的那个（通常只有主显示器开着 HDR）
+        let mut best: Option<f32> = None;
+        for p in &paths[..np as usize] {
+            let mut info = DISPLAYCONFIG_SDR_WHITE_LEVEL::default();
+            info.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL;
+            info.header.size = std::mem::size_of::<DISPLAYCONFIG_SDR_WHITE_LEVEL>() as u32;
+            info.header.adapterId = p.targetInfo.adapterId;
+            info.header.id = p.targetInfo.id;
+            if DisplayConfigGetDeviceInfo(&mut info.header) == 0 && info.SDRWhiteLevel >= 1000 {
+                // 系统给的是“80 尼特的千分之几”
+                let nits = info.SDRWhiteLevel as f32 / 1000.0 * 80.0;
+                best = Some(best.map_or(nits, |b: f32| b.max(nits)));
+            }
+        }
+        best
+    }
+}
+
+/// 找到要采的显示器（按设备名，如 `\\.\DISPLAY2`；空 = 主屏）所在的显卡和输出，
+/// 在那块显卡上建 D3D 设备（桌面复制要求设备和输出在同一块显卡上）
+#[cfg(not(feature = "win7"))]
+fn find_output(device: &str) -> Result<(IDXGIAdapter1, IDXGIOutput1)> {
+    unsafe {
+        let factory: IDXGIFactory1 = CreateDXGIFactory1()?;
+        let mut first = None;
+        let mut ai = 0;
+        while let Ok(adapter) = factory.EnumAdapters1(ai) {
+            ai += 1;
+            let mut oi = 0;
+            while let Ok(output) = adapter.EnumOutputs(oi) {
+                oi += 1;
+                let Ok(desc) = output.GetDesc() else { continue };
+                if !desc.AttachedToDesktop.as_bool() {
+                    continue;
+                }
+                let Ok(o1) = output.cast::<IDXGIOutput1>() else { continue };
+                let name = String::from_utf16_lossy(&desc.DeviceName[..desc.DeviceName.iter().position(|&c| c == 0).unwrap_or(32)]);
+                if !device.is_empty() && name.eq_ignore_ascii_case(device) {
+                    return Ok((adapter, o1));
+                }
+                // 主显示器的桌面坐标从 (0,0) 开始
+                if device.is_empty() && desc.DesktopCoordinates.left == 0 && desc.DesktopCoordinates.top == 0 {
+                    return Ok((adapter, o1));
+                }
+                first.get_or_insert((adapter.clone(), o1));
+            }
+        }
+        if !device.is_empty() {
+            bail!("找不到显示器 {device} 对应的显示输出");
+        }
+        first.ok_or_else(|| anyhow!("没有连接到桌面的显示输出"))
+    }
+}
+
+impl DdaCapture {
+    /// Windows 7 没有桌面复制接口：直接报不可用，由外面改用传统截屏。
+    /// 这样兼容版完全不引用 d3d11.dll / dxgi.dll，精简系统上缺了它们也能运行
+    #[cfg(feature = "win7")]
+    fn new(_fps: u32, _device: &str) -> Result<Self> {
+        bail!("这个系统没有桌面复制接口")
+    }
+
+    #[cfg(not(feature = "win7"))]
+    fn new(fps: u32, device: &str) -> Result<Self> {
+        crate::winutil::attach_input_desktop();
+        let (adapter, output) = find_output(device)?;
+        let mut device = None;
+        let mut context = None;
+        unsafe {
+            D3D11CreateDevice(
+                &adapter,
+                D3D_DRIVER_TYPE_UNKNOWN,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut context),
+            )?;
+        }
+        let device = device.ok_or_else(|| anyhow!("没有 D3D 设备"))?;
+        let context = context.ok_or_else(|| anyhow!("没有 D3D 上下文"))?;
+        // 色彩空间为 “G2084 / P2020” 即 HDR10
+        let is_hdr = output
+            .cast::<IDXGIOutput6>()
+            .ok()
+            .and_then(|o| unsafe { o.GetDesc1() }.ok())
+            .is_some_and(|d| d.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020);
+        let (dupl, hdr, hdr_lut) = Self::duplicate(&output, &device, is_hdr)?;
+        if !hdr.is_empty() {
+            log::info!("显示器处于 HDR 模式：{hdr}");
+        }
+        Ok(Self {
+            device,
+            context,
+            output,
+            dupl: Some(dupl),
+            staging: None,
+            bgra: Vec::new(),
+            size: (0, 0),
+            cursor: Cursor::default(),
+            cursor_gen: crate::cursor::generation(),
+            min_interval: Duration::from_secs_f64(1.0 / fps.max(1) as f64),
+            last_out: Instant::now() - Duration::from_secs(1),
+            desktop: crate::winutil::input_desktop_name(),
+            desktop_checked: Instant::now(),
+            timing: [0; 4],
+            timed_frames: 0,
+            black_tries: 0,
+            retry_at: None,
+            hdr,
+            hdr_lut,
+            burst: ReopenBurst::default(),
+        })
+    }
+
+    /// 建立桌面复制。
+    /// HDR 关：普通的 8 位画面。
+    /// HDR 开：普通方式拿到的是系统压扁过的画面，颜色发白；改用新接口要原始的浮点画面（scRGB），由我们按
+    /// “SDR 内容亮度”换算回普通画面。新接口不可用时退回普通方式，并把原因记下来给人看。
+    /// 返回（复制句柄，HDR 状态说明，换算用的查找表）
+    fn duplicate(output: &IDXGIOutput1, device: &ID3D11Device, is_hdr: bool) -> Result<(IDXGIOutputDuplication, String, Option<Vec<u8>>)> {
+        if is_hdr {
+            let r = output.cast::<IDXGIOutput5>().and_then(|o5| unsafe {
+                o5.DuplicateOutput1(device, 0, &[DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_B8G8R8A8_UNORM])
+            });
+            match r {
+                Ok(d) => {
+                    let nits = sdr_white_nits();
+                    let note = format!("HDR 开，已换算（SDR 亮度 {} 尼特{}）", nits.unwrap_or(200.0).round(), if nits.is_none() { "，系统值读不到，按默认" } else { "" });
+                    return Ok((d, note, Some(crate::capture::hdr_lut(nits.unwrap_or(200.0)))));
+                }
+                Err(e) => {
+                    let d = unsafe { output.DuplicateOutput(device) }.context("桌面复制不可用")?;
+                    return Ok((d, format!("HDR 开，未能换算（{e}），画面会偏白"), None));
+                }
+            }
+        }
+        Ok((unsafe { output.DuplicateOutput(device) }.context("桌面复制不可用")?, String::new(), None))
+    }
+
+    /// 桌面切换（UAC、锁屏、登录界面）后复制句柄会失效：跟到新的输入桌面上重新建立
+    fn reopen(&mut self) {
+        self.dupl = None;
+        self.staging = None; // 画面格式可能变了，暂存纹理重建
+        let attached = crate::winutil::attach_input_desktop();
+        match Self::duplicate(&self.output, &self.device, !self.hdr.is_empty()) {
+            Ok((d, note, lut)) => {
+                self.dupl = Some(d);
+                if !note.is_empty() {
+                    (self.hdr, self.hdr_lut) = (note, lut);
+                }
+                // 新桌面的第一帧要整张重新读
+                self.bgra.clear();
+                if self.burst.should_log_follow(&self.desktop) {
+                    log::info!("已跟随到输入桌面 {:?}（挂接{}）", self.desktop, if attached { "成功" } else { "失败" });
+                }
+            }
+            Err(e) => {
+                log::debug!("重建桌面复制失败（挂接={attached}）：{e}");
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        }
+    }
+
+    /// 输入桌面换了（弹出 UAC、锁屏、解锁）就重建桌面复制。
+    /// 有些环境下旧的复制句柄不会报错失效，只是不再出新画面，所以要主动查
+    fn follow_desktop(&mut self) {
+        if self.desktop_checked.elapsed() < Duration::from_millis(300) {
+            return;
+        }
+        self.desktop_checked = Instant::now();
+        let now = crate::winutil::input_desktop_name();
+        if now.is_some() && now != self.desktop {
+            log::info!("输入桌面切换：{:?} → {:?}", self.desktop, now);
+            self.desktop = now;
+            self.reopen();
+        }
+    }
+
+    /// 取下一帧桌面画面（BGRA，已画上鼠标指针）
+    fn next_bgra(&mut self, timeout: Duration) -> Option<Vec<u8>> {
+        // 按目标帧率限速：桌面复制会按显示器刷新率出帧
+        let t0 = Instant::now();
+        let since = self.last_out.elapsed();
+        if since < self.min_interval {
+            std::thread::sleep(self.min_interval - since);
+        }
+        let t1 = Instant::now();
+        self.burst.expire();
+        self.follow_desktop();
+        // 上一次拿到的是全黑首帧：到点了就重建采集再要一次
+        if self.bgra.is_empty() && self.retry_at.is_some_and(|t| Instant::now() >= t) {
+            self.retry_at = None;
+            self.reopen();
+        }
+        let Some(dupl) = self.dupl.clone() else {
+            self.reopen();
+            return None;
+        };
+        let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
+        let mut res: Option<IDXGIResource> = None;
+        // “指针画不画进画面”刚变过（控制端改成自己画指针，或者反过来）：哪怕桌面没有新画面，
+        // 也要用缓存的桌面补发一帧，否则对方画面里会一直留着上一种画法的指针残影
+        let regen = crate::cursor::generation() != self.cursor_gen && !self.bgra.is_empty();
+        let had = !self.bgra.is_empty();
+        let t2;
+        match unsafe { dupl.AcquireNextFrame(if regen { 0 } else { timeout.as_millis() as u32 }, &mut info, &mut res) } {
+            Err(e) => {
+                if e.code() != DXGI_ERROR_WAIT_TIMEOUT {
+                    if self.burst.hit(e.to_string()) {
+                        log::debug!("桌面复制中断（{e}），重新建立");
+                    }
+                    self.reopen();
+                    return None;
+                }
+                if !regen {
+                    return None;
+                }
+                t2 = Instant::now();
+            }
+            Ok(()) => {
+                t2 = Instant::now();
+                let ok = self.read_frame(&dupl, &info, res).is_ok();
+                if ok {
+                    // 取到一帧了：这一轮连发结束，补汇总
+                    self.burst.finish();
+                }
+                unsafe {
+                    let _ = dupl.ReleaseFrame();
+                }
+                if !ok || self.bgra.is_empty() {
+                    return None;
+                }
+                // 这次只是指针动了、桌面没变，而指针又不用画进画面：没有新东西可发。
+                // （指针由控制端自己画之后，光移动鼠标不再产生任何画面数据）
+                if had && info.LastPresentTime == 0 && !regen && !crate::cursor::need_baked() {
+                    return None;
+                }
+            }
+        }
+        self.cursor_gen = crate::cursor::generation();
+        self.last_out = Instant::now();
+        let (w, h) = self.size;
+        let t3 = Instant::now();
+        // 把指针画进画面，复制一份交出去，再把这块像素还原，保证缓存的桌面画面里没有指针残影
+        let saved = if crate::cursor::need_baked() { draw_cursor(&mut self.bgra, w, h, &self.cursor) } else { None };
+        let frame = self.bgra.clone();
+        for (slot, d) in self.timing.iter_mut().zip([t1 - t0, t2 - t1, t3 - t2, t3.elapsed()]) {
+            *slot += d.as_micros() as u64;
+        }
+        self.timed_frames += 1;
+        if let Some((x0, y0, cw, ch, backup)) = saved {
+            for row in 0..ch {
+                let d = ((y0 + row) * w + x0) * 4;
+                self.bgra[d..d + cw * 4].copy_from_slice(&backup[row * cw * 4..(row + 1) * cw * 4]);
+            }
+        }
+        Some(frame)
+    }
+
+    fn read_frame(&mut self, dupl: &IDXGIOutputDuplication, info: &DXGI_OUTDUPL_FRAME_INFO, res: Option<IDXGIResource>) -> Result<()> {
+        unsafe {
+            if info.LastMouseUpdateTime != 0 {
+                self.cursor.visible = info.PointerPosition.Visible.as_bool();
+                self.cursor.x = info.PointerPosition.Position.x;
+                self.cursor.y = info.PointerPosition.Position.y;
+            }
+            if info.PointerShapeBufferSize > 0 {
+                let mut buf = vec![0u8; info.PointerShapeBufferSize as usize];
+                let mut need = 0u32;
+                let mut si = DXGI_OUTDUPL_POINTER_SHAPE_INFO::default();
+                if dupl.GetFramePointerShape(buf.len() as u32, buf.as_mut_ptr() as *mut _, &mut need, &mut si).is_ok() {
+                    self.cursor.shape = buf;
+                    self.cursor.info = si;
+                }
+            }
+            // LastPresentTime 为 0 表示这次只是指针动了，没有新的桌面画面：已经有画面时直接复用。
+            // 还没有画面时（刚建立采集）不能简单跳过：屏幕如果一直静止（比如没人登录的登录界面），
+            // 系统只给这一帧，跳过就永远黑屏了。所以照样读出来，在下面判断它是不是有效画面
+            let initial = self.bgra.is_empty();
+            if info.LastPresentTime == 0 && !initial {
+                return Ok(());
+            }
+            let tex: ID3D11Texture2D = res.ok_or_else(|| anyhow!("没有桌面纹理"))?.cast()?;
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            tex.GetDesc(&mut desc);
+            if self.staging.as_ref().map(|s| (s.1, s.2)) != Some((desc.Width, desc.Height)) {
+                let mut sd = desc;
+                sd.Usage = D3D11_USAGE_STAGING;
+                sd.BindFlags = 0;
+                sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+                sd.MiscFlags = 0;
+                sd.MipLevels = 1;
+                sd.ArraySize = 1;
+                let mut st = None;
+                self.device.CreateTexture2D(&sd, None, Some(&mut st))?;
+                self.staging = Some((st.ok_or_else(|| anyhow!("创建暂存纹理失败"))?, desc.Width, desc.Height));
+            }
+            let staging = &self.staging.as_ref().unwrap().0;
+            self.context.CopyResource(staging, &tex);
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            self.context.Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+            let (w, h, stride) = (desc.Width as usize, desc.Height as usize, mapped.RowPitch as usize);
+            let first = self.bgra.is_empty();
+            self.bgra.resize(w * h * 4, 0);
+            self.size = (w, h);
+            let src = std::slice::from_raw_parts(mapped.pData as *const u8, stride * h);
+            match (&self.hdr_lut, desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT) {
+                // HDR 的浮点画面：查表换算回普通的 8 位画面
+                (Some(lut), true) => crate::capture::scrgb_to_bgra(src, stride, w, h, lut, &mut self.bgra),
+                _ => {
+                    for y in 0..h {
+                        self.bgra[y * w * 4..(y + 1) * w * 4].copy_from_slice(&src[y * stride..y * stride + w * 4]);
+                    }
+                }
+            }
+            self.context.Unmap(staging, 0);
+            // 刚切换桌面后的首帧有时是全黑的空纹理。遇到全黑的首帧：先不采用，0.3 秒后重建采集再要一次；
+            // 连着 3 次都是黑的，那屏幕就真是黑的，照常采用
+            if initial && info.LastPresentTime == 0 {
+                let lit = self.bgra.chunks_exact(4).step_by(499).any(|p| p[0] as u32 + p[1] as u32 + p[2] as u32 > 24);
+                if !lit && self.black_tries < 3 {
+                    self.black_tries += 1;
+                    self.bgra.clear();
+                    self.retry_at = Some(Instant::now() + Duration::from_millis(300));
+                    return Ok(());
+                }
+            }
+            self.black_tries = 0;
+            if first {
+                // 诊断：首帧的格式和画面是否有内容（全黑通常意味着采到的不是用户看到的那个桌面）
+                let lit = self.bgra.chunks_exact(4).step_by(997).filter(|p| p[0] as u32 + p[1] as u32 + p[2] as u32 > 24).count();
+                let total = self.bgra.len() / 4 / 997;
+                log::debug!(
+                    "桌面复制首帧：{w}x{h}，格式 {:?}，采样 {total} 个像素中 {lit} 个非黑，画面更新时间={} 累计帧={}",
+                    desc.Format, info.LastPresentTime, info.AccumulatedFrames
+                );
+            }
+            Ok(())
+        }
+    }
+}
+
+/// 把指针画到 BGRA 画面上。返回被覆盖区域的备份 (x, y, 宽, 高, 原像素)，供画完后还原
+fn draw_cursor(bgra: &mut [u8], w: usize, h: usize, c: &Cursor) -> Option<(usize, usize, usize, usize, Vec<u8>)> {
+    if !c.visible || c.shape.is_empty() || c.info.Width == 0 {
+        return None;
+    }
+    let mono = c.info.Type == 1; // 单色指针：上半是 AND 掩码，下半是 XOR 掩码，各 1 位
+    let (cw, pitch) = (c.info.Width as i32, c.info.Pitch as usize);
+    let ch = if mono { c.info.Height as i32 / 2 } else { c.info.Height as i32 };
+    // 与屏幕的交集
+    let (x0, y0) = (c.x.max(0), c.y.max(0));
+    let (x1, y1) = ((c.x + cw).min(w as i32), (c.y + ch).min(h as i32));
+    if x0 >= x1 || y0 >= y1 {
+        return None;
+    }
+    let (bw, bh) = ((x1 - x0) as usize, (y1 - y0) as usize);
+    let mut backup = vec![0u8; bw * bh * 4];
+    for row in 0..bh {
+        let s = ((y0 as usize + row) * w + x0 as usize) * 4;
+        backup[row * bw * 4..(row + 1) * bw * 4].copy_from_slice(&bgra[s..s + bw * 4]);
+    }
+    for sy in y0..y1 {
+        let cy = (sy - c.y) as usize;
+        for sx in x0..x1 {
+            let cx = (sx - c.x) as usize;
+            let d = (sy as usize * w + sx as usize) * 4;
+            match c.info.Type {
+                1 => {
+                    let bit = 0x80u8 >> (cx % 8);
+                    let and = c.shape.get(cy * pitch + cx / 8).is_some_and(|b| b & bit != 0);
+                    let xor = c.shape.get((cy + ch as usize) * pitch + cx / 8).is_some_and(|b| b & bit != 0);
+                    match (and, xor) {
+                        (false, false) => bgra[d..d + 3].fill(0),
+                        (false, true) => bgra[d..d + 3].fill(255),
+                        (true, true) => bgra[d..d + 3].iter_mut().for_each(|v| *v = !*v), // 反色（如文本光标）
+                        (true, false) => {}
+                    }
+                }
+                t => {
+                    let s = cy * pitch + cx * 4;
+                    let Some(px) = c.shape.get(s..s + 4) else { continue };
+                    if t == 4 {
+                        // 带掩码的彩色指针：掩码为 0 直接覆盖，否则与屏幕异或
+                        if px[3] == 0 {
+                            bgra[d..d + 3].copy_from_slice(&px[..3]);
+                        } else {
+                            for i in 0..3 {
+                                bgra[d + i] ^= px[i];
+                            }
+                        }
+                    } else {
+                        // 普通彩色指针：按透明度混合
+                        let a = px[3] as u32;
+                        for i in 0..3 {
+                            bgra[d + i] = ((px[i] as u32 * a + bgra[d + i] as u32 * (255 - a)) / 255) as u8;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Some((x0 as usize, y0 as usize, bw, bh, backup))
+}
+
+/// 采集源：优先桌面复制，不可用时退回 Windows.Graphics.Capture
+// ---------------- 兜底采集：传统截屏（GDI）----------------
+//
+// “桌面复制”在有些状态下根本不出帧：没接显示器的服务器停在登录界面、部分虚拟机和老系统。
+// 传统的截屏接口慢得多（这里限制在每秒 15 次），但几乎什么状态下都能用。画面没变化时不重复产出。
+
+struct GdiCapture {
+    /// 这块屏幕在虚拟桌面上的左上角（主屏是 0,0，别的屏可能是负数）
+    origin: (i32, i32),
+    screen: HDC,
+    mem: HDC,
+    bmp: HBITMAP,
+    bits: *mut u8,
+    size: (usize, usize),
+    prev: Vec<u8>,
+    last_emit: Instant,
+    last_grab: Instant,
+    desktop: Option<String>,
+    desktop_checked: Instant,
+    /// 输入桌面换过了（有人登录、锁屏等）：告诉外面可以重新试试桌面复制
+    desktop_changed: bool,
+}
+
+impl GdiCapture {
+    fn new(device: &str) -> Result<Self> {
+        crate::winutil::attach_input_desktop();
+        let d = crate::displays::find(device);
+        let origin = (d.x as i32, d.y as i32);
+        let (w, h) = (d.width as usize, d.height as usize);
+        unsafe {
+            let screen = GetDC(None);
+            if screen.is_invalid() {
+                bail!("取不到屏幕的绘图句柄");
+            }
+            let mem = CreateCompatibleDC(Some(screen));
+            let mut bi = BITMAPINFO::default();
+            bi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+            bi.bmiHeader.biWidth = w as i32;
+            bi.bmiHeader.biHeight = -(h as i32); // 负数：从上到下排列
+            bi.bmiHeader.biPlanes = 1;
+            bi.bmiHeader.biBitCount = 32;
+            let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+            let bmp = match CreateDIBSection(Some(screen), &bi, DIB_RGB_COLORS, &mut bits, None, 0) {
+                Ok(b) if !bits.is_null() => b,
+                _ => {
+                    let _ = DeleteDC(mem);
+                    ReleaseDC(None, screen);
+                    bail!("创建截屏位图失败");
+                }
+            };
+            SelectObject(mem, bmp.into());
+            Ok(Self {
+                origin,
+                screen,
+                mem,
+                bmp,
+                bits: bits as *mut u8,
+                size: (w, h),
+                prev: Vec::new(),
+                last_emit: Instant::now() - Duration::from_secs(10),
+                last_grab: Instant::now() - Duration::from_secs(1),
+                desktop: crate::winutil::input_desktop_name(),
+                desktop_checked: Instant::now(),
+                desktop_changed: false,
+            })
+        }
+    }
+
+    fn next_bgra(&mut self, timeout: Duration) -> Option<Vec<u8>> {
+        let since = self.last_grab.elapsed();
+        let interval = Duration::from_millis(66);
+        if since < interval {
+            std::thread::sleep(interval - since);
+        }
+        self.last_grab = Instant::now();
+        if self.desktop_checked.elapsed() > Duration::from_millis(300) {
+            self.desktop_checked = Instant::now();
+            let now = crate::winutil::input_desktop_name();
+            if now.is_some() && now != self.desktop {
+                log::info!("输入桌面切换：{:?} → {:?}", self.desktop, now);
+                self.desktop = now;
+                self.desktop_changed = true;
+                return None;
+            }
+        }
+        let (w, h) = self.size;
+        unsafe {
+            if BitBlt(self.mem, 0, 0, w as i32, h as i32, Some(self.screen), self.origin.0, self.origin.1, SRCCOPY | CAPTUREBLT).is_err() {
+                return None;
+            }
+            // 截屏不带鼠标指针，自己画上去
+            let mut ci = CURSORINFO { cbSize: std::mem::size_of::<CURSORINFO>() as u32, ..Default::default() };
+            if crate::cursor::need_baked() && GetCursorInfo(&mut ci).is_ok() && ci.flags == CURSOR_SHOWING {
+                let mut ii = ICONINFO::default();
+                if GetIconInfo(ci.hCursor.into(), &mut ii).is_ok() {
+                    let (cx, cy) = (ci.ptScreenPos.x - self.origin.0, ci.ptScreenPos.y - self.origin.1);
+                    let _ = DrawIconEx(self.mem, cx - ii.xHotspot as i32, cy - ii.yHotspot as i32, ci.hCursor.into(), 0, 0, 0, None, DI_NORMAL);
+                    let _ = DeleteObject(ii.hbmMask.into());
+                    let _ = DeleteObject(ii.hbmColor.into());
+                }
+            }
+            let cur = std::slice::from_raw_parts(self.bits, w * h * 4);
+            // 画面没变：不重复产出（每秒仍放行一帧，保持连接上有数据）
+            if self.prev.as_slice() == cur && self.last_emit.elapsed() < Duration::from_secs(1) {
+                let _ = timeout;
+                return None;
+            }
+            self.prev.clear();
+            self.prev.extend_from_slice(cur);
+            self.last_emit = Instant::now();
+            Some(self.prev.clone())
+        }
+    }
+}
+
+impl Drop for GdiCapture {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = DeleteObject(self.bmp.into());
+            let _ = DeleteDC(self.mem);
+            ReleaseDC(None, self.screen);
+        }
+    }
+}
+
+// ---------------- 共享的桌面采集 ----------------
+//
+// “桌面复制”在一个进程里只能开一份。同一台电脑被两个窗口同时远控（或换通路重连时旧会话还没退干净）时，
+// 如果每个会话各开各的，后开的那个必然失败、黑屏。所以全进程只跑一个采集线程，把最新的桌面画面放在这里，
+// 每个会话各取各的：按自己的分辨率缩放、转格式、编码。最后一个会话结束后采集线程自己退出。
+
+struct HubFrame {
+    seq: u64,
+    w: usize,
+    h: usize,
+    bgra: Arc<Vec<u8>>,
+}
+
+struct Hub {
+    frame: Mutex<Option<HubFrame>>,
+    cv: Condvar,
+    /// 各会话要的帧率里最高的那个
+    fps: AtomicU32,
+    hdr: Mutex<String>,
+    /// 采集线程每帧的平均耗时（毫秒）：等桌面出新画面、从显卡读回
+    read_ms: Mutex<(f64, f64)>,
+}
+
+/// 每块显示器一份共享采集（多显示器时不同会话可能各看各的屏），按显示器设备名索引
+static HUB: Mutex<Vec<(String, Weak<Hub>)>> = Mutex::new(Vec::new());
+
+fn hub_open(fps: u32, device: String) -> Result<Arc<Hub>> {
+    let mut hubs = HUB.lock().unwrap();
+    hubs.retain(|(_, w)| w.strong_count() > 0);
+    if let Some(h) = hubs.iter().find(|(d, _)| *d == device).and_then(|(_, w)| w.upgrade()) {
+        h.fps.fetch_max(fps, Ordering::Relaxed);
+        return Ok(h);
+    }
+    let hub = Arc::new(Hub {
+        frame: Mutex::new(None),
+        cv: Condvar::new(),
+        fps: AtomicU32::new(fps),
+        hdr: Mutex::new(String::new()),
+        read_ms: Mutex::new((0.0, 0.0)),
+    });
+    let weak = Arc::downgrade(&hub);
+    let key = device.clone();
+    let (tx, rx) = std::sync::mpsc::channel::<Result<String>>();
+    std::thread::Builder::new().name("capture".into()).spawn(move || {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        }
+        // 采集要在这个线程上建立（线程要挂到当前输入桌面上）
+        let mut dda = DdaCapture::new(fps, &device);
+        let mut gdi: Option<GdiCapture> = None;
+        match &dda {
+            Ok(c) => {
+                let _ = tx.send(Ok(c.hdr.clone()));
+            }
+            Err(e) => {
+                // 桌面复制建不起来：直接用兜底的截屏方式（告警级别：诊断上报里要能看到原因）
+                log::warn!("桌面复制不可用（{e:#}），改用兼容截屏");
+                match GdiCapture::new(&device) {
+                    Ok(g) => {
+                        gdi = Some(g);
+                        let _ = tx.send(Ok("兼容截屏（桌面复制不可用）".into()));
+                    }
+                    Err(e2) => {
+                        let _ = tx.send(Err(anyhow!("桌面复制不可用（{e:#}）；兼容截屏也不可用（{e2:#}）")));
+                        return;
+                    }
+                }
+            }
+        }
+        let mut seq = 0u64;
+        let mut dda_since = Instant::now();
+        let mut dda_got = false;
+        // 用着兼容截屏时，隔一会儿重新试试桌面复制：当初失败可能只是一时的（恰好停在锁屏 / UAC 上、显卡忙），
+        // 以前只有“桌面换了”才会再试，结果一整场都停在慢得多的兼容截屏上（实测只有 7~15 帧）
+        let mut dda_retry = Instant::now();
+        // 没有会话再持有它时 upgrade 失败，线程退出，采集随之释放
+        while let Some(h) = weak.upgrade() {
+            let (frame, size) = if let Some(g) = gdi.as_mut() {
+                let f = g.next_bgra(Duration::from_millis(300));
+                let size = g.size;
+                if !g.desktop_changed && dda_retry.elapsed() > Duration::from_secs(15) {
+                    dda_retry = Instant::now();
+                    match DdaCapture::new(fps, &device) {
+                        Ok(c) => {
+                            log::info!("桌面复制恢复可用，改回桌面复制");
+                            *h.hdr.lock().unwrap() = c.hdr.clone();
+                            dda = Ok(c);
+                            gdi = None;
+                            (dda_since, dda_got) = (Instant::now(), false);
+                            continue;
+                        }
+                        Err(e) => log::debug!("桌面复制仍不可用：{e:#}"),
+                    }
+                }
+                if g.desktop_changed {
+                    // 桌面换了（比如有人登录了）：重新试试桌面复制
+                    gdi = None;
+                    dda = DdaCapture::new(fps, &device);
+                    (dda_since, dda_got) = (Instant::now(), false);
+                    if dda.is_err() {
+                        gdi = GdiCapture::new(&device).ok();
+                    }
+                    *h.hdr.lock().unwrap() = dda.as_ref().map(|c| c.hdr.clone()).unwrap_or_else(|_| "兼容截屏".into());
+                    continue;
+                }
+                (f, size)
+            } else if let Ok(cap) = dda.as_mut() {
+                cap.min_interval = Duration::from_secs_f64(1.0 / h.fps.load(Ordering::Relaxed).max(1) as f64);
+                let f = cap.next_bgra(Duration::from_millis(300));
+                if f.is_some() {
+                    dda_got = true;
+                }
+                if cap.timed_frames >= 60 {
+                    let n = cap.timed_frames as f64 * 1000.0;
+                    *h.read_ms.lock().unwrap() = (cap.timing[1] as f64 / n, (cap.timing[2] + cap.timing[3]) as f64 / n);
+                    (cap.timing, cap.timed_frames) = ([0; 4], 0);
+                }
+                // 建起来了却 2 秒都不出画面（没接显示器的机器停在登录界面等）：换兜底的截屏方式
+                if !dda_got && dda_since.elapsed() > Duration::from_secs(2) {
+                    match GdiCapture::new(&device) {
+                        Ok(g) => {
+                            log::info!("桌面复制 2 秒没有出画面，改用兼容截屏");
+                            gdi = Some(g);
+                            *h.hdr.lock().unwrap() = "兼容截屏（桌面复制不出画面）".into();
+                        }
+                        Err(e) => {
+                            log::debug!("兼容截屏也建不起来：{e:#}");
+                            dda_since = Instant::now();
+                        }
+                    }
+                }
+                (f, cap.size)
+            } else {
+                std::thread::sleep(Duration::from_millis(300));
+                (None, (0, 0))
+            };
+            if let Some(bgra) = frame {
+                seq += 1;
+                *h.frame.lock().unwrap() = Some(HubFrame { seq, w: size.0, h: size.1, bgra: Arc::new(bgra) });
+                h.cv.notify_all();
+            }
+        }
+        log::info!("没有会话在用了，桌面采集已停止");
+    })?;
+    let hdr = rx.recv().map_err(|_| anyhow!("采集线程意外退出"))??;
+    *hub.hdr.lock().unwrap() = hdr;
+    hubs.push((key, Arc::downgrade(&hub)));
+    Ok(hub)
+}
+
+/// 一个会话对共享采集的订阅：按自己的帧率取最新画面，缩放并转成编码器要的格式
+struct DdaSub {
+    hub: Arc<Hub>,
+    last_seq: u64,
+    out: (usize, usize),
+    min_interval: Duration,
+    last_out: Instant,
+    /// 累计耗时（微秒）：限速等待、等新画面、颜色转换；以及帧数
+    timing: [u64; 3],
+    timed_frames: u32,
+}
+
+impl DdaSub {
+    fn new(out_w: usize, out_h: usize, fps: u32) -> Result<Self> {
+        Ok(Self {
+            // 本线程设定的采集目标（多显示器，见 displays.rs）；主屏也用它的设备名，和明确选了主屏的会话共用一份
+            hub: hub_open(fps, crate::displays::capture_target().id)?,
+            last_seq: 0,
+            out: (out_w, out_h),
+            min_interval: Duration::from_secs_f64(1.0 / fps.max(1) as f64),
+            last_out: Instant::now() - Duration::from_secs(1),
+            timing: [0; 3],
+            timed_frames: 0,
+        })
+    }
+
+    fn next(&mut self, timeout: Duration) -> Option<Vec<u8>> {
+        let t0 = Instant::now();
+        let since = self.last_out.elapsed();
+        if since < self.min_interval {
+            std::thread::sleep(self.min_interval - since);
+        }
+        let t1 = Instant::now();
+        let (bgra, w, h) = {
+            let guard = self.hub.frame.lock().unwrap();
+            let last = self.last_seq;
+            let (guard, _) = self.hub.cv.wait_timeout_while(guard, timeout, |f| f.as_ref().is_none_or(|f| f.seq <= last)).unwrap();
+            let f = guard.as_ref().filter(|f| f.seq > last)?;
+            self.last_seq = f.seq;
+            (f.bgra.clone(), f.w, f.h)
+        };
+        let t2 = Instant::now();
+        self.last_out = t2;
+        let nv12 = bgra_to_nv12(&bgra, w, h, w * 4, self.out.0, self.out.1);
+        for (slot, d) in self.timing.iter_mut().zip([t1 - t0, t2 - t1, t2.elapsed()]) {
+            *slot += d.as_micros() as u64;
+        }
+        self.timed_frames += 1;
+        Some(nv12)
+    }
+}
+
+enum Source {
+    Dda(DdaSub),
+    #[cfg(not(feature = "win7"))]
+    Wgc(WgcCapture),
+}
+
+impl Source {
+    fn open(w: usize, h: usize, fps: u32) -> Result<Self> {
+        match DdaSub::new(w, h, fps) {
+            Ok(c) => {
+                log::info!("采集方式：DXGI 桌面复制");
+                Ok(Self::Dda(c))
+            }
+            // Windows 7 上没有 Windows.Graphics.Capture 可退（传统截屏的兜底在共享采集线程里已经试过了）
+            #[cfg(feature = "win7")]
+            Err(e) => Err(e),
+            #[cfg(not(feature = "win7"))]
+            Err(e) => {
+                log::info!("桌面复制不可用（{e:#}），改用 Windows.Graphics.Capture");
+                // 两种方式都不行时把两个原因都带上：只报后一个会让人看不出真正卡在哪
+                Ok(Self::Wgc(WgcCapture::new(w, h).map_err(|e2| anyhow!("桌面复制不可用（{e:#}）；备用的 Windows.Graphics.Capture 也不可用（{e2:#}）"))?))
+            }
+        }
+    }
+    fn next(&mut self, timeout: Duration) -> Option<Vec<u8>> {
+        match self {
+            Self::Dda(c) => c.next(timeout),
+            #[cfg(not(feature = "win7"))]
+            Self::Wgc(c) => c.next(timeout),
+        }
+    }
+}
+
+// ---------------- 编码 ----------------
+
+struct MfEncoder {
+    mft: IMFTransform,
+    codec: Option<ICodecAPI>,
+    events: Option<IMFMediaEventGenerator>,
+    provides_samples: bool,
+    out_size: u32,
+    width: u32,
+    height: u32,
+    fps: u32,
+    index: i64,
+    hardware: bool,
+    seq_header: Vec<u8>,
+    /// 编码器的名字，以及它对“固定码率、目标码率”这两项设置的回读结果（排查“码率上不去、画面一直糊”用）
+    name: String,
+    readback: String,
+    /// 编的是 H.264 还是 H.265
+    format: Codec,
+    /// 创建这个编码器的激活对象：用完要 ShutdownObject，显卡驱动里的编码会话才会真正释放
+    /// （以前不释放，重建几次之后 Intel 核显的编码器就不再响应，画面卡住）
+    act: Option<IMFActivate>,
+    closed: bool,
+    /// 异步硬件编码器发来、还没用掉的“要输入”通知个数。每条通知允许喂一帧（微软对异步编码器的约定）。
+    /// 以前喂完一帧顺手清事件队列时，只处理“有输出”、把“要输入”扔了：编码器吐完一帧立刻要下一帧的那种（例如部分 Intel H.265 编码器），
+    /// 这条通知一丢，下一帧就在干等一条不会再来的通知，1 秒后被当成“卡住”重建，重建后又是同样的节奏，画面反复停住
+    need_input: u32,
+    /// 清事件队列时捡回来的“要输入”通知次数（只记第一次的日志，用来确认上面那种情况在哪些编码器上出现）
+    saved_need: u32,
+}
+
+/// 编码参数的名字（写日志用）
+fn codec_name(api: &windows::core::GUID) -> &'static str {
+    if *api == CODECAPI_AVEncCommonMeanBitRate {
+        "目标码率"
+    } else if *api == CODECAPI_AVEncCommonRateControlMode {
+        "码率控制方式"
+    } else if *api == CODECAPI_AVLowLatencyMode {
+        "低延迟模式"
+    } else if *api == CODECAPI_AVEncMPVGOPSize {
+        "关键帧间隔"
+    } else if *api == CODECAPI_AVEncMPVDefaultBPictureCount {
+        "B 帧数"
+    } else if *api == CODECAPI_AVEncVideoForceKeyFrame {
+        "强制关键帧"
+    } else {
+        "其他参数"
+    }
+}
+
+/// 读回一个数值类参数（读不到返回 None）
+fn get_codec(codec: &ICodecAPI, api: &windows::core::GUID) -> Option<u32> {
+    unsafe { codec.GetValue(api).ok().map(|v| v.Anonymous.Anonymous.Anonymous.ulVal) }
+}
+
+fn codec_value(codec: &ICodecAPI, api: &windows::core::GUID, vt: VARENUM, val: VARIANT_0_0_0) {
+    let var = VARIANT {
+        Anonymous: VARIANT_0 {
+            Anonymous: ManuallyDrop::new(VARIANT_0_0 { vt, wReserved1: 0, wReserved2: 0, wReserved3: 0, Anonymous: val }),
+        },
+    };
+    if let Err(e) = unsafe { codec.SetValue(api, &var) } {
+        // 强制关键帧每次要关键帧都会设，个别编码器不认：不刷屏。其余的用“警告”级别，诊断上报里能看到
+        if *api == CODECAPI_AVEncVideoForceKeyFrame {
+            log::debug!("设置编码参数“{}”失败：{e}", codec_name(api));
+        } else {
+            log::warn!("编码器不接受参数“{}”：{e}", codec_name(api));
+        }
+    }
+}
+
+/// 数值类编码参数（VT_UI4）
+fn set_codec(codec: &ICodecAPI, api: &windows::core::GUID, v: u32) {
+    codec_value(codec, api, VT_UI4, VARIANT_0_0_0 { ulVal: v });
+}
+
+/// 开关类编码参数（VT_BOOL，真值是 -1）
+fn set_codec_bool(codec: &ICodecAPI, api: &windows::core::GUID, v: bool) {
+    codec_value(codec, api, VT_BOOL, VARIANT_0_0_0 { boolVal: VARIANT_BOOL(if v { -1 } else { 0 }) });
+}
+
+impl MfEncoder {
+    fn new(width: u32, height: u32, fps: u32, kbps: u32, format: Codec) -> Result<Self> {
+        let input = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: MFVideoFormat_NV12 };
+        let subtype = if format == Codec::H265 { MFVideoFormat_HEVC } else { MFVideoFormat_H264 };
+        let output = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: subtype };
+        let candidates = [
+            (MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER, true),
+            (MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER, false),
+        ];
+        let mut errors = Vec::new();
+        for (flags, hardware) in candidates {
+            // H.265 只用显卡的硬件编码器：系统的软件 HEVC 编码器（要另装扩展）太慢，不适合实时远控
+            if format == Codec::H265 && !hardware {
+                continue;
+            }
+            let mut list: *mut Option<IMFActivate> = std::ptr::null_mut();
+            let mut count = 0u32;
+            if unsafe { MFTEnumEx(MFT_CATEGORY_VIDEO_ENCODER, flags, Some(&input), Some(&output), &mut list, &mut count) }.is_err() {
+                continue;
+            }
+            let acts: Vec<IMFActivate> =
+                unsafe { std::slice::from_raw_parts_mut(list, count as usize) }.iter_mut().filter_map(|a| a.take()).collect();
+            unsafe { CoTaskMemFree(Some(list as *const _)) };
+            for act in acts {
+                let name = unsafe {
+                    let mut p = windows::core::PWSTR::null();
+                    let mut n = 0u32;
+                    if act.GetAllocatedString(&MFT_FRIENDLY_NAME_Attribute, &mut p, &mut n).is_ok() {
+                        let s = p.to_string().unwrap_or_default();
+                        CoTaskMemFree(Some(p.0 as *const _));
+                        s
+                    } else {
+                        String::from("未知编码器")
+                    }
+                };
+                match unsafe { act.ActivateObject::<IMFTransform>() }
+                    .map_err(anyhow::Error::from)
+                    .and_then(|mft| Self::configure(mft, width, height, fps, kbps, hardware, format))
+                {
+                    Ok(mut enc) => {
+                        log::info!("Media Foundation 编码器：{name}（{}）{}", if hardware { "硬件" } else { "软件" }, enc.readback);
+                        enc.name = name;
+                        enc.act = Some(act);
+                        return Ok(enc);
+                    }
+                    Err(e) => {
+                        let _ = unsafe { act.ShutdownObject() };
+                        errors.push(format!("{name}: {e:#}"))
+                    }
+                }
+            }
+        }
+        bail!("没有可用的 {} 编码器：{}", if format == Codec::H265 { "H.265" } else { "H.264" }, errors.join("；"))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn configure(mft: IMFTransform, width: u32, height: u32, fps: u32, kbps: u32, hardware: bool, format: Codec) -> Result<Self> {
+        unsafe {
+            if hardware {
+                // 异步硬件编码器默认是锁定的，必须先解锁才能用
+                mft.GetAttributes()?.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1)?;
+            }
+            let codec = mft.cast::<ICodecAPI>().ok();
+            if let Some(c) = &codec {
+                set_codec_bool(c, &CODECAPI_AVLowLatencyMode, true);
+                set_codec(c, &CODECAPI_AVEncCommonRateControlMode, eAVEncCommonRateControlMode_CBR.0 as u32);
+                set_codec(c, &CODECAPI_AVEncCommonMeanBitRate, kbps.saturating_mul(1000));
+                set_codec(c, &CODECAPI_AVEncMPVGOPSize, fps * 10);
+                set_codec(c, &CODECAPI_AVEncMPVDefaultBPictureCount, 0);
+            }
+            let size = ((width as u64) << 32) | height as u64;
+            let rate = ((fps as u64) << 32) | 1;
+
+            let out = MFCreateMediaType()?;
+            out.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+            out.SetGUID(&MF_MT_SUBTYPE, if format == Codec::H265 { &MFVideoFormat_HEVC } else { &MFVideoFormat_H264 })?;
+            out.SetUINT32(&MF_MT_AVG_BITRATE, kbps.saturating_mul(1000))?;
+            out.SetUINT64(&MF_MT_FRAME_SIZE, size)?;
+            out.SetUINT64(&MF_MT_FRAME_RATE, rate)?;
+            out.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
+            // Baseline：和浏览器协商的 42e01f 对得上（无 B 帧，浏览器都能硬解）
+            // H.265 用 Main（8 位 4:2:0），浏览器协商的是 profile-id=1
+            let profile = if format == Codec::H265 { eAVEncH265VProfile_Main_420_8.0 } else { eAVEncH264VProfile_Base.0 };
+            out.SetUINT32(&MF_MT_MPEG2_PROFILE, profile as u32)?;
+            mft.SetOutputType(0, &out, 0).context("设置输出格式失败")?;
+
+            let inp = MFCreateMediaType()?;
+            inp.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+            inp.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)?;
+            inp.SetUINT64(&MF_MT_FRAME_SIZE, size)?;
+            inp.SetUINT64(&MF_MT_FRAME_RATE, rate)?;
+            inp.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
+            mft.SetInputType(0, &inp, 0).context("设置输入格式失败")?;
+            // 有的显卡编码器在定下输入输出格式时会把前面设的码率参数冲掉，结果一直按它自己很低的默认码率出画面
+            // （表现为目标码率不断上调、实际码率纹丝不动、画面一直糊）。格式定下来之后再设一遍，并读回来留个记录
+            let mut readback = String::new();
+            if let Some(c) = &codec {
+                set_codec(c, &CODECAPI_AVEncCommonRateControlMode, eAVEncCommonRateControlMode_CBR.0 as u32);
+                set_codec(c, &CODECAPI_AVEncCommonMeanBitRate, kbps.saturating_mul(1000));
+                let (mode, rate) = (get_codec(c, &CODECAPI_AVEncCommonRateControlMode), get_codec(c, &CODECAPI_AVEncCommonMeanBitRate));
+                readback = format!(
+                    "，回读：码率控制 {}，目标码率 {}",
+                    mode.map_or("读不到".to_string(), |m| if m == eAVEncCommonRateControlMode_CBR.0 as u32 { "固定码率".to_string() } else { format!("方式{m}") }),
+                    rate.map_or("读不到".to_string(), |r| format!("{}k", r / 1000)),
+                );
+            }
+
+            let info = mft.GetOutputStreamInfo(0)?;
+            mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
+            mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
+            let events = if hardware { Some(mft.cast::<IMFMediaEventGenerator>()?) } else { None };
+            let mut enc = Self {
+                mft,
+                codec,
+                events,
+                provides_samples: info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32 != 0,
+                out_size: info.cbSize.max(width * height * 3 / 2),
+                width,
+                height,
+                fps,
+                index: 0,
+                hardware,
+                seq_header: Vec::new(),
+                name: String::new(),
+                readback,
+                format,
+                act: None,
+                closed: false,
+                need_input: 0,
+                saved_need: 0,
+            };
+            enc.refresh_seq_header();
+            Ok(enc)
+        }
+    }
+
+    /// 输出格式里的 SPS/PPS（部分编码器不在关键帧里重复带，需要手动补）
+    fn refresh_seq_header(&mut self) {
+        unsafe {
+            if let Ok(t) = self.mft.GetOutputCurrentType(0) {
+                let mut size = 0u32;
+                if t.GetBlobSize(&MF_MT_MPEG_SEQUENCE_HEADER).map(|s| size = s).is_ok() && size > 0 {
+                    let mut buf = vec![0u8; size as usize];
+                    if t.GetBlob(&MF_MT_MPEG_SEQUENCE_HEADER, &mut buf, None).is_ok() {
+                        self.seq_header = buf;
+                    }
+                }
+            }
+        }
+    }
+
+    fn make_sample(&self, nv12: &[u8]) -> Result<IMFSample> {
+        unsafe {
+            let buf = MFCreateMemoryBuffer(nv12.len() as u32)?;
+            let mut p = std::ptr::null_mut();
+            buf.Lock(&mut p, None, None)?;
+            std::ptr::copy_nonoverlapping(nv12.as_ptr(), p, nv12.len());
+            buf.Unlock()?;
+            buf.SetCurrentLength(nv12.len() as u32)?;
+            let s = MFCreateSample()?;
+            s.AddBuffer(&buf)?;
+            let dur = 10_000_000i64 / self.fps.max(1) as i64; // 100ns 单位
+            s.SetSampleTime(self.index * dur)?;
+            s.SetSampleDuration(dur)?;
+            Ok(s)
+        }
+    }
+
+    /// 取一帧输出；没有输出返回 Ok(None)
+    fn pull(&mut self) -> Result<Option<Encoded>> {
+        unsafe {
+            loop {
+                let own = if self.provides_samples {
+                    None
+                } else {
+                    let s = MFCreateSample()?;
+                    s.AddBuffer(&MFCreateMemoryBuffer(self.out_size)?)?;
+                    Some(s)
+                };
+                let mut bufs = [MFT_OUTPUT_DATA_BUFFER {
+                    dwStreamID: 0,
+                    pSample: ManuallyDrop::new(own),
+                    dwStatus: 0,
+                    pEvents: ManuallyDrop::new(None),
+                }];
+                let mut status = 0u32;
+                let r = self.mft.ProcessOutput(0, &mut bufs, &mut status);
+                let sample = ManuallyDrop::into_inner(std::ptr::read(&bufs[0].pSample));
+                drop(ManuallyDrop::into_inner(std::ptr::read(&bufs[0].pEvents)));
+                match r {
+                    Ok(()) => {}
+                    Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(None),
+                    Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
+                        // 硬件编码器第一次出帧前可能要求重新确认输出格式
+                        let t = self.mft.GetOutputAvailableType(0, 0)?;
+                        self.mft.SetOutputType(0, &t, 0)?;
+                        self.refresh_seq_header();
+                        continue;
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+                let Some(sample) = sample else { return Ok(None) };
+                let buf = sample.ConvertToContiguousBuffer()?;
+                let mut p = std::ptr::null_mut();
+                let mut len = 0u32;
+                buf.Lock(&mut p, None, Some(&mut len))?;
+                let mut data = std::slice::from_raw_parts(p, len as usize).to_vec();
+                buf.Unlock()?;
+                let key = sample.GetUINT32(&MFSampleExtension_CleanPoint).unwrap_or(0) == 1;
+                if key && !has_param_sets(&data, self.format) {
+                    if self.seq_header.is_empty() {
+                        self.refresh_seq_header();
+                    }
+                    let mut v = self.seq_header.clone();
+                    v.extend_from_slice(&data);
+                    data = v;
+                }
+                return Ok(Some(Encoded { data, key }));
+            }
+        }
+    }
+
+    #[allow(non_upper_case_globals)] // 匹配 Media Foundation 的事件常量
+    fn encode(&mut self, nv12: &[u8], force_key: bool) -> Result<Vec<Encoded>> {
+        if self.closed {
+            bail!("编码器已关闭，等待重建");
+        }
+        if force_key {
+            if let Some(c) = &self.codec {
+                set_codec(c, &CODECAPI_AVEncVideoForceKeyFrame, 1);
+            }
+        }
+        let sample = self.make_sample(nv12)?;
+        self.index += 1;
+        let mut out = Vec::new();
+        unsafe {
+            if let Some(ev) = self.events.clone() {
+                // 异步硬件编码器：等它要输入再喂，期间把已经编好的帧取走。
+                // 不能无限等：驱动偶尔会不再发“要输入”的事件，以前出帧线程就永远卡在这里，画面停住、连接还在。
+                // 最多等 1 秒，等不到就报错，由流水线重建编码器
+                let deadline = Instant::now() + Duration::from_secs(1);
+                loop {
+                    // 手上有之前攒下的“要输入”通知就直接喂，不再等新的
+                    if self.need_input > 0 {
+                        self.need_input -= 1;
+                        break;
+                    }
+                    let e = match ev.GetEvent(MF_EVENT_FLAG_NO_WAIT) {
+                        Ok(e) => e,
+                        Err(e) if e.code() == MF_E_NO_EVENTS_AVAILABLE => {
+                            if Instant::now() >= deadline {
+                                bail!("{STALL}");
+                            }
+                            std::thread::sleep(Duration::from_millis(1));
+                            continue;
+                        }
+                        Err(e) => return Err(e.into()),
+                    };
+                    match MF_EVENT_TYPE(e.GetType()? as i32) {
+                        METransformNeedInput => self.need_input += 1,
+                        METransformHaveOutput => out.extend(self.pull()?),
+                        _ => {}
+                    }
+                }
+                self.mft.ProcessInput(0, &sample, 0)?;
+                // 把已经编好的帧取走；这时来的“要输入”记下来留给下一帧，不能扔
+                while let Ok(e) = ev.GetEvent(MF_EVENT_FLAG_NO_WAIT) {
+                    match MF_EVENT_TYPE(e.GetType()? as i32) {
+                        METransformHaveOutput => out.extend(self.pull()?),
+                        METransformNeedInput => {
+                            self.need_input += 1;
+                            self.saved_need += 1;
+                            if self.saved_need == 1 {
+                                log::info!("编码器喂完一帧马上又要输入（{}）：通知已留给下一帧（以前这里会被丢掉，导致误判卡住）", self.name);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            } else {
+                self.mft.ProcessInput(0, &sample, 0)?;
+                while let Some(e) = self.pull()? {
+                    out.push(e);
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Annex-B 码流里是否已经带了 SPS（NAL 类型 7）
+fn has_sps(d: &[u8]) -> bool {
+    d.windows(4).any(|w| w[0] == 0 && w[1] == 0 && w[2] == 1 && (w[3] & 0x1f) == 7)
+}
+
+/// 关键帧前是否已经带了参数集：H.264 看 SPS，H.265 看 VPS（NAL 类型 32）或 SPS（33）
+fn has_param_sets(d: &[u8], format: Codec) -> bool {
+    match format {
+        Codec::H264 => has_sps(d),
+        Codec::H265 => d.windows(4).any(|w| w[0] == 0 && w[1] == 0 && w[2] == 1 && matches!((w[3] >> 1) & 0x3f, 32 | 33)),
+    }
+}
+
+/// 这台机器的显卡能不能硬件编 H.265：真的建一个小编码器试试（结果缓存）
+#[cfg(not(feature = "win7"))]
+pub fn hevc_available() -> bool {
+    if HEVC_BAD.load(std::sync::atomic::Ordering::Relaxed) {
+        return false;
+    }
+    static OK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OK.get_or_init(|| {
+        // 放在独立线程里试：要初始化 COM 多线程套间，不能影响调用方线程
+        std::thread::spawn(|| unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            if MFStartup(MF_VERSION, MFSTARTUP_LITE).is_err() {
+                return false;
+            }
+            let r = MfEncoder::new(1280, 720, 30, 2000, Codec::H265);
+            match &r {
+                Ok(e) => log::info!("显卡支持 H.265 硬件编码：{}", e.name),
+                Err(e) => log::info!("显卡不支持 H.265 硬件编码：{e:#}"),
+            }
+            r.is_ok()
+        })
+        .join()
+        .unwrap_or(false)
+    })
+}
+
+/// 硬件编码器不响应时 encode() 报的错（流水线据此重建编码器）
+const STALL: &str = "硬件编码器 1 秒没有响应";
+
+impl MfEncoder {
+    /// 关掉编码器并释放驱动里的编码会话。可以重复调用
+    fn close(&mut self) {
+        if std::mem::replace(&mut self.closed, true) {
+            return;
+        }
+        unsafe {
+            let _ = self.mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+            let _ = self.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
+            let _ = self.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
+            if let Ok(s) = self.mft.cast::<IMFShutdown>() {
+                let _ = s.Shutdown();
+            }
+            if let Some(a) = self.act.take() {
+                let _ = a.ShutdownObject();
+            }
+        }
+    }
+}
+
+impl Drop for MfEncoder {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+// ---------------- 流水线 ----------------
+
+pub struct WinPipeline {
+    stats: (u32, u32, Instant), // 调试统计：采集帧数、编码输出帧数、统计起点
+    enc_us: u64,
+    enc_frames: u32,
+    cap: Source,
+    enc: MfEncoder,
+    pending: VecDeque<Encoded>,
+    last: Option<Vec<u8>>,
+    last_sent: Instant,
+    force_key: bool,
+    /// 下面几项只在编码器不支持运行时调参（Windows 7 自带的编码器）时起作用：
+    /// 想要的码率和编码器当前的码率、上次重建编码器的时间、画面变化后还要补喂几帧、重建后喂了几帧还没出第一帧
+    fps: u32,
+    want_kbps: u32,
+    enc_kbps: u32,
+    rebuilt: Instant,
+    flush_left: u32,
+    fed: Option<u32>,
+    /// 画面停下后还要“补清晰”几帧；以及补出来的帧连续几次已经很小
+    refine_left: u32,
+    refine_small: u32,
+    /// 这个编码器不接受运行中改码率，改码率要靠重建；以及“该重建了”的记号
+    fixed_rate: bool,
+    need_rebuild: bool,
+    /// 本会话里硬件编码器不响应了几次：到 2 次就不再为了改码率重建（重建本身可能就是诱因），只在不响应时重建
+    stalls: u32,
+    /// 连续编码报错的次数（Intel 核显的编码器坏掉时会一直报“灾难性故障 0x8000FFFF”，不重建就一直没画面）
+    errs: u32,
+}
+
+/// H.265 硬件编码器在一个会话里卡住 3 次以上：这台机器上后面的会话都改用 H.264（兜底；一个会话中途换不了编码格式）
+#[cfg(not(feature = "win7"))]
+static HEVC_BAD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// 已经发现“不接受运行中改码率”的编码器的名字：同一台机器上后面的会话直接按这个办法来，不用每次重新发现
+static FIXED_RATE: Mutex<std::collections::BTreeSet<String>> = Mutex::new(std::collections::BTreeSet::new());
+
+/// 画面停下后最多再编这么多帧来补清晰（约 1 秒）
+const REFINE_FRAMES: u32 = 30;
+
+/// 老编码器会把最后几帧压在手里不吐：画面变化后补喂这么多帧相同的画面（每帧很小）把它们挤出来
+const FLUSH_FRAMES: u32 = 12;
+
+impl WinPipeline {
+    /// 记一次卡住之后调用：H.265 编码器卡到第 3 次，后面的会话改用 H.264
+    fn check_hevc(&self) {
+        #[cfg(not(feature = "win7"))]
+        if self.stalls == 3 && self.enc.format == Codec::H265 && !HEVC_BAD.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            log::warn!("H.265 编码器本会话卡住 {} 次（{}），之后的会话改用 H.264", self.stalls, self.enc.name);
+        }
+    }
+
+    /// 编码器是否不支持运行时调参（要关键帧、改码率都只能重建编码器）
+    fn legacy(&self) -> bool {
+        self.enc.codec.is_none()
+    }
+
+    /// 重建编码器：新编码器的第一帧就是关键帧，码率也按最新要求来。太频繁（1 秒内）就先不做，返回 false
+    fn rebuild(&mut self) -> bool {
+        if self.rebuilt.elapsed() < Duration::from_secs(1) {
+            return false;
+        }
+        self.rebuilt = Instant::now();
+        // 先释放旧编码器，再建新的：显卡驱动能同时开的编码会话有限
+        self.enc.close();
+        match MfEncoder::new(self.enc.width, self.enc.height, self.fps, self.want_kbps, self.enc.format) {
+            Ok(e) => {
+                self.enc = e;
+                self.enc_kbps = self.want_kbps;
+                if self.fixed_rate {
+                    self.enc.readback = format!("，不接受运行中改码率，已按 {}k 重建", self.want_kbps);
+                }
+                if self.stalls > 0 {
+                    self.enc.readback += &format!("；编码器卡住后重建过 {} 次", self.stalls);
+                }
+                self.pending.clear();
+                self.flush_left = FLUSH_FRAMES;
+                self.refine_left = REFINE_FRAMES;
+                self.fed = Some(0);
+            }
+            Err(e) => {
+                log::warn!("重建编码器失败：{e:#}");
+                // 旧的已经关了，过 1 秒再试
+                self.need_rebuild = true;
+            }
+        }
+        true
+    }
+
+    /// 当前编码器是不是已经喂过帧了（全新的编码器第一帧本来就是关键帧，不用为了要关键帧再重建）
+    fn index_nonzero(&self) -> bool {
+        self.enc.index > 0
+    }
+
+    pub fn new(width: u32, height: u32, fps: u32, kbps: u32, format: Codec) -> Result<Self> {
+        unsafe {
+            // 采集（WinRT）和编码（COM）都要求本线程初始化为多线程套间；重复初始化的返回值可以忽略
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            MFStartup(MF_VERSION, MFSTARTUP_LITE)
+                .context("系统的视频编码组件 Media Foundation 不可用。Windows Server 要在“服务器管理器 → 功能”里安装“桌面体验”，N 版 Windows 要安装“媒体功能包”")?;
+            // 把系统计时精度调到 1 毫秒。默认是 15.6 毫秒：限速时想睡 8 毫秒会被拖成 15.6 毫秒，
+            // 结果设 120 帧只能出四十多帧、设 60 帧只能出四十帧左右
+            let _ = windows::Win32::Media::timeBeginPeriod(1);
+            // 声明本进程按显示器的真实像素工作。要 HDR 的原始浮点画面，系统要求先做这个声明
+            #[cfg(not(feature = "win7"))]
+            let _ = windows::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            // Windows 7 没有上面那个接口，用老接口做同样的声明：否则开了缩放的屏幕截到的是缩小后的画面
+            #[cfg(feature = "win7")]
+            let _ = windows::Win32::UI::WindowsAndMessaging::SetProcessDPIAware();
+        }
+        let cap = Source::open(width as usize, height as usize, fps).context("屏幕采集启动失败")?;
+        let enc = MfEncoder::new(width, height, fps, kbps, format).with_context(|| format!("视频编码器启动失败（{width}x{height}）"))?;
+        log::info!(
+            "Windows 流水线：{width}x{height} @{fps}fps {kbps}kbps，{}编码 {}",
+            if enc.hardware { "硬件" } else { "软件" },
+            if format == Codec::H265 { "H.265" } else { "H.264" }
+        );
+        let fixed_rate = FIXED_RATE.lock().unwrap().contains(&enc.name);
+        Ok(Self {
+            stats: (0, 0, Instant::now()),
+            enc_us: 0,
+            enc_frames: 0,
+            cap,
+            enc,
+            pending: VecDeque::new(),
+            last: None,
+            last_sent: Instant::now(),
+            force_key: true,
+            fps,
+            want_kbps: kbps,
+            enc_kbps: kbps,
+            rebuilt: Instant::now(),
+            flush_left: 0,
+            fed: Some(0),
+            refine_left: REFINE_FRAMES,
+            refine_small: 0,
+            fixed_rate,
+            need_rebuild: false,
+            stalls: 0,
+            errs: 0,
+        })
+    }
+}
+
+impl Pipeline for WinPipeline {
+    fn next(&mut self, timeout: Duration) -> Option<Encoded> {
+        if let Some(e) = self.pending.pop_front() {
+            return Some(e);
+        }
+        if self.stats.2.elapsed() > Duration::from_secs(5) {
+            log::debug!("5 秒内：采集 {} 帧，编码输出 {} 帧", self.stats.0, self.stats.1);
+            self.stats = (0, 0, Instant::now());
+        }
+        // 不接受运行中改码率的编码器：码率该变了，重建一个（1 秒内刚重建过就下一帧再试）
+        if self.need_rebuild {
+            self.need_rebuild = false;
+            if !self.rebuild() {
+                self.need_rebuild = true;
+            }
+        }
+        let legacy = self.legacy();
+        // 画面刚停下来、还在“补清晰”（见下），或者老编码器手里还压着帧时，别在采集上等太久
+        let wait = if self.refine_left > 0 || (legacy && (self.flush_left > 0 || self.force_key)) { timeout.min(Duration::from_millis(33)) } else { timeout };
+        let (frame, idle) = match self.cap.next(wait) {
+            Some(f) => {
+                self.flush_left = FLUSH_FRAMES;
+                self.refine_left = REFINE_FRAMES;
+                self.refine_small = 0;
+                (f, false)
+            }
+            // 画面静止时没有新帧：每 2 秒把上一帧再编一次（普通帧，很小），保持连接上有数据流动。
+            // 不再强制成关键帧：固定码率下关键帧很大，线路差时每 2 秒一次大包突发得不偿失；画面真坏了对端会主动要关键帧
+            None => match &self.last {
+                Some(f) if legacy && self.force_key => (f.clone(), true),
+                Some(f) if legacy && self.flush_left > 0 => {
+                    self.flush_left -= 1;
+                    (f.clone(), true)
+                }
+                // 补清晰：编码器是按“每帧分到多少码率”来压的，画面变化后的那一帧往往分不到多少，看起来是糊的；
+                // 要靠后面的帧一点点把细节补上。可桌面一旦静止就没有后面的帧了——以前要等 2 秒才补一帧，
+                // 结果停下来的画面会糊上好一阵。现在画面停下后接着把同一幅画面再编若干次（约每 33 毫秒一次），
+                // 让它在一秒内变清楚；编出来的帧已经很小（说明没什么可补的了）就提前停
+                Some(f) if self.refine_left > 0 && self.last_sent.elapsed() >= Duration::from_millis(30) => {
+                    self.refine_left -= 1;
+                    (f.clone(), true)
+                }
+                Some(f) if self.last_sent.elapsed() > Duration::from_secs(2) => (f.clone(), true),
+                _ => return None,
+            },
+        };
+        let key = std::mem::take(&mut self.force_key);
+        // 老编码器要关键帧只能重建；刚重建过就留到下一帧再试
+        if key && legacy && self.index_nonzero() && !self.rebuild() {
+            self.force_key = true;
+        }
+        self.stats.0 += 1;
+        if let Some(n) = self.fed.as_mut() {
+            *n += 1;
+        }
+        let te = Instant::now();
+        let encoded = self.enc.encode(&frame, key);
+        self.enc_us += te.elapsed().as_micros() as u64;
+        self.enc_frames += 1;
+        if encoded.is_ok() {
+            self.errs = 0;
+        }
+        match encoded {
+            Ok(v) => {
+                self.stats.1 += v.len() as u32;
+                // 补清晰的帧已经小到 1.5KB 以内、连着两次：画面已经补满了，不用再编
+                if idle && self.refine_left > 0 && !v.is_empty() {
+                    let bytes: usize = v.iter().map(|e| e.data.len()).sum();
+                    self.refine_small = if bytes < 1500 { self.refine_small + 1 } else { 0 };
+                    if self.refine_small >= 2 {
+                        self.refine_left = 0;
+                    }
+                }
+                if !v.is_empty() {
+                    if let Some(n) = self.fed.take() {
+                        // 排障用：编码器喂进去几帧才吐第一帧，就是它带来的画面延迟
+                        log::info!("编码器喂入 {n} 帧后出第一帧{}", if legacy { "（不支持低延迟模式的老编码器）" } else { "" });
+                    }
+                }
+                self.pending.extend(v)
+            }
+            Err(e) if e.to_string() == STALL => {
+                // 硬件编码器卡住了：马上重建（不受 1 秒间隔限制），新编码器的第一帧就是关键帧
+                self.stalls += 1;
+                self.check_hevc();
+                log::warn!("{STALL}（{}，本会话第 {} 次），重建编码器", self.enc.name, self.stalls);
+                self.rebuilt = Instant::now().checked_sub(Duration::from_secs(2)).unwrap_or(self.rebuilt);
+                self.need_rebuild = true;
+                if self.stalls >= 2 && self.fixed_rate {
+                    self.enc.readback = format!("，不接受运行中改码率；编码器卡住过 {} 次，不再为改码率重建", self.stalls);
+                }
+            }
+            Err(e) => {
+                self.errs += 1;
+                if self.errs <= 3 || self.errs % 100 == 0 {
+                    log::warn!("编码失败（连续第 {} 次）：{e:#}", self.errs);
+                }
+                // 连着坏 3 帧：编码器多半已经坏了，重建一个（1 秒内最多一次）
+                if self.errs >= 3 && !self.enc.closed {
+                    self.stalls += 1;
+                    self.check_hevc();
+                    log::warn!("编码器连续报错，重建（本会话第 {} 次）", self.stalls);
+                    self.need_rebuild = true;
+                    self.errs = 0;
+                }
+            }
+        }
+        self.last_sent = Instant::now();
+        if !idle {
+            self.last = Some(frame);
+        }
+        self.pending.pop_front()
+    }
+    fn force_keyframe(&mut self) {
+        self.force_key = true;
+        // 关键帧出来往往是糊的（刚连上时尤其明显）：后面接着补清晰
+        self.refine_left = REFINE_FRAMES;
+        self.refine_small = 0;
+        // 画面静止时立刻用上一帧出关键帧，不等下一次画面变化
+        // 老编码器：留给 next() 去重建编码器
+        if !self.legacy() && self.last_sent.elapsed() > Duration::from_millis(100) {
+            if let Some(f) = self.last.clone() {
+                self.force_key = false;
+                match self.enc.encode(&f, true) {
+                    Ok(v) => self.pending.extend(v),
+                    Err(e) if e.to_string() == STALL => {
+                        self.stalls += 1;
+                        self.check_hevc();
+                        log::warn!("{STALL}（{}，本会话第 {} 次），重建编码器", self.enc.name, self.stalls);
+                        self.rebuilt = Instant::now().checked_sub(Duration::from_secs(2)).unwrap_or(self.rebuilt);
+                        self.need_rebuild = true;
+                    }
+                    Err(_) => {}
+                }
+                self.last_sent = Instant::now();
+            }
+        }
+    }
+    fn size(&self) -> (u32, u32) {
+        (self.enc.width, self.enc.height)
+    }
+    fn hardware(&self) -> bool {
+        self.enc.hardware
+    }
+    fn detail(&mut self) -> String {
+        let enc = if self.enc_frames > 0 { self.enc_us as f64 / self.enc_frames as f64 / 1000.0 } else { 0.0 };
+        (self.enc_us, self.enc_frames) = (0, 0);
+        match &mut self.cap {
+            Source::Dda(c) => {
+                let n = c.timed_frames.max(1) as f64 * 1000.0;
+                let t = c.timing.map(|v| v as f64 / n);
+                (c.timing, c.timed_frames) = ([0; 3], 0);
+                let (wait, read) = *c.hub.read_ms.lock().unwrap();
+                format!(
+                    "{}{}｜采集：等桌面{wait:.1} 读回{read:.1}｜本会话：限速{:.1} 等画面{:.1} 转换{:.1} 编码{enc:.1} 毫秒{}",
+                    self.enc.name, self.enc.readback,
+                    t[0], t[1], t[2],
+                    {
+                        let h = c.hub.hdr.lock().unwrap();
+                        if h.is_empty() { String::new() } else { format!(" · {h}") }
+                    }
+                )
+            }
+            #[cfg(not(feature = "win7"))]
+            Source::Wgc(_) => format!("WGC 采集 · 编码{enc:.1} 毫秒"),
+        }
+    }
+    fn set_bitrate(&mut self, kbps: u32) {
+        self.want_kbps = kbps;
+        if self.fixed_rate {
+            // 这个编码器不接受运行中改码率（实测 Intel 核显的编码器就是这样：设了新码率，读回来还是创建时的值，
+            // 画面一直按最低档出，很糊）。只能按新码率重建编码器。重建会出一个关键帧，所以攒够了再做：
+            // 往上要涨一半以上、往下降三成以上，并且离上次重建至少 4 秒
+            let up = kbps > self.enc_kbps && (kbps - self.enc_kbps) * 2 >= self.enc_kbps;
+            let down = kbps < self.enc_kbps && (self.enc_kbps - kbps) * 10 >= self.enc_kbps * 3;
+            if (up || down) && self.stalls < 2 && self.rebuilt.elapsed() > Duration::from_secs(4) {
+                self.need_rebuild = true;
+            }
+        } else if let Some(c) = &self.enc.codec {
+            set_codec(c, &CODECAPI_AVEncCommonMeanBitRate, kbps.saturating_mul(1000));
+            if let Some(got) = get_codec(c, &CODECAPI_AVEncCommonMeanBitRate) {
+                let got_k = got / 1000;
+                self.enc.readback = format!("，目标码率读回 {got_k}k");
+                if got_k.abs_diff(kbps) * 10 > kbps {
+                    log::warn!("编码器不接受运行中改码率：要 {kbps}k，读回来是 {got_k}k（{}）。以后改码率改成重建编码器", self.enc.name);
+                    self.fixed_rate = true;
+                    FIXED_RATE.lock().unwrap().insert(self.enc.name.clone());
+                    self.enc.readback = "，不接受运行中改码率，按需重建".into();
+                    if self.rebuilt.elapsed() > Duration::from_secs(2) {
+                        self.need_rebuild = true;
+                    }
+                }
+            }
+        } else if kbps.abs_diff(self.enc_kbps) * 10 > self.enc_kbps * 3 && self.rebuilt.elapsed() > Duration::from_secs(10) {
+            // 老编码器改码率只能重建：变化超过三成、且离上次重建超过 10 秒才做，免得频繁出关键帧
+            self.force_key = true;
+        }
+    }
+}
+
+// ---------------- 兜底：内置的 OpenH264 软件编码 ----------------
+//
+// 系统里根本没有 Media Foundation（没装“桌面体验”的 Windows Server、N 版和精简版系统）时用。
+// 采集和上面共用同一套，只是编码换成程序自带的软件编码器。纯 CPU 编码，分辨率限制在 1080p 以内。
+
+#[cfg(feature = "soft-h264")]
+pub struct SoftWinPipeline {
+    cap: Source,
+    enc: openh264::encoder::Encoder,
+    size: (u32, u32),
+    fps: u32,
+    want_kbps: u32,
+    enc_kbps: u32,
+    rebuilt: Instant,
+    i420: Vec<u8>,
+    last: Option<Vec<u8>>,
+    last_sent: Instant,
+    force_key: bool,
+    enc_us: u64,
+    enc_frames: u32,
+    /// 画面停下后还要“补清晰”几帧（道理同上面的 WinPipeline）
+    refine_left: u32,
+}
+
+#[cfg(feature = "soft-h264")]
+impl SoftWinPipeline {
+    fn encoder(width: u32, height: u32, fps: u32, kbps: u32) -> Result<openh264::encoder::Encoder> {
+        use openh264::encoder::{BitRate, Encoder, EncoderConfig, FrameRate, IntraFramePeriod, RateControlMode, UsageType};
+        let _ = (width, height); // 尺寸由第一帧决定
+        let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2).clamp(1, 4) as u16;
+        let cfg = EncoderConfig::new()
+            .bitrate(BitRate::from_bps(kbps.saturating_mul(1000)))
+            .max_frame_rate(FrameRate::from_hz(fps as f32))
+            .usage_type(UsageType::ScreenContentRealTime)
+            .rate_control_mode(RateControlMode::Bitrate)
+            .skip_frames(true)
+            // 每 10 秒一个关键帧兜底；画面坏了对端会主动要
+            .intra_frame_period(IntraFramePeriod::from_num_frames(fps.max(1) * 10))
+            .num_threads(threads);
+        Ok(Encoder::with_api_config(openh264::OpenH264API::from_source(), cfg)?)
+    }
+
+    pub fn new(width: u32, height: u32, fps: u32, kbps: u32) -> Result<Self> {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let _ = windows::Win32::Media::timeBeginPeriod(1);
+            #[cfg(not(feature = "win7"))]
+            let _ = windows::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            #[cfg(feature = "win7")]
+            let _ = windows::Win32::UI::WindowsAndMessaging::SetProcessDPIAware();
+        }
+        let cap = Source::open(width as usize, height as usize, fps).context("屏幕采集启动失败")?;
+        let enc = Self::encoder(width, height, fps, kbps).context("内置的软件编码器启动失败")?;
+        log::info!("Windows 流水线：{width}x{height} @{fps}fps {kbps}kbps，内置 OpenH264 软件编码（系统没有可用的编码器）");
+        Ok(Self {
+            cap,
+            enc,
+            size: (width, height),
+            fps,
+            want_kbps: kbps,
+            enc_kbps: kbps,
+            rebuilt: Instant::now(),
+            i420: Vec::new(),
+            last: None,
+            last_sent: Instant::now(),
+            force_key: true,
+            enc_us: 0,
+            enc_frames: 0,
+            refine_left: 8,
+        })
+    }
+
+    fn encode(&mut self, nv12: &[u8], key: bool) -> Option<Encoded> {
+        let (w, h) = (self.size.0 as usize, self.size.1 as usize);
+        let (ys, cs) = (w * h, (w / 2) * (h / 2));
+        if nv12.len() < ys + 2 * cs {
+            return None;
+        }
+        // 采集给的是 NV12（色度两个分量交错存放），这个编码器要 I420（分开存放）
+        self.i420.resize(ys + 2 * cs, 0);
+        self.i420[..ys].copy_from_slice(&nv12[..ys]);
+        let (u, v) = self.i420[ys..].split_at_mut(cs);
+        for (i, uv) in nv12[ys..ys + 2 * cs].chunks_exact(2).enumerate() {
+            u[i] = uv[0];
+            v[i] = uv[1];
+        }
+        if key {
+            self.enc.force_intra_frame();
+        }
+        let src = openh264::formats::YUVSlices::new((&self.i420[..ys], &self.i420[ys..ys + cs], &self.i420[ys + cs..]), (w, h), (w, w / 2, w / 2));
+        let t = Instant::now();
+        let out = self.enc.encode(&src).map(|b| b.to_vec());
+        self.enc_us += t.elapsed().as_micros() as u64;
+        self.enc_frames += 1;
+        match out {
+            // 码率控制决定跳过这一帧时是空的
+            Ok(data) if !data.is_empty() => Some(Encoded { key: has_sps(&data), data }),
+            Ok(_) => None,
+            Err(e) => {
+                log::warn!("编码失败：{e:#}");
+                None
+            }
+        }
+    }
+}
+
+#[cfg(feature = "soft-h264")]
+impl Pipeline for SoftWinPipeline {
+    fn next(&mut self, timeout: Duration) -> Option<Encoded> {
+        // 码率变了三成以上：这个编码器改码率要重建（10 秒内最多一次，重建后第一帧是关键帧）
+        if self.want_kbps.abs_diff(self.enc_kbps) * 10 > self.enc_kbps * 3 && self.rebuilt.elapsed() > Duration::from_secs(10) {
+            self.rebuilt = Instant::now();
+            if let Ok(e) = Self::encoder(self.size.0, self.size.1, self.fps, self.want_kbps) {
+                self.enc = e;
+                self.enc_kbps = self.want_kbps;
+            }
+        }
+        let wait = if self.refine_left > 0 { timeout.min(Duration::from_millis(60)) } else { timeout };
+        let (frame, idle) = match self.cap.next(wait) {
+            Some(f) => {
+                self.refine_left = 8;
+                (f, false)
+            }
+            None => match &self.last {
+                Some(f) if self.force_key || self.last_sent.elapsed() > Duration::from_secs(2) => (f.clone(), true),
+                // 画面停下后接着把同一幅画面再编几次，让它尽快变清楚（纯 CPU 编码，只补 8 帧）
+                Some(f) if self.refine_left > 0 && self.last_sent.elapsed() >= Duration::from_millis(55) => {
+                    self.refine_left -= 1;
+                    (f.clone(), true)
+                }
+                _ => return None,
+            },
+        };
+        let key = std::mem::take(&mut self.force_key);
+        let out = self.encode(&frame, key);
+        self.last_sent = Instant::now();
+        if !idle {
+            self.last = Some(frame);
+        }
+        out
+    }
+    fn force_keyframe(&mut self) {
+        self.force_key = true;
+        self.refine_left = 8;
+    }
+    fn size(&self) -> (u32, u32) {
+        self.size
+    }
+    fn hardware(&self) -> bool {
+        false
+    }
+    fn set_bitrate(&mut self, kbps: u32) {
+        self.want_kbps = kbps;
+    }
+    fn detail(&mut self) -> String {
+        let enc = if self.enc_frames > 0 { self.enc_us as f64 / self.enc_frames as f64 / 1000.0 } else { 0.0 };
+        (self.enc_us, self.enc_frames) = (0, 0);
+        let hdr = match &self.cap {
+            Source::Dda(c) => c.hub.hdr.lock().unwrap().clone(),
+            #[cfg(not(feature = "win7"))]
+            Source::Wgc(_) => String::new(),
+        };
+        format!("内置软件编码 OpenH264 · 编码{enc:.1} 毫秒{}", if hdr.is_empty() { String::new() } else { format!(" · {hdr}") })
+    }
+}
+
+impl Drop for WinPipeline {
+    fn drop(&mut self) {
+        #[cfg(not(feature = "win7"))]
+        if let Source::Wgc(c) = &self.cap {
+            let _ = c.pool.Close();
+        }
+        unsafe {
+            let _ = MFShutdown();
+        }
+    }
+}

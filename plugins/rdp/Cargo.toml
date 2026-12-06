@@ -1,0 +1,34 @@
+[package]
+name = "superdesk-rdp"
+version = "0.1.7"
+edition = "2021"
+description = "SuperDesk 的 RDP 插件：在 SuperDesk 窗口里连接并操作 Windows 远程桌面"
+
+[dependencies]
+ironrdp = { version = "0.17", features = ["session", "connector", "graphics", "input"] }
+ironrdp-blocking = "0.10"
+ironrdp-pdu = "0.9"
+sspi = { version = "0.21", default-features = false, features = ["ring"] }
+x509-cert = { version = "0.2", default-features = false, features = ["std"] }
+tungstenite = { version = "0.26", default-features = false, features = ["handshake"] }
+anyhow = "1"
+serde_json = "1"
+rand = "0.9"
+
+
+# 加密用系统自带的实现。macOS 上直接用 Secure Transport（要关掉它在 TLS 1.0 下的“单字节拆分”，见 src/rdp.rs）；
+# 其余系统（Windows 的 SChannel）经 native-tls
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = "3"
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+native-tls = "0.2"
+
+# sspi 打了一处本地补丁（见 vendor/sspi/src/credssp/mod.rs 里的“SuperDesk 本地补丁”）
+[patch.crates-io]
+sspi = { path = "vendor/sspi" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true

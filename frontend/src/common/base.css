@@ -1,0 +1,13 @@
+/* 三个页面共用的基础样式（Naive UI 负责组件，这里只管页面骨架） */
+:root{--bg:#101317;--card:#171b21;--card2:#1d222a;--fg:#e8ebef;--muted:#8d96a3;--line:#2a313b;--brand:#A32931;--brand-d:#8A2229;--gold:#C9A46A;--ok:#2fb344;--warn:#f59f00;--bad:#f0525a;--hover:#20262e;--mono:ui-monospace,Menlo,Consolas,monospace}
+:root[data-theme=light]{--bg:#f4f6f9;--card:#ffffff;--card2:#f0f2f5;--fg:#1f2329;--muted:#646a73;--line:#dde2e8;--hover:#eef1f4;--row2:#f7f8fa;--input:#ffffff;--ph:#a3aab3}
+:root{--row2:#1a1f26;--input:#0f1318;--ph:#4f5763}
+*{box-sizing:border-box}
+html,body{height:100%;margin:0}
+body{background:var(--bg);color:var(--fg);font:14px/1.5 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei","Segoe UI",sans-serif;-webkit-font-smoothing:antialiased}
+[hidden]{display:none!important}
+.mono{font-family:var(--mono)}
+.muted{color:var(--muted);font-size:12.5px}
+.grow{flex:1}
+.row{display:flex;align-items:center;gap:8px}
+.sel-text{user-select:text;-webkit-user-select:text;cursor:text}

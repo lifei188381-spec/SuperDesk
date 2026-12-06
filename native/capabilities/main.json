@@ -1,0 +1,13 @@
+{
+  "identifier": "main",
+  "description": "本地页面的窗口：主窗口、文件传输窗口和终端窗口",
+  "windows": [
+    "main",
+    "files-*",
+    "term-*"
+  ],
+  "permissions": [
+    "core:default",
+    "core:window:allow-start-dragging"
+  ]
+}

@@ -1,0 +1,1356 @@
+//! 界面（Tauri，使用系统自带的网页内核，不打包浏览器）：
+//! 主窗口显示设备码、在线状态和设置；“控制台”窗口直接打开服务器上的网页控制端。
+use crate::{config, status, update};
+use serde_json::{json, Value};
+use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
+
+/// Windows 上 WebView2（Edge 内核）的启动参数：wry 默认关掉的三项照旧关掉。
+/// 不要加 WebRtcAllowH265Receive：0.12.71 加过，WebView2 报能收 H.265，可真收到 H.265 画面渲染进程就崩，窗口变成浏览器错误页。
+/// 同一个数据目录下所有窗口的启动参数必须完全一样，不然后建的窗口建不出来，所以每个窗口都要带上这一串。Mac 上不起作用
+const WV2_ARGS: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection";
+
+type R<T> = Result<T, String>;
+fn es(e: impl std::fmt::Display) -> String {
+    format!("{e:#}")
+}
+
+/// 这台机器上被控端装好了没有；needs_move 表示程序还在安装盘 / 下载位置里，要先拖进“应用程序”
+fn install_state() -> (bool, bool) {
+    #[cfg(windows)]
+    return (crate::setup_win::is_installed(), false);
+    #[cfg(target_os = "macos")]
+    {
+        let exe = std::env::current_exe().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
+        let needs_move = exe.contains("/AppTranslocation/") || exe.starts_with("/Volumes/SuperDesk/") || exe.starts_with("/Volumes/SuperDesk ");
+        let want = crate::service::mac::agent_program().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
+        let installed = crate::service::mac::installed_program().is_some_and(|p| p == want);
+        return (installed, needs_move);
+    }
+    #[allow(unreachable_code)]
+    (false, false)
+}
+
+#[tauri::command]
+fn get_state() -> Value {
+    let cfg = config::read();
+    let (installed, needs_move) = install_state();
+    let mut st = status::read();
+    // 状态文件超过 15 分钟没动且不在线：多半是被控端已经不在了
+    if !installed {
+        st = json!({ "state": "stopped", "message": "", "sessions": 0 });
+    }
+    // 写状态文件的那个被控端进程已经不在了（被杀毒软件杀掉、崩了）：文件里的“在线”是过时的
+    if let Some(pid) = st["pid"].as_u64() {
+        if !pid_alive(pid as u32) {
+            st = json!({ "state": "stopped", "message": "被控端程序没有在运行（可能被安全软件拦截或结束了）", "sessions": 0 });
+        }
+    }
+    // 授权状态以被控端自己看到的为准；它没在运行时用界面查到的（两者在系统里算同一个应用）
+    #[cfg(target_os = "macos")]
+    let perms = if st["perms"].is_object() {
+        st["perms"].clone()
+    } else {
+        let (screen, access) = crate::perms::status();
+        json!({ "screen": screen, "access": access })
+    };
+    #[cfg(not(target_os = "macos"))]
+    let perms = Value::Null;
+    // 本机在当桥时：同内网的电脑用这个地址就能打开下载页（请求由本机原样转给服务器）
+    let lan_get = match st["bridge"].as_u64() {
+        Some(port) if port > 0 => if_addrs::get_if_addrs()
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|i| match i.addr {
+                if_addrs::IfAddr::V4(v4) if !v4.ip.is_loopback() && crate::netdiag::is_private(std::net::IpAddr::V4(v4.ip)) => Some(v4.ip),
+                _ => None,
+            })
+            // 198.18 段是代理软件的虚拟网卡，别人连不到
+            .find(|ip| ip.octets()[0] != 198)
+            .map(|ip| format!("http://{ip}:{port}/get.html"))
+            .unwrap_or_default(),
+        _ => String::new(),
+    };
+    json!({
+        "version": update::VERSION,
+        "lanGet": lan_get,
+        "platform": if cfg!(windows) { "windows" } else { "macos" },
+        "id": cfg.id, "name": cfg.name, "server": cfg.server, "keySet": !cfg.key.is_empty(),
+        "fp": crate::identity::fingerprint(&cfg.sk).unwrap_or_default(),
+        "tunnelPolicy": crate::consent::policy(&cfg),
+        "termPolicy": crate::perm::word(crate::perm::term_on(&cfg)),
+        "privacyPolicy": crate::session::privacy_policy(&cfg),
+        "privacyMode": crate::session::privacy_look(&cfg, false).0,
+        "privacyBlock": cfg.privacy_block,
+        "privacyAuto": cfg.privacy_auto,
+        "privacyText": cfg.privacy_text,
+        "privacyImage": crate::overlay::privacy_image().is_some(),
+        "lockConnect": cfg.lock_on_connect,
+        "indicator": !cfg.hide_indicator,
+        "muteLocal": cfg.mute_local,
+        // 显示设置被别的程序改了（不是本机的人在系统设置里改的）：首页提示恢复 / 保留
+        "displayChanged": crate::vdisplay::guard_changed().map(|(from, to)| json!({ "from": from, "to": to })),
+        "lockDisconnect": cfg.lock_on_disconnect,
+        "controlMode": status::control_mode_ui(),
+        "access": { "mode": crate::access::mode(&cfg), "fixed": !cfg.access_hash.is_empty(), "code": st["access"]["code"].as_str().unwrap_or_default() },
+        "installed": installed, "needsMove": needs_move,
+        "perms": perms, "status": st,
+    })
+}
+
+fn console_url() -> R<String> {
+    let cfg = config::read();
+    if cfg.server.is_empty() {
+        return Err("还没有设置服务器地址".into());
+    }
+    Ok(format!("{}/?self={}", update::http_base(&cfg.server), cfg.id))
+}
+
+#[tauri::command]
+async fn open_console(app: tauri::AppHandle) -> R<()> {
+    let url = console_url()?;
+    if let Some(w) = app.get_webview_window("console") {
+        let _ = w.set_focus();
+        return Ok(());
+    }
+    WebviewWindowBuilder::new(&app, "console", WebviewUrl::External(url.parse().map_err(es)?))
+        .additional_browser_args(WV2_ARGS)
+        .title("SuperDesk 控制台")
+        .inner_size(1280.0, 820.0)
+        .min_inner_size(640.0, 420.0)
+        .build()
+        .map_err(es)?;
+    Ok(())
+}
+
+#[tauri::command]
+fn open_browser() -> R<()> {
+    let url = console_url()?;
+    #[cfg(target_os = "macos")]
+    std::process::Command::new("open").arg(&url).spawn().map_err(es)?;
+    #[cfg(windows)]
+    std::process::Command::new("rundll32").args(["url.dll,FileProtocolHandler", &url]).spawn().map_err(es)?;
+    Ok(())
+}
+
+#[tauri::command]
+async fn latest_version() -> R<Value> {
+    let server = config::read().server;
+    tauri::async_runtime::spawn_blocking(move || update::fetch_manifest(&server))
+        .await
+        .map_err(es)?
+        .map(|m| json!({ "version": m["version"], "newer": m["version"].as_str().is_some_and(|v| update::newer(v, update::VERSION)) }))
+        .map_err(es)
+}
+
+#[tauri::command]
+async fn save_settings(server: String, key: String, name: String) -> R<()> {
+    let server = server.trim().trim_end_matches('/').to_string();
+    if !(server.starts_with("ws://") || server.starts_with("wss://")) {
+        return Err("服务器地址要以 ws:// 或 wss:// 开头，例如 ws://example.com:8765".into());
+    }
+    let (name, key) = (name.trim().to_string(), key.trim().to_string());
+    tauri::async_runtime::spawn_blocking(move || apply_settings(server, key, name)).await.map_err(es)?
+}
+
+fn apply_settings(server: String, key: String, name: String) -> R<()> {
+    #[cfg(windows)]
+    if crate::setup_win::is_installed() {
+        let mut args = vec!["--apply".to_string(), "--server".into(), server];
+        if !name.is_empty() {
+            args.extend(["--name".into(), name]);
+        }
+        if !key.is_empty() {
+            args.extend(["--key".into(), key]);
+        }
+        let code = crate::setup_win::run_elevated(&crate::setup_win::installed_exe(), &crate::setup_win::quote(&args)).map_err(es)?;
+        return if code == 0 { Ok(()) } else { Err("保存失败".into()) };
+    }
+    let mut cfg = config::load().map_err(es)?;
+    cfg.server = server;
+    if !key.is_empty() {
+        cfg.key = key;
+    }
+    if !name.is_empty() {
+        cfg.name = name;
+    }
+    cfg.save().map_err(es)?;
+    #[cfg(target_os = "macos")]
+    if install_state().0 {
+        crate::service::mac::restart().map_err(es)?;
+    }
+    Ok(())
+}
+
+/// 安装被控端：Windows 弹 UAC 后装成系统服务并换到已安装的那一份界面；macOS 装成登录自启
+#[tauri::command]
+async fn install_agent(app: tauri::AppHandle) -> R<()> {
+    // 自测用的界面实例（和正式版并存）绝不能动后台服务的登记：
+    // 实测过它会把系统里正式的登录自启项换成指向测试程序的那一份
+    if std::env::var_os("SUPERDESK_NO_SINGLE").is_some() {
+        return Err("自测模式下不安装被控端".into());
+    }
+    #[cfg(windows)]
+    {
+        let code = tauri::async_runtime::spawn_blocking(|| {
+            crate::setup_win::run_elevated(&std::env::current_exe()?, "--setup")
+        })
+        .await
+        .map_err(es)?
+        .map_err(es)?;
+        if code != 0 {
+            return Err("安装没有完成".into());
+        }
+        if !crate::setup_win::running_installed() {
+            std::process::Command::new(crate::setup_win::installed_exe()).spawn().map_err(es)?;
+            app.exit(0);
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = &app;
+        if install_state().1 {
+            return Err("请先把 SuperDesk 拖进“应用程序”文件夹，再从那里打开".into());
+        }
+        crate::service::install().map_err(es)?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn uninstall_agent(app: tauri::AppHandle) -> R<()> {
+    #[cfg(windows)]
+    {
+        std::process::Command::new(crate::setup_win::installed_exe()).arg("--uninstall").spawn().map_err(es)?;
+        app.exit(0);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = &app;
+        crate::service::uninstall().map_err(es)?;
+    }
+    Ok(())
+}
+
+/// 网络检测（要跑十来秒，放到后台线程）
+#[tauri::command]
+async fn net_diagnose() -> R<Value> {
+    let server = config::read().server;
+    let ice: Vec<String> = status::read()["ice"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect()).unwrap_or_default();
+    tauri::async_runtime::spawn_blocking(move || crate::netdiag::run(&server, &ice)).await.map_err(es)
+}
+
+/// 端口隧道开 / 关：on / off（统一权限，见 perm.rs）
+#[tauri::command]
+async fn set_tunnel_policy(policy: String) -> R<()> {
+    if !matches!(policy.as_str(), "on" | "off") {
+        return Err("参数不对".into());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        #[cfg(windows)]
+        if crate::setup_win::is_installed() {
+            let args = vec!["--apply".to_string(), "--tunnel-policy".into(), policy];
+            let code = crate::setup_win::run_elevated(&crate::setup_win::installed_exe(), &crate::setup_win::quote(&args)).map_err(es)?;
+            return if code == 0 { Ok(()) } else { Err("保存失败".into()) };
+        }
+        let mut cfg = config::load().map_err(es)?;
+        cfg.tunnel_policy = policy;
+        cfg.save().map_err(es)?;
+        #[cfg(target_os = "macos")]
+        if install_state().0 {
+            crate::service::mac::restart().map_err(es)?;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(es)?
+}
+
+/// 凭设备码访问的校验方式；pass 给了就同时改固定密码（空串不改）
+#[tauri::command]
+async fn set_access(mode: String, pass: String) -> R<()> {
+    if !matches!(mode.as_str(), "temp" | "fixed" | "both" | "off") {
+        return Err("参数不对".into());
+    }
+    let pass = pass.trim().to_string();
+    if !pass.is_empty() && pass.chars().count() < 6 {
+        return Err("固定密码至少 6 位".into());
+    }
+    if matches!(mode.as_str(), "fixed" | "both") && pass.is_empty() && config::read().access_hash.is_empty() {
+        return Err("先设一个固定密码（至少 6 位）".into());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        #[cfg(windows)]
+        if crate::setup_win::is_installed() {
+            let mut args = vec!["--apply".to_string(), "--access-mode".into(), mode];
+            if !pass.is_empty() {
+                args.extend(["--access-pass".into(), pass]);
+            }
+            let code = crate::setup_win::run_elevated(&crate::setup_win::installed_exe(), &crate::setup_win::quote(&args)).map_err(es)?;
+            return if code == 0 { Ok(()) } else { Err("保存失败".into()) };
+        }
+        let mut cfg = config::load().map_err(es)?;
+        cfg.access_mode = mode;
+        if !pass.is_empty() {
+            cfg.set_access_pass(&pass);
+        }
+        cfg.save().map_err(es)?;
+        #[cfg(target_os = "macos")]
+        if install_state().0 {
+            crate::service::mac::restart().map_err(es)?;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(es)?
+}
+
+/// 打开 / 关闭这台电脑的被控能力
+#[tauri::command]
+fn set_control(mode: String) -> R<()> {
+    if !matches!(mode.as_str(), "all" | "account" | "off") {
+        return Err("参数不对".into());
+    }
+    status::set_control_mode(&mode).map_err(|e| format!("没能保存：{e}"))
+}
+
+/// 用合适的程序直接打开一条隧道：远程桌面、终端、浏览器等。返回做了什么；没有对应程序时返回 Err，界面改为复制地址
+#[tauri::command]
+async fn tunnel_open(app: tauri::AppHandle, id: u64, title: Option<String>, plugin: Option<bool>) -> R<String> {
+    let (kind, port, target) = crate::tunnel_client::def_of(id).ok_or("隧道不存在")?;
+    if kind == "socks" {
+        return Err("SOCKS5 代理没有可直接打开的程序".into());
+    }
+    let tport: u16 = target.rsplit(':').next().and_then(|p| p.parse().ok()).unwrap_or(0);
+    let local = format!("127.0.0.1:{port}");
+    // 远程桌面默认交给系统的远程桌面程序（macOS 的 Windows App、Windows 的 mstsc）。
+    // 只有界面明确要求（plugin = true，“远程桌面”插件页里点的）才用 RDP 插件在 SuperDesk 自己的窗口里打开
+    if tport == 3389 && plugin == Some(true) && crate::plugins::installed("rdp").is_some() {
+        let title = title.filter(|t| !t.trim().is_empty()).unwrap_or_else(|| target.clone());
+        let (l2, t2) = (local.clone(), title.clone());
+        let url = tauri::async_runtime::spawn_blocking(move || crate::plugins::launch("rdp", &l2, &t2)).await.map_err(es)?.map_err(es)?;
+        let label = format!("plugin-rdp-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0));
+        WebviewWindowBuilder::new(&app, label, WebviewUrl::External(url.parse().map_err(es)?))
+            .additional_browser_args(WV2_ARGS)
+            .title(format!("{title} - 远程桌面"))
+            .inner_size(1280.0, 800.0)
+            .min_inner_size(800.0, 560.0)
+            .build()
+            .map_err(es)?;
+        return Ok(format!("已在 SuperDesk 里打开远程桌面 {target}"));
+    }
+    // (系统里要打开的地址, 说明)
+    let (url, what): (String, &str) = match tport {
+        80 | 8080 | 8000 | 3000 | 5000 | 9200 => (format!("http://{local}"), "浏览器"),
+        443 | 8443 | 5001 => (format!("https://{local}"), "浏览器"),
+        21 => (format!("ftp://{local}"), "FTP"),
+        22 => (format!("ssh://{local}"), "终端（SSH）"),
+        5900 | 5901 => (format!("vnc://{local}"), "屏幕共享（VNC）"),
+        3389 => (String::new(), "远程桌面"),
+        _ => return Err("这种应用没有可直接打开的程序".into()),
+    };
+    #[cfg(target_os = "macos")]
+    {
+        if tport == 3389 && crate::winapp_mac::installed() {
+            // 远程桌面：直接打开 Windows App 里“已保存的那台电脑”（地址就是这条隧道固定的本机端口），用的是 Windows App
+            // 自己保存的账号密码。没有对应的就先替用户建一条。详见 winapp_mac.rs
+            let t2 = title.clone().unwrap_or_else(|| target.clone());
+            let l2 = local.clone();
+            let r = tauri::async_runtime::spawn_blocking(move || -> anyhow::Result<String> {
+                let (name, created) = crate::winapp_mac::ensure_bookmark(&l2, &t2)?;
+                crate::winapp_mac::launch(&name)?;
+                Ok(if created {
+                    format!("已在 Windows App 里新建并打开“{name}”。第一次连接要输入账号密码；在 Windows App 里编辑这台电脑、选好账号后，以后就不用再输")
+                } else {
+                    format!("已在 Windows App 里打开“{name}”")
+                })
+            })
+            .await
+            .map_err(es)?;
+            match r {
+                Ok(m) => return Ok(m),
+                // 没有辅助功能权限、或者在列表里没找到：退回用连接文件打开（这种方式 Windows App 不会带上已保存的密码）
+                Err(e) => log::warn!("直接打开 Windows App 里已保存的电脑没成功，改用连接文件：{e:#}"),
+            }
+        }
+        if tport == 3389 {
+            // 远程桌面：给这条隧道生成一个专属的 .rdp 文件再交给 Windows App 打开。
+            // 文件名就是“隧道名 · 设备名”（Windows App 的窗口标题会显示它），地址是这条隧道固定的本机端口——
+            // 同一条隧道每次打开都是同一个文件、同一个地址，和 Windows App 那边形成稳定的一一对应
+            let name: String = title.as_deref().unwrap_or(&target).chars().map(|c| if matches!(c, '/' | ':' | '\\' | '\0') { '-' } else { c }).take(60).collect();
+            let dir = dirs::cache_dir().unwrap_or_else(std::env::temp_dir).join("SuperDesk").join("rdp");
+            std::fs::create_dir_all(&dir).map_err(es)?;
+            let file = dir.join(format!("{}.rdp", if name.trim().is_empty() { format!("tunnel-{port}") } else { name }));
+            let body = format!("full address:s:{local}\r\nprompt for credentials on client:i:1\r\nscreen mode id:i:1\r\nuse multimon:i:0\r\nsmart sizing:i:1\r\ndynamic resolution:i:1\r\n");
+            std::fs::write(&file, body).map_err(es)?;
+            // 优先指名 Windows App；没装它就让系统用登记了 .rdp 的程序打开
+            let ok = std::process::Command::new("open").args(["-a", "Windows App"]).arg(&file).status().map(|s| s.success()).unwrap_or(false)
+                || std::process::Command::new("open").arg(&file).status().map(|s| s.success()).unwrap_or(false);
+            if !ok {
+                return Err("没有找到远程桌面程序，请先在 App Store 安装“Windows App”".into());
+            }
+            return Ok(if crate::winapp_mac::installed() && !crate::winapp_mac::trusted() {
+                format!("已用连接文件交给 Windows App 打开 {local}（这种方式要重新输入密码）。给 SuperDesk 打开“辅助功能”权限后，可以直接用 Windows App 里保存的账号")
+            } else {
+                format!("已交给 Windows App 打开 {local}")
+            });
+        }
+        let st = std::process::Command::new("open").arg(&url).status().map_err(es)?;
+        if !st.success() {
+            return Err(format!("没有能打开 {what} 的程序"));
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        match tport {
+            3389 => {
+                std::process::Command::new("mstsc").arg(format!("/v:{local}")).spawn().map_err(es)?;
+            }
+            // Windows 没有登记 ssh:// 的默认程序：开一个命令行窗口直接跑 ssh
+            22 => {
+                std::process::Command::new("cmd").raw_arg(format!("/c start \"SSH {local}\" cmd /k ssh -p {port} 127.0.0.1")).creation_flags(0x0800_0000).spawn().map_err(es)?;
+            }
+            5900 | 5901 => return Err("这台电脑上没有登记 VNC 程序".into()),
+            _ => {
+                std::process::Command::new("rundll32").args(["url.dll,FileProtocolHandler", &url]).spawn().map_err(es)?;
+            }
+        }
+    }
+    let _ = url;
+    Ok(format!("已用{what}打开 {local}"))
+}
+
+/// 取一台设备的桌面壁纸（“我的设备”里的大图）。本机磁盘上有缓存就直接用——文件名里带着壁纸的版本号，
+/// 对方换了壁纸版本号会变，自然取新的；没有缓存才向服务器要，要到后存下来。这样界面重启后不用再等
+#[tauri::command]
+async fn wall_get(id: String, wp: u64) -> R<Value> {
+    if id.len() != 9 || !id.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("设备码不对".into());
+    }
+    let dir = config::effective_path().with_file_name("wallcache");
+    // 缓存放在当前用户自己的目录里（Windows 上配置在全机共享目录，普通用户不一定能写）
+    let dir = dirs::cache_dir().map(|d| d.join("SuperDesk").join("wallcache")).unwrap_or(dir);
+    let file = dir.join(format!("{id}-{wp}"));
+    if let Ok(data) = std::fs::read_to_string(&file) {
+        if data.starts_with("data:image/") {
+            return Ok(json!({ "wp": wp, "data": data }));
+        }
+    }
+    let r = crate::tunnel_client::request(json!({ "type": "wallpaper-get", "device": id })).await?;
+    if let Some(data) = r["data"].as_str() {
+        let _ = std::fs::create_dir_all(&dir);
+        // 这台设备以前的旧壁纸删掉
+        if let Ok(rd) = std::fs::read_dir(&dir) {
+            for e in rd.flatten() {
+                if e.file_name().to_string_lossy().starts_with(&format!("{id}-")) {
+                    let _ = std::fs::remove_file(e.path());
+                }
+            }
+        }
+        let _ = std::fs::write(dir.join(format!("{id}-{}", r["wp"].as_u64().unwrap_or(wp))), data);
+    }
+    Ok(r)
+}
+
+// ---------- 插件 ----------
+/// 用插件直接连一个地址（不经过隧道卡片）：远程桌面插件的“自由输入地址”页面用
+#[tauri::command]
+async fn plugin_open(app: tauri::AppHandle, id: String, target: String, title: Option<String>) -> R<()> {
+    let target = target.trim().to_string();
+    // 只收“主机:端口”或单独的主机（补上默认端口）；不让奇怪的字符混进命令行参数
+    let ok = !target.is_empty() && target.len() <= 255 && target.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '_' | '[' | ']'));
+    if !ok {
+        return Err("地址格式不对，请写成 主机 或 主机:端口，例如 192.168.1.50 或 192.168.1.50:3389".into());
+    }
+    let default_port = if id == "rdp" { 3389 } else { 0 };
+    let has_port = target.rsplit_once(':').is_some_and(|(h, p)| !h.is_empty() && !h.ends_with(':') && p.parse::<u16>().is_ok());
+    let target = if has_port || default_port == 0 { target } else { format!("{target}:{default_port}") };
+    let title = title.filter(|t| !t.trim().is_empty()).unwrap_or_else(|| target.clone());
+    let (i2, t2, n2) = (id.clone(), target.clone(), title.clone());
+    let url = tauri::async_runtime::spawn_blocking(move || crate::plugins::launch(&i2, &t2, &n2)).await.map_err(es)?.map_err(es)?;
+    let label = format!("plugin-{id}-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0));
+    WebviewWindowBuilder::new(&app, label, WebviewUrl::External(url.parse().map_err(es)?))
+        .additional_browser_args(WV2_ARGS)
+        .title(format!("{title} - 远程桌面"))
+        .inner_size(1280.0, 800.0)
+        .min_inner_size(800.0, 560.0)
+        .build()
+        .map_err(es)?;
+    Ok(())
+}
+#[tauri::command]
+async fn plugins_list() -> R<Value> {
+    tauri::async_runtime::spawn_blocking(crate::plugins::list).await.map_err(es)?.map_err(es)
+}
+#[tauri::command]
+async fn plugin_install(id: String) -> R<()> {
+    tauri::async_runtime::spawn_blocking(move || crate::plugins::install(&id)).await.map_err(es)?.map_err(es)
+}
+#[tauri::command]
+async fn plugin_remove(id: String) -> R<()> {
+    tauri::async_runtime::spawn_blocking(move || crate::plugins::remove(&id)).await.map_err(es)?.map_err(es)
+}
+
+/// 换一个临时验证码
+#[tauri::command]
+fn refresh_code() -> R<()> {
+    crate::access::request_refresh().map_err(|e| format!("换验证码失败：{e}"))
+}
+
+/// 轻量网络检测（给信号图标定时用，两三秒出结果，不测速）
+#[tauri::command]
+async fn net_quick() -> R<Value> {
+    let server = config::read().server;
+    let ice: Vec<String> = status::read()["ice"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect()).unwrap_or_default();
+    tauri::async_runtime::spawn_blocking(move || crate::netdiag::run_with(&server, &ice, true)).await.map_err(es)
+}
+
+// ---------- 设备与远控 ----------
+
+/// 在程序自己的窗口里远程控制一台设备：窗口直接进入会话，不经过登录页和设备列表。
+/// mode：office 办公 / game 游戏；view 只看不操作；files 连上后直接打开文件面板
+#[tauri::command]
+async fn open_remote(app: tauri::AppHandle, device: String, name: String, mode: String, view: bool, files: bool, pass: Option<String>) -> R<()> {
+    let cfg = config::read();
+    let token = crate::tunnel_client::token();
+    if token.is_empty() {
+        return Err("请先登录".into());
+    }
+    if device == cfg.id {
+        return Err("不能连接本机".into());
+    }
+    if !device.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("设备码不对".into());
+    }
+    let mode = if mode == "game" { "game" } else { "office" };
+    // 连接参数（含登录令牌）在页面加载前直接注入到窗口里，不放进地址：
+    // 既不会出现在发给服务器的请求里，也不受代理软件改写地址的影响（之前放在 # 后面，经系统代理时页面会打不开）
+    let server = update::http_base(&cfg.server);
+    // 远控页面打包在程序里（ui/r/，见 build.rs）：从本地加载，不依赖服务器上的网页，服务器只用来交换信令。
+    // 本地页面还算“安全上下文”（Windows 上是 http://tauri.localhost），WebCodecs 硬解 H.265 只在安全上下文里能用。
+    // 程序里没有这一页（开发时没复制过来）才退回从服务器加载
+    let page = if app.asset_resolver().get("r/remote.html".into()).is_some() {
+        WebviewUrl::App("r/remote.html".into())
+    } else {
+        WebviewUrl::External(format!("{server}/").parse().map_err(es)?)
+    };
+    // 别人的设备要带访问密码：界面给了就用界面给的，否则用设备簿里记住的
+    let pass = pass.filter(|p| !p.is_empty()).unwrap_or_else(|| crate::tunnel_client::book()[device.as_str()]["pass"].as_str().unwrap_or_default().to_string());
+    let _ = files; // 老的“远控窗口里的文件面板”已经去掉，文件传输走独立窗口
+    // tb：页面最上面那条工具栏怎么和窗口配合。macOS 上它就是窗口的标题栏（系统标题栏透明、不显示文字）；
+    // 其他系统保留系统标题栏，那一条排在它下面
+    let embed = serde_json::json!({ "token": token, "device": device, "mode": mode, "view": view, "pass": pass, "tb": if cfg!(target_os = "macos") { "mac" } else { "win" },
+        // server：信令和诊断上报往哪里连（本地页面没法按自己的地址推算）
+        "server": server,
+        // clip：本机程序可以替页面读写系统剪贴板（页面自己做不到，只能弹输入框）
+        "clip": true,
+        // clipBase：读写本机剪贴板里的图片、文件（见 clipnative.rs）
+        "clipBase": crate::clipnative::base(),
+        // name：标题栏上显示的名字（有备注就是备注）。命令行直达时传进来的“名字”就是设备码，这时改查设备簿里的备注；
+        // 查不到就留空，页面会用设备自己报的名字
+        "name": if name.is_empty() || name == device { crate::tunnel_client::book()[device.as_str()]["remark"].as_str().unwrap_or_default().to_string() } else { name.clone() } });
+    // 记下上次连接的时间（设备列表里显示）
+    crate::tunnel_client::book_set(&device, &json!({ "last": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0) }));
+    let mut init = format!("window.__SD_EMBED = {embed};");
+    // 自测：页面加载几秒后自己触发一次“读本机剪贴板发给远端”，再把标题栏上的几样状态报回来
+    if std::env::var_os("SUPERDESK_TB_TEST").is_some() {
+        init.push_str("setTimeout(()=>{location.href='sdapp://clip-get'},5000);setTimeout(()=>{document.title='TBTEST 名字='+document.getElementById('r-name').textContent+' 剪贴板列表条数='+document.querySelectorAll('#r-clip-list .clip-it').length+' 文件按钮可见='+!document.getElementById('r-ft').hidden},7500);");
+    }
+    // 剪贴板自测（会改写本机剪贴板）：连上后在页面里把 sdclip 协议的读写走一遍，结果经窗口标题打印出来
+    if std::env::var_os("SUPERDESK_CLIP_TEST").is_some() {
+        init.push_str(include_str!("cliptest.js"));
+    }
+    // 同一台设备只开一个远控窗口：已经开着就把它拿到前面来，不再新开一个。
+    // （以前每次都新开：两个会话抢同一路采集，旧窗口画面停住、键鼠却还在往对面发，很容易误操作）
+    // 标签里记着是操作还是观看（c / v）：同类就直接切过去；要从观看换成操作（或反过来）就关掉旧的重新开
+    let kind = if view { 'v' } else { 'c' };
+    let prefix = format!("remote-{device}-");
+    let existing: Vec<(String, tauri::WebviewWindow)> = app.webview_windows().into_iter().filter(|(l, _)| l.starts_with(&prefix)).collect();
+    if let Some((_, w)) = existing.iter().find(|(l, _)| l[prefix.len()..].starts_with(kind)) {
+        let _ = w.unminimize();
+        let _ = w.show();
+        let _ = w.set_focus();
+        return Ok(());
+    }
+    for (_, w) in existing {
+        let _ = w.close();
+    }
+    let label = format!("{prefix}{kind}{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0));
+    let title = format!("{name}{}", if view { "（观看）" } else { "" });
+    // 原生解码（试验，Windows）：H.265 画面由本机程序硬解、画在窗口上，页面盖在上面（见 ndec/）。
+    // 要用时窗口建成透明的（不带重定向位图，画面才能从 WebView2 下面透出来），并把本机服务的端口和令牌交给页面
+    #[cfg(windows)]
+    let ndec = crate::ndec::register(&app, &label);
+    #[cfg(not(windows))]
+    let ndec: Option<serde_json::Value> = None;
+    if let Some(v) = &ndec {
+        init.push_str(&format!("window.__SD_EMBED.ndec = {v};"));
+    }
+    // 远控页面不给调用本机程序的权限（capabilities 里没有 remote-* 窗口；以前它是从服务器加载的网页，退回时也还是）。
+    // 它需要本机配合的只有三件小事——拖动窗口、放大 / 还原、打开文件传输窗口——
+    // 约定成跳转到 sdapp://动作 这样的地址：这里拦下这次跳转（页面不会真的离开），只认这三个动作，别的一概不理
+    let (app2, label2, dev2, name2) = (app.clone(), label.clone(), device.clone(), name.clone());
+    let builder = WebviewWindowBuilder::new(&app, label, page)
+        .additional_browser_args(WV2_ARGS)
+        .title(title)
+        .initialization_script(&init)
+        .inner_size(1280.0, 800.0)
+        .min_inner_size(640.0, 400.0)
+        .transparent(ndec.is_some())
+        .no_redirection_bitmap(ndec.is_some())
+        .on_navigation(move |url| {
+            if url.scheme() != "sdapp" {
+                return true;
+            }
+            let act = url.host_str().unwrap_or_default().to_string();
+            log::info!("远控窗口的标题栏动作：{act}");
+            match act.as_str() {
+                "drag" | "zoom" => {
+                    let (app, label) = (app2.clone(), label2.clone());
+                    // 窗口操作要在主线程上做
+                    let _ = app2.run_on_main_thread(move || {
+                        if let Some(w) = app.get_webview_window(&label) {
+                            if act == "drag" {
+                                let _ = w.start_dragging();
+                            } else if w.is_maximized().unwrap_or(false) {
+                                let _ = w.unmaximize();
+                            } else {
+                                let _ = w.maximize();
+                            }
+                        }
+                    });
+                }
+                // 读本机剪贴板里的文字，交回给页面（页面再发给远端）。只在页面里用户点了“本机剪贴板 → 远端”时才会来
+                "clip-get" => {
+                    let (app, label) = (app2.clone(), label2.clone());
+                    std::thread::spawn(move || {
+                        let text = arboard::Clipboard::new().and_then(|mut c| c.get_text()).unwrap_or_default();
+                        let text: String = text.chars().take(60_000).collect();
+                        if let Some(w) = app.get_webview_window(&label) {
+                            let _ = w.eval(&format!("window.__sdNative&&window.__sdNative('clip',{})", serde_json::to_string(&text).unwrap_or_else(|_| "\"\"".into())));
+                        }
+                    });
+                }
+                // 把远端取回来的文字写进本机剪贴板。内容跟在地址的 # 后面（按网址的规矩转过码）
+                "clip-set" => {
+                    let text = unescape(url.fragment().unwrap_or_default());
+                    std::thread::spawn(move || {
+                        if let Err(e) = arboard::Clipboard::new().and_then(|mut c| c.set_text(text)) {
+                            log::warn!("写本机剪贴板失败：{e}");
+                        }
+                    });
+                }
+                // 远控标题栏“更多”里的“远程终端”：开独立的终端窗口（自己一条不带画面的连接）
+                "term" => {
+                    let (app, dev, name) = (app2.clone(), dev2.clone(), name2.clone());
+                    tauri::async_runtime::spawn(async move {
+                        if let Err(e) = open_term(app, dev, name).await {
+                            log::warn!("打开终端窗口失败：{e}");
+                        }
+                    });
+                }
+                "files" => {
+                    let (app, dev, name) = (app2.clone(), dev2.clone(), name2.clone());
+                    tauri::async_runtime::spawn(async move {
+                        if let Err(e) = open_files(app, dev, name).await {
+                            log::warn!("打开文件传输窗口失败：{e}");
+                        }
+                    });
+                }
+                _ => {}
+            }
+            false
+        })
+        // 页面把连接状态写进它的标题（“设备名 · 直连 8ms”）：跟着改窗口标题，Windows 的系统标题栏上就能看到
+        .on_document_title_changed(|window, title| {
+            if !title.is_empty() && title.chars().count() < 120 {
+                log::debug!("远控窗口标题：{title}");
+                if title.starts_with("TBTEST") || title.starts_with("CLIPTEST") {
+                    println!("自测：{title}");
+                }
+                let _ = window.set_title(&title);
+            }
+        });
+    // macOS：系统标题栏透明、不显示文字，页面最上面那一条就是标题栏（红黄绿按钮浮在它左端）
+    #[cfg(target_os = "macos")]
+    let builder = builder.title_bar_style(tauri::TitleBarStyle::Overlay).hidden_title(true);
+    builder.build().map_err(es)?;
+    Ok(())
+}
+
+/// 把网址里 %XX 这样转过码的内容还原成原文
+fn unescape(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let Ok(v) = u8::from_str_radix(std::str::from_utf8(&b[i + 1..i + 3]).unwrap_or(""), 16) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+// ---------------- 独立的文件传输窗口 ----------------
+
+/// 自测时要窗口自动进入的本机目录（平时为空）
+static FILES_TEST: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// 界面页面的入口切换：新界面（Vue，构建在 ui/v/ 下）打进程序里了就用它，否则退回旧的手写页面。
+/// 设环境变量 SUPERDESK_UI=legacy 可强制用旧页面（新旧并行期间对照用；旧页面删掉后这个函数一起去掉）
+fn ui_page<R: tauri::Runtime>(app: &tauri::AppHandle<R>, page: &str) -> String {
+    let legacy = std::env::var("SUPERDESK_UI").is_ok_and(|v| v == "legacy");
+    let vue = format!("v/{page}");
+    if !legacy && app.asset_resolver().get(vue.clone()).is_some() {
+        vue
+    } else {
+        page.to_string()
+    }
+}
+
+/// 自测：窗口把跑出来的结果交回来，打印后退出
+#[tauri::command]
+fn ft_test_report(app: tauri::AppHandle, text: String) {
+    println!("窗口自测结果：{text}");
+    app.exit(0);
+}
+
+/// 打开到某台设备的文件传输窗口：本机和远端各一栏，下面是传输列表
+#[tauri::command]
+async fn open_files(app: tauri::AppHandle, device: String, name: String) -> R<()> {
+    let cfg = config::read();
+    if crate::tunnel_client::token().is_empty() {
+        return Err("请先登录".into());
+    }
+    if device == cfg.id {
+        return Err("不能连接本机".into());
+    }
+    if !device.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("设备码不对".into());
+    }
+    // 这台设备的连接还在（窗口开着，或关了窗口任务还在后台传）就接回去
+    let id = crate::ft::open(device.clone());
+    if let Some(w) = app.get_webview_window(&format!("files-{id}")) {
+        let _ = w.unminimize();
+        let _ = w.set_focus();
+        return Ok(());
+    }
+    let test = FILES_TEST.lock().unwrap().take();
+    let init = format!("window.__SD_FT = {};", json!({ "id": id, "device": device, "remoteName": name, "localName": cfg.name, "test": test }));
+    let built = WebviewWindowBuilder::new(&app, format!("files-{id}"), WebviewUrl::App(ui_page(&app, "files.html").into()))
+        .additional_browser_args(WV2_ARGS)
+        .title(format!("文件传输 · {name}"))
+        .initialization_script(&init)
+        .inner_size(1000.0, 680.0)
+        .min_inner_size(760.0, 480.0)
+        .build();
+    if let Err(e) = built {
+        crate::ft::detach(id);
+        return Err(es(e));
+    }
+    Ok(())
+}
+// ---------------- 独立的远程终端窗口（ui/term.html，引擎在 termc.rs） ----------------
+
+/// 打开到某台设备的终端窗口。每次点都开一个新窗口（窗口里还可以再开标签页）
+#[tauri::command]
+async fn open_term(app: tauri::AppHandle, device: String, name: String) -> R<()> {
+    let cfg = config::read();
+    if crate::tunnel_client::token().is_empty() {
+        return Err("请先登录".into());
+    }
+    if device == cfg.id {
+        return Err("不能连接本机".into());
+    }
+    if !device.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("设备码不对".into());
+    }
+    let name = if name.is_empty() || name == device { crate::tunnel_client::book()[device.as_str()]["remark"].as_str().filter(|s| !s.is_empty()).unwrap_or(&device).to_string() } else { name };
+    let id = crate::termc::open(app.clone(), device.clone());
+    let init = format!("window.__SD_TERM = {};", json!({ "id": id, "device": device, "name": name, "test": std::env::var("SUPERDESK_TERM_TEST").ok() }));
+    let built = WebviewWindowBuilder::new(&app, format!("term-{id}"), WebviewUrl::App("term.html".into()))
+        .additional_browser_args(WV2_ARGS)
+        .title(format!("终端 · {name}"))
+        .initialization_script(&init)
+        .inner_size(920.0, 580.0)
+        .min_inner_size(480.0, 300.0)
+        .build();
+    if let Err(e) = built {
+        crate::termc::close(id);
+        return Err(es(e));
+    }
+    Ok(())
+}
+#[tauri::command]
+fn term_state(id: u32) -> R<Value> {
+    crate::termc::state(id)
+}
+#[tauri::command]
+async fn term_send(id: u32, msg: Value) -> R<()> {
+    crate::tunnel_client::runtime().spawn(crate::termc::send(id, msg)).await.map_err(es)?
+}
+#[tauri::command]
+async fn term_input(id: u32, term: u32, data: String) -> R<()> {
+    crate::tunnel_client::runtime().spawn(crate::termc::input(id, term, data)).await.map_err(es)?
+}
+/// 终端窗口的复制 / 粘贴（只在用户按了复制、粘贴时调用）
+#[tauri::command]
+fn term_clip(set: Option<String>) -> R<String> {
+    let mut c = arboard::Clipboard::new().map_err(es)?;
+    match set {
+        Some(t) => c.set_text(t).map(|_| String::new()).map_err(es),
+        None => c.get_text().map_err(es),
+    }
+}
+/// 自测：终端窗口把跑出来的结果交回来，打印后退出
+#[tauri::command]
+fn term_test_report(app: tauri::AppHandle, text: String) {
+    println!("终端自测结果：{text}");
+    app.exit(0);
+}
+
+/// 远程终端开 / 关：on / off
+#[tauri::command]
+async fn set_term_policy(policy: String) -> R<()> {
+    if !matches!(policy.as_str(), "on" | "off") {
+        return Err("参数不对".into());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        #[cfg(windows)]
+        if crate::setup_win::is_installed() {
+            let args = vec!["--apply".to_string(), "--term-policy".into(), policy];
+            let code = crate::setup_win::run_elevated(&crate::setup_win::installed_exe(), &crate::setup_win::quote(&args)).map_err(es)?;
+            return if code == 0 { Ok(()) } else { Err("保存失败".into()) };
+        }
+        // 被控端每次开终端时现读配置文件，不用重启
+        let mut cfg = config::load().map_err(es)?;
+        cfg.term_policy = policy;
+        cfg.save().map_err(es)
+    })
+    .await
+    .map_err(es)?
+}
+
+/// 被控端的开关类设置：indicator（本机浮窗）/ mute（被控静音）
+#[tauri::command]
+async fn set_host_option(name: String, on: bool) -> R<()> {
+    let flag = match name.as_str() {
+        "indicator" => "--indicator",
+        "mute" => "--mute-local",
+        _ => return Err("参数不对".into()),
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        #[cfg(windows)]
+        if crate::setup_win::is_installed() {
+            let args = vec!["--apply".to_string(), flag.into(), if on { "on" } else { "off" }.into()];
+            let code = crate::setup_win::run_elevated(&crate::setup_win::installed_exe(), &crate::setup_win::quote(&args)).map_err(es)?;
+            return if code == 0 { Ok(()) } else { Err("保存失败".into()) };
+        }
+        let _ = flag;
+        let mut cfg = config::load().map_err(es)?;
+        match name.as_str() {
+            "indicator" => cfg.hide_indicator = !on,
+            _ => cfg.mute_local = on,
+        }
+        cfg.save().map_err(es)
+    })
+    .await
+    .map_err(es)?
+}
+
+/// 隐私屏开 / 关：on / off
+#[tauri::command]
+async fn set_privacy_policy(policy: String) -> R<()> {
+    if !matches!(policy.as_str(), "on" | "off") {
+        return Err("参数不对".into());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        #[cfg(windows)]
+        if crate::setup_win::is_installed() {
+            let args = vec!["--apply".to_string(), "--privacy-policy".into(), policy];
+            let code = crate::setup_win::run_elevated(&crate::setup_win::installed_exe(), &crate::setup_win::quote(&args)).map_err(es)?;
+            return if code == 0 { Ok(()) } else { Err("保存失败".into()) };
+        }
+        let mut cfg = config::load().map_err(es)?;
+        cfg.privacy_policy = policy;
+        cfg.save().map_err(es)
+    })
+    .await
+    .map_err(es)?
+}
+
+/// 安全设置：连接时先锁屏 / 断开后自动锁屏
+#[tauri::command]
+async fn set_lock_policy(connect: bool, disconnect: bool) -> R<()> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let onoff = |b: bool| if b { "on" } else { "off" }.to_string();
+        #[cfg(windows)]
+        if crate::setup_win::is_installed() {
+            let args = vec!["--apply".to_string(), "--lock-connect".into(), onoff(connect), "--lock-disconnect".into(), onoff(disconnect)];
+            let code = crate::setup_win::run_elevated(&crate::setup_win::installed_exe(), &crate::setup_win::quote(&args)).map_err(es)?;
+            return if code == 0 { Ok(()) } else { Err("保存失败".into()) };
+        }
+        let _ = onoff;
+        // 被控端每次会话开始 / 结束时现读配置文件，不用重启
+        let mut cfg = config::load().map_err(es)?;
+        cfg.lock_on_connect = connect;
+        cfg.lock_on_disconnect = disconnect;
+        cfg.save().map_err(es)
+    })
+    .await
+    .map_err(es)?
+}
+
+/// 隐私屏的样式：显示什么、是否禁用本机键鼠、有人连上是否自动开（被控端每次开隐私屏时现读配置，不用重启）
+#[tauri::command]
+async fn set_privacy_look(mode: String, block: bool, auto: bool, text: Option<String>) -> R<()> {
+    let mode = crate::overlay::privacy_mode(&mode).to_string();
+    let text: String = text.unwrap_or_default().chars().take(40).collect();
+    tauri::async_runtime::spawn_blocking(move || {
+        #[cfg(windows)]
+        if crate::setup_win::is_installed() {
+            let onoff = |b: bool| if b { "on" } else { "off" }.to_string();
+            let args = vec!["--apply".to_string(), "--privacy-mode".into(), mode, "--privacy-block".into(), onoff(block), "--privacy-auto".into(), onoff(auto), "--privacy-text".into(), text];
+            let code = crate::setup_win::run_elevated(&crate::setup_win::installed_exe(), &crate::setup_win::quote(&args)).map_err(es)?;
+            return if code == 0 { Ok(()) } else { Err("保存失败".into()) };
+        }
+        let mut cfg = config::load().map_err(es)?;
+        cfg.privacy_mode = mode;
+        cfg.privacy_block = block;
+        cfg.privacy_auto = auto;
+        cfg.privacy_text = text;
+        cfg.save().map_err(es)
+    })
+    .await
+    .map_err(es)?
+}
+
+/// 主界面切换深浅色：记一份给被控端的本机浮窗用
+#[tauri::command]
+fn set_ui_theme(mode: String) -> R<()> {
+    crate::overlay::save_ui_theme(&mode)
+}
+
+/// 隐私屏动态场景的预览图（data: 地址的 PNG）；不是动态场景就返回空
+#[tauri::command]
+async fn privacy_preview(mode: String, text: Option<String>) -> Option<String> {
+    tauri::async_runtime::spawn_blocking(move || crate::scene::preview_png(mode.strip_prefix("scene:")?, &text.unwrap_or_default())).await.ok().flatten()
+}
+
+/// 显示设置被改动后，本机的人选“恢复原来的”（restore=true）还是“保留现在的”
+#[tauri::command]
+fn display_guard(restore: bool) -> Result<String, String> {
+    crate::vdisplay::guard_act(restore)
+}
+
+/// 经由本机的端口隧道：当前开着的通道、正在转发的连接（含流量）、最近结束的连接（被控端写的 tunnels-in.json）
+#[tauri::command]
+fn tunnels_in() -> Value {
+    let p = config::effective_path().with_file_name("tunnels-in.json");
+    std::fs::read(p).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_else(|| json!({ "links": [], "active": [], "ended": [] }))
+}
+
+#[tauri::command]
+fn ft_state(id: u32) -> R<Value> {
+    crate::ft::state(id)
+}
+#[tauri::command]
+async fn ft_ls(id: u32, remote: bool, path: Option<String>) -> R<Value> {
+    // 界面的命令跑在界面自己的运行时上，而连接在隧道那个运行时上：切过去再做
+    crate::tunnel_client::runtime().spawn(crate::ft::ls(id, remote, path)).await.map_err(es)?
+}
+#[tauri::command]
+async fn ft_places(id: u32, remote: bool) -> R<Value> {
+    crate::tunnel_client::runtime().spawn(crate::ft::places(id, remote)).await.map_err(es)?
+}
+#[tauri::command]
+async fn ft_mkdir(id: u32, remote: bool, dir: String, name: String) -> R<String> {
+    crate::tunnel_client::runtime().spawn(crate::ft::mkdir(id, remote, dir, name)).await.map_err(es)?
+}
+#[tauri::command]
+fn ft_send(id: u32, up: bool, from: String, to: String, items: Vec<Value>, sep: String) -> R<usize> {
+    crate::ft::enqueue(id, up, from, to, items, sep)
+}
+#[tauri::command]
+fn ft_cancel(id: u32, task: u32) -> R<()> {
+    crate::ft::cancel(id, task)
+}
+#[tauri::command]
+fn ft_pause(id: u32, paused: bool) -> R<()> {
+    crate::ft::pause(id, paused)
+}
+#[tauri::command]
+fn ft_clear(id: u32) -> R<()> {
+    crate::ft::clear(id)
+}
+
+#[tauri::command]
+fn book_set(id: String, patch: Value) {
+    crate::tunnel_client::book_set(&id, &patch)
+}
+/// 授权名单（authz.rs）：模式、已授权的控制端、待允许的
+#[tauri::command]
+fn auth_state() -> Value {
+    crate::authz::state()
+}
+/// 改授权名单：op = mode（value 是 auto / locked）/ allow / remove（value 是控制端公钥）
+#[tauri::command]
+async fn auth_set(op: String, value: String) -> R<()> {
+    let flag = match op.as_str() {
+        "mode" => "--auth-mode",
+        "allow" => "--auth-allow",
+        "remove" => "--auth-remove",
+        _ => return Err("参数不对".into()),
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        #[cfg(windows)]
+        if crate::setup_win::is_installed() {
+            let args = vec!["--apply".to_string(), flag.into(), value.clone()];
+            let code = crate::setup_win::run_elevated(&crate::setup_win::installed_exe(), &crate::setup_win::quote(&args)).map_err(es)?;
+            return if code == 0 { Ok(()) } else { Err("保存失败".into()) };
+        }
+        let _ = flag;
+        // 被控端每次连接时现读配置和名单，不用重启
+        let p = config::effective_path();
+        match op.as_str() {
+            "mode" => {
+                let mut cfg = config::load().map_err(es)?;
+                cfg.auth_mode = if value == "locked" { value } else { String::new() };
+                cfg.save().map_err(es)
+            }
+            "allow" => Ok(crate::authz::allow_at(&p, &value)),
+            _ => Ok(crate::authz::remove_at(&p, &value)),
+        }
+    })
+    .await
+    .map_err(es)?
+}
+/// 忘掉钉住的这台设备的身份公钥（对方重装 / 重置后，核对过新指纹再点）
+#[tauri::command]
+fn ident_forget(id: String) {
+    crate::identity::forget(&id)
+}
+#[tauri::command]
+fn book_remove(id: String) {
+    crate::tunnel_client::book_remove(&id)
+}
+#[tauri::command]
+async fn tunnel_register(username: String, password: String, invite: String) -> R<()> {
+    tauri::async_runtime::spawn_blocking(move || crate::tunnel_client::register(&username, &password, &invite)).await.map_err(es)?
+}
+
+// ---------- 端口隧道 ----------
+#[tauri::command]
+fn tunnel_state() -> Value {
+    crate::tunnel_client::state()
+}
+#[tauri::command]
+async fn tunnel_login(username: String, password: String) -> R<()> {
+    tauri::async_runtime::spawn_blocking(move || crate::tunnel_client::login(&username, &password)).await.map_err(es)?
+}
+/// 账号管理、设备授权、改密码、操作记录：原样转给服务器，由服务器按当前账号的角色决定给不给做
+#[tauri::command]
+async fn server_call(msg: Value) -> R<Value> {
+    if !msg["type"].is_string() {
+        return Err("请求格式不对".into());
+    }
+    crate::tunnel_client::request(msg).await
+}
+#[tauri::command]
+fn tunnel_logout() {
+    crate::tunnel_client::logout()
+}
+#[tauri::command]
+fn tunnel_add(kind: String, device: String, local_port: u16, target: String, name: Option<String>) -> R<()> {
+    crate::tunnel_client::add(&kind, &device, local_port, &target, name.as_deref().unwrap_or_default())
+}
+#[tauri::command]
+fn tunnel_rename(id: u64, name: String) {
+    crate::tunnel_client::rename(id, &name)
+}
+/// “我的设备”页内预览用：在页面里嵌一个只看不操作的小画面需要的参数
+#[tauri::command]
+fn embed_params(app: tauri::AppHandle, device: String) -> R<Value> {
+    let cfg = config::read();
+    let token = crate::tunnel_client::token();
+    if token.is_empty() {
+        return Err("请先登录".into());
+    }
+    let pass = crate::tunnel_client::book()[device.as_str()]["pass"].as_str().unwrap_or_default().to_string();
+    let server = update::http_base(&cfg.server);
+    // 和远控窗口一样用打包在程序里的页面（主窗口同源的 /r/），没有才从服务器加载
+    let url = if app.asset_resolver().get("r/remote.html".into()).is_some() { "/r/remote.html?frame=1".to_string() } else { format!("{server}/?frame=1") };
+    Ok(json!({ "url": url, "embed": { "token": token, "device": device, "mode": "office", "view": true, "files": false, "pass": pass, "preview": true, "server": server } }))
+}
+#[tauri::command]
+fn tunnel_remove(id: u64) {
+    crate::tunnel_client::remove(id)
+}
+
+#[tauri::command]
+fn open_perm(kind: String) {
+    #[cfg(target_os = "macos")]
+    crate::perms::request(&kind);
+    let _ = kind;
+}
+
+/// 后台已经把程序升级到新版本，而这个界面进程还是旧的：没有远控窗口开着时自动重启界面，换成新版。
+///
+/// 不用框架自带的 restart：实测它在这里不生效（旧进程一直活着，界面永远停在“正在自动升级”）。
+/// 改成自己来——先交代系统“2 秒后把程序重新打开”，再退出当前进程。隔 2 秒是因为程序只允许运行一份，
+/// 新的那份如果在旧的还没退干净时启动，会把自己当成重复启动而退出。
+#[tauri::command]
+fn restart_if_updated(app: tauri::AppHandle) -> bool {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static DONE: AtomicBool = AtomicBool::new(false);
+    let on_disk = status::read()["version"].as_str().unwrap_or_default().to_string();
+    if !update::newer(&on_disk, update::VERSION) || app.webview_windows().keys().any(|l| l.starts_with("remote-") || l.starts_with("plugin-") || l.starts_with("files-") || l.starts_with("term-")) || crate::ft::busy() {
+        return false;
+    }
+    if DONE.swap(true, Ordering::SeqCst) {
+        return true;
+    }
+    log::info!("界面版本 {} 落后于已安装的 {on_disk}，重启界面", update::VERSION);
+    // 原来窗口是收在托盘里的，重启后也不弹出来
+    let hidden = app.get_webview_window("main").is_some_and(|w| !w.is_visible().unwrap_or(true));
+    if let Err(e) = relaunch_later(hidden) {
+        log::warn!("安排重新打开失败：{e}");
+        DONE.store(false, Ordering::SeqCst);
+        return false;
+    }
+    app.exit(0);
+    // 兜底：正常退出没走完的话，1 秒后直接结束进程
+    std::thread::spawn(|| {
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        std::process::exit(0);
+    });
+    true
+}
+
+/// 2 秒后把程序重新打开（交给一个独立的系统进程去做，不随本进程退出而消失）
+fn relaunch_later(hidden: bool) -> std::io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        // …/SuperDesk.app/Contents/MacOS/SuperDesk → …/SuperDesk.app
+        let exe = std::env::current_exe()?;
+        let bundle = exe.ancestors().nth(3).map(|p| p.to_path_buf()).unwrap_or(exe);
+        let script = format!("sleep 2; open -a \"$0\"{}", if hidden { " --args --hidden" } else { "" });
+        std::process::Command::new("/bin/sh").arg("-c").arg(script).arg(bundle).spawn()?;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let exe = if crate::setup_win::is_installed() { crate::setup_win::installed_exe() } else { std::env::current_exe()? };
+        // ping 当作延时用（timeout 命令在没有控制台时不工作）；CREATE_NO_WINDOW 不闪黑框
+        std::process::Command::new("cmd")
+            .raw_arg(format!("/c ping -n 3 127.0.0.1 >nul & start \"\" \"{}\"{}", exe.display(), if hidden { " --hidden" } else { "" }))
+            .creation_flags(0x0800_0000)
+            .spawn()?;
+    }
+    let _ = hidden;
+    Ok(())
+}
+
+/// 把主窗口叫出来（从托盘、从程序坞、或者再次双击图标时）
+fn show_main(app: &tauri::AppHandle) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.show();
+        let _ = w.unminimize();
+        let _ = w.set_focus();
+    }
+}
+
+pub fn run() -> anyhow::Result<()> {
+    // 自测时要和正在运行的正式版并存：设了这个环境变量就不做“只开一个”的检查
+    let single = std::env::var_os("SUPERDESK_NO_SINGLE").is_none();
+    let builder = tauri::Builder::default();
+    let builder = if !single {
+        builder
+    } else {
+        // 已经在运行（多半是待在托盘里）时再次启动：不开第二个，把已有的窗口叫出来
+        builder.plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            if let Some(device) = args.iter().position(|a| a == "--connect").and_then(|i| args.get(i + 1)).cloned() {
+                let (handle, view) = (app.clone(), args.iter().any(|a| a == "--view"));
+                tauri::async_runtime::spawn(async move {
+                    let _ = open_remote(handle, device.clone(), device, "office".into(), view, false, None).await;
+                });
+            } else if !args.iter().any(|a| a == "--hidden") {
+                show_main(app);
+            }
+        }))
+    };
+    builder
+        // 远控页面读写本机剪贴板（图片、文件）用的协议，只认远控窗口发来的请求（见 clipnative.rs）
+        .register_asynchronous_uri_scheme_protocol(crate::clipnative::SCHEME, |ctx, req, responder| {
+            use tauri::Manager;
+            let wins = ctx.app_handle().webview_windows().keys().filter(|l| l.starts_with("remote-")).cloned().collect();
+            crate::clipnative::handle(ctx.webview_label(), wins, req, move |r| responder.respond(r));
+        })
+        // 关掉主窗口不是退出，而是收进托盘（Windows 右下角 / macOS 菜单栏）。远控窗口照常关闭
+        .on_window_event(|window, event| {
+            if let (tauri::WindowEvent::CloseRequested { api, .. }, "main") = (event, window.label()) {
+                api.prevent_close();
+                let _ = window.hide();
+            }
+            // 文件传输窗口关了：断开它那条连接
+            if let (tauri::WindowEvent::Destroyed, Some(id)) = (event, window.label().strip_prefix("files-").and_then(|s| s.parse::<u32>().ok())) {
+                crate::ft::detach(id);
+            }
+            if let (tauri::WindowEvent::Destroyed, Some(id)) = (event, window.label().strip_prefix("term-").and_then(|s| s.parse::<u32>().ok())) {
+                crate::termc::close(id);
+            }
+        })
+        .invoke_handler(tauri::generate_handler![
+            get_state, open_console, open_browser, latest_version, save_settings, install_agent, uninstall_agent, open_perm, net_diagnose, tunnel_state, tunnel_login, tunnel_logout, tunnel_add, tunnel_remove, open_remote, book_set, book_remove, tunnel_register, set_access, refresh_code, net_quick, set_tunnel_policy, server_call, restart_if_updated, tunnel_rename, embed_params, set_control, tunnel_open, wall_get, plugins_list, plugin_install, plugin_remove, plugin_open,
+            ident_forget, auth_state, auth_set, open_files, ft_state, ft_ls, ft_mkdir, ft_send, ft_cancel, ft_pause, ft_clear, ft_test_report, ft_places,
+            open_term, term_state, term_send, term_input, term_clip, term_test_report, set_term_policy, set_lock_policy, tunnels_in, set_privacy_policy, set_host_option, display_guard, set_privacy_look, privacy_preview, set_ui_theme
+        ])
+        .setup(|app| {
+            crate::tunnel_client::start();
+            // 命令行直达：superdesk --connect 设备码 [--view]，启动后直接打开那台设备的远控窗口（可用来做桌面快捷方式）
+            let args: Vec<String> = std::env::args().collect();
+            if let Some(device) = args.iter().position(|a| a == "--connect").and_then(|i| args.get(i + 1)).cloned() {
+                let view = args.iter().any(|a| a == "--view");
+                let handle = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    if let Err(e) = open_remote(handle, device.clone(), device, "office".into(), view, false, None).await {
+                        log::warn!("打开远控窗口失败：{e}");
+                    }
+                });
+            }
+            // --files 设备码：启动后直接打开那台设备的文件传输窗口。
+            // 再加 --files-test 本机目录：窗口自己跑一遍“进目录、全选、发送、等完成”并把结果打印出来后退出（自测用）
+            if let Some(device) = args.iter().position(|a| a == "--files").and_then(|i| args.get(i + 1)).cloned() {
+                let handle = app.handle().clone();
+                let test = args.iter().position(|a| a == "--files-test").and_then(|i| args.get(i + 1)).cloned();
+                tauri::async_runtime::spawn(async move {
+                    // 等登录状态连上服务器
+                    for _ in 0..50 {
+                        if crate::tunnel_client::state()["state"] == "online" {
+                            break;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                    }
+                    *FILES_TEST.lock().unwrap() = test;
+                    if let Err(e) = open_files(handle, device.clone(), device).await {
+                        log::warn!("打开文件传输窗口失败：{e}");
+                    }
+                });
+            }
+            // --term 设备码：启动后直接打开那台设备的终端窗口（可做桌面快捷方式；环境变量 SUPERDESK_TERM_TEST 让窗口自测后退出）
+            if let Some(device) = args.iter().position(|a| a == "--term").and_then(|i| args.get(i + 1)).cloned() {
+                let handle = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    for _ in 0..50 {
+                        if crate::tunnel_client::state()["state"] == "online" {
+                            break;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                    }
+                    if let Err(e) = open_term(handle, device.clone(), device).await {
+                        log::warn!("打开终端窗口失败：{e}");
+                    }
+                });
+            }
+            // --page 名字：启动后直接停在某一页（devices / favs / tunnels / net / local / settings）
+            let page = args.iter().position(|a| a == "--page").and_then(|i| args.get(i + 1)).filter(|p| p.bytes().all(|b| b.is_ascii_lowercase() || b == b'~'));
+            let url = match page {
+                Some(p) => format!("{}#{p}", ui_page(app.handle(), "index.html")),
+                None => ui_page(app.handle(), "index.html"),
+            };
+            let main = WebviewWindowBuilder::new(app, "main", WebviewUrl::App(url.into()))
+                .additional_browser_args(WV2_ARGS)
+                .title("SuperDesk")
+                .inner_size(1000.0, 680.0)
+                .min_inner_size(360.0, 480.0)
+                // --hidden：登录后自启时只进托盘，不弹窗口
+                .visible(!args.iter().any(|a| a == "--hidden"));
+            // macOS：不要系统标题栏上的文字，内容铺到窗口最上面（红黄绿按钮浮在左侧栏上方），页头由页面自己画
+            #[cfg(target_os = "macos")]
+            let main = main.title_bar_style(tauri::TitleBarStyle::Overlay).hidden_title(true);
+            main.build()?;
+
+            // 托盘图标：左键点击打开主界面，右键菜单里有“打开”和“退出”
+            use tauri::menu::{Menu, MenuItem};
+            use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+            let open = MenuItem::with_id(app, "open", "打开 SuperDesk", true, None::<&str>)?;
+            let quit = MenuItem::with_id(app, "quit", "退出界面（被控端继续在后台运行）", true, None::<&str>)?;
+            let menu = Menu::with_items(app, &[&open, &quit])?;
+            let mut tray = TrayIconBuilder::with_id("main").tooltip("SuperDesk").menu(&menu).show_menu_on_left_click(false);
+            // macOS 菜单栏用单色模板图（系统按深浅自动染色，和系统图标一致）；Windows 托盘用彩色应用图标
+            #[cfg(target_os = "macos")]
+            let mono = crate::clipboard::decode_png(include_bytes!("../icons/tray-mac.png")).ok();
+            #[cfg(not(target_os = "macos"))]
+            let mono: Option<(Vec<u8>, u32, u32)> = None;
+            if let Some((rgba, w, h)) = mono {
+                tray = tray.icon(tauri::image::Image::new_owned(rgba, w, h)).icon_as_template(true);
+            } else if let Some(icon) = app.default_window_icon() {
+                tray = tray.icon(icon.clone());
+            }
+            tray.on_menu_event(|app, e| match e.id.as_ref() {
+                "open" => show_main(app),
+                "quit" => app.exit(0),
+                _ => {}
+            })
+            .on_tray_icon_event(|tray, e| {
+                if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = e {
+                    show_main(tray.app_handle());
+                }
+            })
+            .build(app)?;
+            Ok(())
+        })
+        .build(tauri::generate_context!())
+        .map_err(|e| anyhow::anyhow!("界面启动失败：{e}"))?
+        .run(|_app, _event| {
+            // macOS：窗口都收起来了，点程序坞图标时把主窗口叫出来
+            #[cfg(target_os = "macos")]
+            if let tauri::RunEvent::Reopen { .. } = _event {
+                show_main(_app);
+            }
+        });
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn 网址转码能还原() {
+        assert_eq!(super::unescape("a%20b%E4%B8%AD%E6%96%87%0A%25"), "a b中文\n%");
+        assert_eq!(super::unescape("100%"), "100%");
+        assert_eq!(super::unescape("%zz%4"), "%zz%4");
+        assert_eq!(super::unescape(""), "");
+    }
+}
+
+/// 这个进程还在不在。查不了（权限不够，比如被控端是系统服务）的当作在
+fn pid_alive(pid: u32) -> bool {
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ACCESS_DENIED, STILL_ACTIVE};
+        use windows::Win32::System::Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+        match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+            Ok(h) => {
+                let mut code = 0u32;
+                let alive = GetExitCodeProcess(h, &mut code).is_err() || code == STILL_ACTIVE.0 as u32;
+                let _ = CloseHandle(h);
+                alive
+            }
+            Err(_) => GetLastError() == ERROR_ACCESS_DENIED,
+        }
+    }
+    #[cfg(unix)]
+    unsafe {
+        extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        // 0 号信号只查不发；EPERM（没权限）也说明进程在
+        kill(pid as i32, 0) == 0 || std::io::Error::last_os_error().raw_os_error() == Some(1)
+    }
+}

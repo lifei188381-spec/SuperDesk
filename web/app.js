@@ -1,0 +1,2345 @@
+'use strict';
+// 远控舞台（remote.html）的主脚本。进入方式：
+// - EMBED：原生客户端窗口（__SD_EMBED）、页内预览（?frame=1 + window.name）、旧客户端（#embed）、无线副屏（?ext=…）
+// - LAUNCH：网页控制台（console/）把参数放进 window.name 再打开 remote.html?go=1，结束后回控制台
+// 两者都不是（有人直接打开本页）：送去控制台。
+// 本文件里的登录、设备列表、SSH 三段（以及 remote.html 里对应的 DOM）已经停用，控制台接手了；
+// 留着是因为顶层还绑着这些元素（无线副屏待命页没登录时也还会用到登录表单），以后可以整段删掉。
+const $ = (s) => document.querySelector(s);
+// 飞行记录仪（telemetry.js 的 window.SDT）：没加载到、出错都不能影响远控
+const tele = (fn, ...a) => { try { const s = window.SDT; if (s && typeof s[fn] === 'function') return s[fn](...a); } catch {} };
+const views = ['login', 'home', 'remote', 'term'];
+const show = (name) => views.forEach((v) => ($('#v-' + v).hidden = v !== name));
+let toastTimer;
+// act：{ label, fn } 时提示条后面带一个按钮（剪贴板“发送 / 取回”用）
+// stickyToast：正在进行的长任务（传文件）的提示；被别的提示盖掉后，那条到时间消失时再把它放回来
+let stickyToast = null;
+function toast(msg, ms = 2600, act) {
+  // 提示文案往往就是出错原因：记一条。剪贴板提示里引用的内容（「…」里的、冒号后面的文件名）不记
+  try { let s = String(msg).replace(/「[\s\S]*」/, '「…」'); if (/复制了|已同步到远端剪贴板/.test(s)) s = s.split('：')[0]; tele('log', 'ui.toast', { msg: s.slice(0, 200) }); } catch {}
+  const t = $('#toast');
+  t.textContent = msg;
+  if (act) {
+    const b = document.createElement('button');
+    b.className = 'toast-act';
+    b.textContent = act.label;
+    b.onclick = (e) => { e.stopPropagation(); t.hidden = true; act.fn(); };
+    t.append(b);
+  }
+  t.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { t.hidden = true; if (stickyToast && msg !== stickyToast) toast(stickyToast, 600000); }, ms);
+}
+// 信令等 WebSocket 的地址。打包在客户端里的远控页面不是从服务器加载的，客户端注入了服务器地址（EMBED.server），连那里
+const wsUrl = (p) => {
+  const sv = EMBED && /^https?:\/\/[^\s?#]+$/.test(EMBED.server || '') ? EMBED.server.replace(/\/+$/, '') : '';
+  if (sv) return sv.replace(/^http/, 'ws') + p;
+  return (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + p;
+};
+
+// ================= 内嵌模式 =================
+// SuperDesk 客户端在自己的窗口里打开本页时会带上连接参数（令牌、设备码、模式等）：
+// 不显示登录页和设备列表，直接连接指定设备
+const EMBED = (() => {
+  // 新版客户端在页面加载前把参数注入成 window.__SD_EMBED；旧版放在地址的 # 后面
+  let o = window.__SD_EMBED || null;
+  // 兜底：主页的引导脚本跳到本页之前，把注入的参数存了一份（读完就删，里面有令牌）
+  try {
+    const s = sessionStorage.getItem('sd_embed');
+    if (s) {
+      sessionStorage.removeItem('sd_embed');
+      if (!o) { const j = JSON.parse(s); if (j && typeof j === 'object' && (j.device || j.token)) o = j; }
+    }
+  } catch {}
+  // 嵌在客户端“我的设备”页里的小预览（iframe）：参数放在 iframe 的 name 里传进来，不经过网络
+  if (!o && /[?&]frame=1/.test(location.search)) {
+    try { o = JSON.parse(window.name); } catch {}
+    window.name = '';
+    if (!o || !o.token || !o.device) { document.documentElement.classList.add('embed'); return { token: '', device: '', mode: 'office', view: true, preview: true, dead: true }; }
+  }
+  // 无线副屏等待模式：remote.html?ext=wait（在副屏浏览器登录同账号后打开，等主电脑发起连接）
+  if (!o && /[?&]ext=wait\b/.test(location.search)) {
+    o = { device: '', mode: 'extend', extend: true, wait: true, view: false };
+  }
+  // 无线副屏直达链接：remote.html?ext=1&d=设备码
+  if (!o && /[?&]ext=1/.test(location.search)) {
+    const q = new URLSearchParams(location.search);
+    if (q.get('d')) o = { device: q.get('d'), mode: 'extend', extend: true, view: false };
+  }
+  if (o) {
+    delete window.__SD_EMBED;
+    if (o.preview) document.documentElement.classList.add('preview');
+  } else {
+    const h = new URLSearchParams(location.hash.slice(1));
+    if (!h.has('embed')) return null;
+    o = { token: h.get('t') || '', device: h.get('d') || '', mode: h.get('m') || 'office', view: h.get('view') === '1', files: h.get('files') === '1', extend: h.get('ext') === '1' || h.get('m') === 'extend' };
+    history.replaceState(null, '', location.pathname + location.search);
+  }
+  document.documentElement.classList.add('embed');
+  return o;
+})();
+// ================= 控制台启动（LAUNCH） =================
+// 网页控制台打开 remote.html?go=1：参数放在 window.name 里（同源、不经过网络、不进地址栏），取完清空；
+// 另存一份到 sessionStorage，刷新后还能接着用。令牌不在里面：两个页面同源，下面自己读 sd_token。
+// 这不是内嵌：不加 embed 类，“断开”按钮照常显示，和以前在旧页里点设备进远控一样，只是结束后回的是控制台
+const LAUNCH = (() => {
+  if (EMBED || !/[?&]go=1/.test(location.search)) return null;
+  const ok = (j) => (j && typeof j === 'object' && j.sd === 'launch' && j.device ? j : null);
+  let o = null;
+  try { o = ok(JSON.parse(window.name)); } catch {}
+  // 第二路：控制台另放了一份在 localStorage 里，钥匙在地址的 # 后面（window.name 在有的浏览器的新标签页里带不过来）。
+  // 读到就删；超过 90 秒的不认
+  let how = o ? 'name' : '';
+  try {
+    const h = new URLSearchParams(location.hash.slice(1)), k = h.get('l') || '';
+    if (/^sd_launch_[a-z0-9]{4,16}$/.test(k)) {
+      const raw = localStorage.getItem(k);
+      localStorage.removeItem(k);
+      if (!o && raw) {
+        const j = JSON.parse(raw);
+        if (j && Date.now() - (j.at || 0) < 90000 && ok(j.p)) { o = j.p; o.tab = h.get('t') === 'new' ? 'new' : 'same'; how = 'store'; }
+      }
+      history.replaceState(null, '', location.pathname + location.search);
+    }
+  } catch {}
+  if (o) {
+    o.how = how;
+    try { window.name = ''; } catch {}
+    try { sessionStorage.setItem('sd_launch', JSON.stringify(o)); } catch {}
+  } else {
+    try { o = ok(JSON.parse(sessionStorage.getItem('sd_launch') || 'null')); } catch {}
+  }
+  return o;
+})();
+// 既不是内嵌也不是控制台启动：这一页自己已经没有入口了，送去控制台
+const STRAY = !EMBED && !LAUNCH;
+if (STRAY) {
+  // 带着 go=1 来却没拿到启动参数：控制台点了连接、这边却读不到（记一笔，这种情况用户看到的是“点了没反应”）
+  try { if (/[?&]go=1/.test(location.search) && window.SDT) { window.SDT.log('launch.stray', { name: !!window.name, hash: location.hash.length, ref: !!document.referrer }, 'warn'); window.SDT.flush(); } } catch {}
+  try { location.replace('console/'); } catch {}
+}
+// 观看模式（只看不动）：客户端窗口和控制台都可能带
+const VIEW = !!((EMBED && EMBED.view) || (LAUNCH && LAUNCH.view));
+// 回控制台。msg：要对人说的话（控制台读到 sessionStorage.sd_flash 后弹出来并删掉）。
+// 新标签页打开的先试着关掉自己，关不掉（浏览器不让）再跳转；当前页打开的直接跳转
+let leaving = false;
+function leave(msg) {
+  if (leaving) return;
+  leaving = true;
+  try { if (msg) sessionStorage.setItem('sd_flash', String(msg)); } catch {}
+  try { sessionStorage.removeItem('sd_launch'); } catch {}
+  // （待发的记录不用在这里催：页面离开时飞行记录仪自己会用 sendBeacon 发掉）
+  tele('log', 'sess.leave', { msg: msg ? String(msg).slice(0, 200) : '', tab: (LAUNCH && LAUNCH.tab) || '' });
+  const back = () => { try { location.replace('console/'); } catch {} };
+  if (LAUNCH && LAUNCH.tab === 'new') { try { window.close(); } catch {} setTimeout(back, 300); }
+  else back();
+}
+const EXTEND = !!(EMBED && (EMBED.extend || EMBED.mode === 'extend')) || /[?&]ext=1/.test(location.search);
+const EXT_WAIT = !!(EMBED && EMBED.wait);
+// 无线副屏只走内网：副屏是当显示器用的，画面要低延迟、内容也不该绕到外面去。
+// 做法：不用打洞 / 中继服务器；自己只报内网地址、对方的也只收内网地址；连上后再核对实际走的路
+const LAN_ONLY = EXTEND;
+const lanAddr = (a) => /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|169\.254\.)/.test(a) || /^(fe80|f[cd][0-9a-f]{2}):/i.test(a) || /\.local$/i.test(a);
+// 候选地址一行：candidate:… 1 udp 优先级 地址 端口 typ host …
+const lanCand = (c) => { const p = String(c || '').trim().split(/\s+/); return p[7] === 'host' && lanAddr(p[4] || ''); };
+const lanSdp = (sdp) => String(sdp || '').split('\r\n').filter((l) => !/^a=candidate:/.test(l) || lanCand(l.slice(2))).join('\r\n');
+if (EXTEND) document.documentElement.classList.add('extend');
+
+// ================= 登录 =================
+let token = (EMBED && EMBED.token) || (() => { try { return localStorage.getItem('sd_token'); } catch { return ''; } })() || '';
+// 标题栏上显示的名字：客户端窗口 / 控制台带进来的（你给设备起的备注名）优先，没有就用设备自己的名字
+const NAMED = EMBED || LAUNCH;
+const shownName = (d) => (NAMED && NAMED.name && (!NAMED.device || NAMED.device === d.id) ? NAMED.name : d.name);
+// 首页下载链接：读服务器 releases/latest.json（打包脚本生成），没有发布过就不显示
+if (!EMBED) fetch('releases/latest.json', { cache: 'no-store' }).then((r) => (r.ok ? r.json() : null)).then((m) => {
+  if (!m || !m.files) return;
+  const list = $('#download-list');
+  for (const f of Object.values(m.files)) {
+    const a = document.createElement('a');
+    a.href = 'releases/' + encodeURIComponent(f.install);
+    a.download = f.install;
+    const name = document.createElement('span');
+    name.textContent = f.label;
+    const size = document.createElement('span');
+    size.textContent = (f.size / 1048576).toFixed(1) + ' MB';
+    a.append(name, size);
+    list.append(a);
+  }
+  if (!list.children.length) return;
+  $('#download-ver').textContent = `版本 ${m.version} · ${m.date || ''} · 装好后会自动升级`;
+  $('#downloads').hidden = false;
+}).catch(() => {});
+
+$('#login-form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  $('#login-err').textContent = '';
+  try {
+    // 填了邀请码就是注册新账号，否则是登录
+    const invite = $('#login-invite').hidden ? '' : $('#login-invite').value.trim();
+    const r = await fetch(invite ? 'api/register' : 'api/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: $('#login-user').value.trim() || (invite ? '' : 'admin'), password: $('#login-pw').value, invite }),
+    });
+    const j = await r.json();
+    if (!r.ok) throw new Error(j.error || (invite ? '注册失败' : '登录失败'));
+    $('#login-invite').value = '';
+    token = j.token;
+    localStorage.setItem('sd_token', token);
+    $('#login-pw').value = '';
+    start();
+  } catch (err) {
+    $('#login-err').textContent = err.message;
+  }
+});
+$('#login-reg').onclick = () => {
+  const on = $('#login-invite').hidden;
+  $('#login-invite').hidden = !on;
+  $('#login-submit').textContent = on ? '注册并登录' : '登录';
+  $('#login-reg').textContent = on ? '已有账号，去登录' : '用邀请码注册';
+};
+function logout() {
+  if (EMBED) return embedMsg('登录已失效，请回到 SuperDesk 主窗口重新登录');
+  remote.cancelResume();
+  token = '';
+  try { localStorage.removeItem('sd_token'); } catch {}
+  if (sig) sig.close();
+  if (LAUNCH) return leave('登录已失效，请重新登录');
+  show('login');
+}
+$('#logout').onclick = logout;
+
+// ================= 信令 =================
+let sig = null;
+let sigTimer = 0;
+// 服务器连接已认证（收到 ok）：这时才能发起远控
+let sigReady = false;
+// 手机切回前台：后台时被掐掉的服务器连接马上重连（不等退避计时），远控会话按需恢复
+let hiddenAt = 0, visibleAt = 0;
+// 切到后台会被系统冻住的设备：手机、平板（iPad 的 UA 装成 Mac，靠触摸点数认）
+const FREEZES = /Android|iPhone|iPad|iPod|Mobile|HarmonyOS/i.test(navigator.userAgent) || (/Macintosh/i.test(navigator.userAgent) && navigator.maxTouchPoints > 1);
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) { hiddenAt = Date.now(); return; }
+  visibleAt = Date.now();
+  // iPhone 解冻后旧连接常常还显示“连着”，断开事件过一会儿才到：在后台待了 1 分钟以上（远控通路早就因为收不到心跳断了）就直接重建。
+  // 只对手机 / 平板这么做：它们切到后台页面会被冻住。电脑上（浏览器、客户端的远控窗口）窗口被挡住、最小化时页面照常在跑，
+  // 连接是好的——以前不分设备一律重建，电脑上切走一分钟再回来远控就被自己断开重连一次
+  if (FREEZES && token && sig && sig.readyState === 1 && hiddenAt && visibleAt - hiddenAt > 60000) {
+    try { window.SDT && window.SDT.log('sig.thaw', { hidden: Math.round((visibleAt - hiddenAt) / 1000) }); } catch {}
+    retry = 0;
+    try { sig.close(); } catch {}   // 走 onclose：留在远控画面记下要恢复的设备，并安排重连
+    return;
+  }
+  if (token && (!sig || sig.readyState > 1)) { retry = 0; connectSignal(); }
+  remote.onVisible();   // remote 在下面定义，事件只会在脚本跑完之后来
+});
+// 这次断开是不是切到后台造成的：还在后台，或者刚回前台 5 秒内（iPhone 的断开事件常常回来后才到）
+const bgCaused = () => document.hidden || Date.now() - visibleAt < 5000;
+let ice = [], relayInfo = null;
+// 对方那一侧走的是我们服务器的中继：对端地址是中继的 IP（或浏览器拿不到地址）且端口落在中继端口段里
+function viaOurRelay(rc) {
+  if (!rc || !relayInfo || rc.candidateType !== 'prflx') return false;
+  const ip = rc.address || rc.ip || '', port = rc.port || 0;
+  return port >= relayInfo.min && port <= relayInfo.max && (!ip || relayInfo.ips.includes(ip));
+}
+let retry = 0;
+function embedMsg(t, retry) {
+  show('remote');
+  extPanel(false);
+  const m = $('#remote-msg');
+  m.textContent = t + (retry ? '（点击重试）' : '');
+  m.hidden = false;
+  m.style.cursor = retry ? 'pointer' : '';
+  m.onclick = retry ? () => { m.onclick = null; m.style.cursor = ''; embedConnect(); } : null;
+}
+let embedList = [];
+const extId = (() => {
+  try {
+    let v = localStorage.getItem('sd_ext_id');
+    if (!v) { v = (crypto.randomUUID ? crypto.randomUUID() : Math.random().toString(36).slice(2, 12)); localStorage.setItem('sd_ext_id', v); }
+    // 同一个浏览器开两个副屏页面是两块屏：每个标签页再带一段自己的后缀（刷新不变），
+    // 不然两个页面同一个编号，主电脑点第二个连到的是第一个
+    let t = sessionStorage.getItem('sd_ext_tab');
+    if (!t) { t = Math.random().toString(36).slice(2, 5); sessionStorage.setItem('sd_ext_tab', t); }
+    return v + '.' + t;
+  } catch { return 'ext-' + Math.random().toString(36).slice(2, 10); }
+})();
+function extTermName() {
+  const ua = navigator.userAgent || '';
+  const dev = /iPad|Macintosh/.test(ua) && navigator.maxTouchPoints > 1 ? 'iPad'
+    : /iPhone/.test(ua) ? 'iPhone'
+    : /Android/.test(ua) ? 'Android'
+    : /Macintosh/.test(ua) ? 'Mac'
+    : /Windows/.test(ua) ? 'Windows' : '浏览器';
+  const br = /Edg\//.test(ua) ? 'Edge' : /Chrome\//.test(ua) ? 'Chrome' : /Safari\//.test(ua) ? 'Safari' : /Firefox\//.test(ua) ? 'Firefox' : '';
+  return br ? `${dev} · ${br}` : dev;
+}
+function tryFullscreen() {
+  if (!EXTEND || document.fullscreenElement) return;
+  const el = document.documentElement;
+  if (el.requestFullscreen) el.requestFullscreen().catch(() => {});
+  else if (el.webkitRequestFullscreen) try { el.webkitRequestFullscreen(); } catch {}
+}
+// 待命验证码：6 位数字，只显示在这块屏上。主电脑那边要照着输对才连得过来（服务器核对）——
+// 证明发起连接的人看得见这块屏。用过一次、或者被输错 5 次就换新的。不进诊断记录
+let extCode = '';
+function newExtCode() {
+  const a = new Uint32Array(1);
+  try { crypto.getRandomValues(a); } catch { a[0] = Math.floor(Math.random() * 4294967296); }
+  extCode = String(a[0] % 1000000).padStart(6, '0');
+}
+function sendExtReady(busy) {
+  if (!EXT_WAIT || !sigReady) return;
+  sigSend({
+    type: 'ext-ready',
+    id: extId,
+    ...(busy ? {} : { code: extCode }),
+    name: extTermName(),
+    w: Math.round(innerWidth),
+    h: Math.round(innerHeight),
+    dpr: window.devicePixelRatio || 1,
+    pos: window.vdFit ? vdFit.pos : 'right',
+    rot: window.vdFit ? vdFit.rot : 'auto',
+    align: window.vdFit ? vdFit.align : 0.5,
+    busy: !!busy,
+  });
+}
+// 副屏等待页：一块独立的面板（验证码、三步说明、这块屏的信息），不再挤在一行提示里
+function extPanel(on) {
+  let p = $('#ext-wait');
+  if (!on) { if (p) p.hidden = true; return; }
+  if (!p) {
+    p = document.createElement('div');
+    p.id = 'ext-wait';
+    p.innerHTML = `
+      <div class="xw-card">
+        <div class="xw-hd"><img src="icon.svg" alt=""><b>无线副屏</b><span class="xw-st"><i></i>等待主电脑连接</span></div>
+        <div class="xw-lb">验证码</div>
+        <div class="xw-code" id="xw-code"></div>
+        <ol class="xw-steps">
+          <li>在主电脑上打开 SuperDesk，进入「本机 → 无线副屏」</li>
+          <li>找到 <b id="xw-name"></b>，点“连接”</li>
+          <li>输入上面的验证码，这块屏就成了主电脑的副屏</li>
+        </ol>
+        <div class="xw-ft">
+          <span id="xw-res"></span>
+          <span class="xw-grow"></span>
+          <button type="button" id="xw-fs">全屏</button>
+          <a href="./">退出</a>
+        </div>
+        <p class="xw-note">两台设备要在同一个局域网里。验证码用过一次就会更换。</p>
+      </div>`;
+    $('#stage').appendChild(p);
+    p.querySelector('#xw-fs').onclick = () => tryFullscreen();
+    document.addEventListener('fullscreenchange', () => { const b = $('#xw-fs'); if (b) b.hidden = !!document.fullscreenElement; });
+  }
+  p.querySelector('#xw-code').innerHTML = extCode.split('').map((c, i) => `<span${i === 3 ? ' class="gap"' : ''}>${c}</span>`).join('');
+  p.querySelector('#xw-name').textContent = extTermName();
+  p.querySelector('#xw-res').textContent = `${Math.round(innerWidth)} × ${Math.round(innerHeight)}`;
+  const fs = p.querySelector('#xw-fs');
+  fs.hidden = !!document.fullscreenElement || !(document.documentElement.requestFullscreen || document.documentElement.webkitRequestFullscreen);
+  p.hidden = false;
+}
+function showExtStandby() {
+  if (!EXT_WAIT) return;
+  EMBED.device = '';
+  tryFullscreen();
+  if (!extCode) newExtCode();
+  show('remote');
+  $('#remote-msg').hidden = true;
+  document.title = '无线副屏 · SuperDesk';
+  extPanel(true);
+  sendExtReady(false);
+}
+if (EXT_WAIT) {
+  // 页面要走了（关掉、跳走、被放进前进 / 后退缓存）：告诉服务器这块屏不在了，别在主电脑的列表里留一条死的
+  window.addEventListener('pagehide', () => { sigSend({ type: 'ext-off' }); });
+  // 从前进 / 后退缓存里回来：重新登记
+  window.addEventListener('pageshow', (e) => { if (e.persisted && sigReady && !EMBED.device && !remote.pc) showExtStandby(); });
+  let rt = 0;
+  const resync = () => { clearTimeout(rt); rt = setTimeout(() => { if (!EMBED.device && !remote.pc) showExtStandby(); }, 300); };
+  window.addEventListener('resize', resync);
+  window.addEventListener('orientationchange', resync);
+}
+function embedConnect() {
+  if (!EMBED.device) return;
+  // 凭设备码连别人的设备时，它不一定在自己的列表里：照样发起，由服务器答复
+  const d = embedList.find((x) => x.id === EMBED.device) || { id: EMBED.device, name: EMBED.name || EMBED.device };
+  if (d.online === false) return embedMsg('设备不在线', true);
+  extPanel(false);
+  $('#remote-msg').textContent = '正在连接 ' + shownName(d) + '…';
+  $('#remote-msg').hidden = false;
+  document.title = shownName(d) + (EMBED.view ? '（观看）' : '');
+  remote.request(d, EMBED.mode);
+}
+// 控制台启动：第一次拿到设备列表后自动发起连接（做法同 embedConnect）；失败不留在这里，回控制台说明原因
+let launchTried = false;
+function launchConnect() {
+  launchTried = true;
+  // 凭设备码连别人的设备时，它不一定在自己的列表里：照样发起，由服务器答复
+  const d = embedList.find((x) => x.id === LAUNCH.device) || { id: LAUNCH.device, name: LAUNCH.name || LAUNCH.device };
+  if (d.online === false) return leave('设备不在线');
+  $('#remote-msg').textContent = '正在连接 ' + shownName(d) + '…';
+  document.title = shownName(d) + (VIEW ? '（观看）' : '');
+  remote.request(d, LAUNCH.mode === 'game' ? 'game' : 'office');
+}
+function start() {
+  if (EMBED && EMBED.dead) return embedMsg('预览参数缺失');
+  if (EXT_WAIT) embedMsg('正在准备副屏…');
+  else if (EMBED || LAUNCH) embedMsg('正在连接…');
+  else show('home');
+  connectSignal();
+}
+function connectSignal() {
+  if (!token) return;
+  clearTimeout(sigTimer);
+  if (sig && sig.readyState <= 1) return;   // 已经在连 / 连着
+  sigReady = false;
+  sig = new WebSocket(wsUrl('/ws'));
+  sig.onopen = () => sig.send(JSON.stringify({ type: 'auth', token }));
+  sig.onmessage = (e) => {
+    const m = JSON.parse(e.data);
+    if (m.type === 'ok') {
+      ice = m.ice || [];
+      relayInfo = m.relayInfo || null;
+      sigReady = true;
+      if (EXT_WAIT && !EMBED.device) showExtStandby();
+      remote.tryResume();
+    } else if (m.type === 'ext-code-reset' && EXT_WAIT) {
+      // 验证码被连续输错：换一个
+      extCode = '';
+      if (!EMBED.device && !remote.pc) showExtStandby();
+    } else if (m.type === 'ext-invite' && EXT_WAIT) {
+      // 这个验证码用掉了：下次待命换新的
+      extCode = '';
+      if (remote.pc) remote.close();
+      tryFullscreen();
+      EMBED.device = m.device;
+      EMBED.name = m.name || m.device;
+      if (window.vdFit) {
+        if (m.pos) vdFit.setPos(m.pos, m.align);
+        if (m.rot) vdFit.setRot(m.rot);
+      }
+      sendExtReady(true);
+      embedConnect();
+    } else if (m.type === 'ext-ctrl' && EXT_WAIT) {
+      if (m.action === 'disconnect') {
+        remote.close();
+        showExtStandby();
+      } else if (m.action === 'update' && window.vdFit) {
+        if (m.pos || typeof m.align === 'number') vdFit.setPos(m.pos || vdFit.pos, m.align);
+        if (m.rot) vdFit.setRot(m.rot);
+        sendExtReady(!!remote.pc);
+      }
+    } else if (m.type === 'ice') {
+      // 服务器换了打洞 / 中继地址：下一次连接用新的
+      ice = m.ice || ice;
+      retry = 0;
+      $('#conn-dot').classList.add('on');
+    } else if (m.type === 'denied') {
+      tele('incident', 'sess.refused', { type: 'denied', msg: '令牌失效' });
+      logout();
+    } else if (m.type === 'devices') {
+      if (LAUNCH) {
+        embedList = m.list;
+        if (!launchTried && !remote.pc && !remote.sid) launchConnect();
+        return;
+      }
+      if (EMBED) {
+        // 第一次拿到设备列表时自动发起连接（待命模式等主电脑 ext-invite）
+        const first = !embedList.length && !remote.pc;
+        embedList = m.list;
+        if (first && EMBED.device) embedConnect();
+        return;
+      }
+      renderDevices(m.list);
+    } else if (m.type === 'reply') {
+      const p = sigPending.get(m.rid);
+      if (p) { sigPending.delete(m.rid); m.ok ? p.ok(m.data) : p.fail(new Error(m.error || '失败')); }
+    } else if (m.type === 'session') {
+      remote.begin(m.sid, m.device);
+    } else if (m.type === 'signal') {
+      remote.onSignal(m);
+    } else if (m.type === 'end') {
+      remote.peerEnded(m.sid);
+    } else if (m.type === 'error') {
+      tele('incident', 'sess.refused', { type: 'error', msg: String(m.message || '').slice(0, 300), device: (remote.dev && remote.dev.id) || '' });
+      if (EMBED) return embedMsg(m.message, true);
+      // 控制台启动的：先记下要说的话再收尾（收尾里的 leave 不会盖掉它）
+      if (LAUNCH) { leave(m.message); remote.close(); return; }
+      toast(m.message);
+      remote.close();
+    }
+  };
+  sig.onclose = () => {
+    sigReady = false;
+    $('#conn-dot').classList.remove('on');
+    remote.close('与服务器的连接已断开', undefined, 'sig-lost');
+    clearTimeout(sigTimer);
+    if (token) sigTimer = setTimeout(connectSignal, Math.min(1000 * 2 ** retry++, 15000));
+  };
+}
+const sigSend = (o) => sig && sig.readyState === 1 && sig.send(JSON.stringify(o));
+// 带回执的请求（服务器按 rid 回 reply）
+const sigPending = new Map();
+const sigCall = (o) => new Promise((ok, fail) => {
+  if (!sig || sig.readyState !== 1) return fail(new Error('没有连上服务器'));
+  const rid = Math.random().toString(36).slice(2);
+  sigPending.set(rid, { ok, fail });
+  sig.send(JSON.stringify({ ...o, rid }));
+  setTimeout(() => { if (sigPending.delete(rid)) fail(new Error('服务器没有回应')); }, 15000);
+});
+// 远程开机：服务器在同一局域网里找一台在线的被控端代发魔术包
+async function wakeDevice(d, btn) {
+  if (btn) btn.disabled = true;
+  try {
+    const r = await sigCall({ type: 'wake', device: d.id });
+    toast('已经让“' + r.relays.join('、') + '”发出开机信号，稍等一两分钟看设备是否上线', 6000);
+  } catch (e) { toast('开机失败：' + e.message, 6000); }
+  if (btn) setTimeout(() => (btn.disabled = false), 5000);
+}
+
+// ================= 设备列表 =================
+const OS = { darwin: 'Mac', win32: 'Win', linux: 'Linux' };
+// 一体客户端打开控制台时会带上 ?self=本机设备码
+const SELF_ID = new URLSearchParams(location.search).get('self') || '';
+function renderDevices(list) {
+  const box = $('#device-list');
+  box.textContent = '';
+  // 列表里现在也带着不在线的和别人的设备（备注、分组在客户端里管理）；网页版只列在线的
+  // 离线但可以远程开机的设备也列出来（只给“开机”按钮）
+  list = list.filter((d) => d.online !== false || d.wol);
+  $('#device-empty').hidden = list.length > 0;
+  for (const d of list) {
+    if (d.online === false) {
+      const el = document.createElement('div');
+      el.className = 'card device off';
+      el.innerHTML = '<div class="head"><div class="os"></div><div style="min-width:0"><div class="name"></div><div class="id"></div></div></div>' +
+        '<div class="actions"><button class="primary">开机</button></div>';
+      el.querySelector('.os').textContent = OS[d.platform] || 'PC';
+      el.querySelector('.name').textContent = d.name + '（离线）';
+      el.querySelector('.id').textContent = d.id.replace(/(\d{3})(?=\d)/g, '$1 ');
+      const b = el.querySelector('button');
+      b.title = "让“" + (d.wolRelay || "绑定的设备") + "”代发开机信号（需要这台电脑开启了网络唤醒）";
+      b.onclick = () => wakeDevice(d, b);
+      box.appendChild(el);
+      continue;
+    }
+    const el = document.createElement('div');
+    el.className = 'card device';
+    el.innerHTML =
+      '<div class="head"><div class="os"></div><div style="min-width:0"><div class="name"></div><div class="id"></div></div></div>' +
+      '<div class="actions"><button class="primary" data-m="office">办公</button><button data-m="game">游戏</button></div>';
+    el.querySelector('.os').textContent = OS[d.platform] || 'PC';
+    el.querySelector('.name').textContent = d.name + (d.id === SELF_ID ? '（本机）' : '') + (d.via ? '（经 ' + d.via + ' 桥接）' : '');
+    el.querySelector('.id').textContent = d.id.replace(/(\d{3})(?=\d)/g, '$1 ');
+    el.querySelectorAll('button').forEach((b) => {
+      if (d.id === SELF_ID) {
+        b.disabled = true;
+        b.title = '不能连接自己';
+      } else b.onclick = () => {
+        // 别人的设备要报上验证码或访问密码
+        const pass = d.mine === false ? prompt(`“${d.name}”的验证码或访问密码`) : '';
+        if (pass !== null) remote.request({ ...d, pass }, b.dataset.m);
+      };
+    });
+    // 本机排在最后
+    if (d.id === SELF_ID) box.appendChild(el);
+    else box.insertBefore(el, box.querySelector('.self') || null);
+    if (d.id === SELF_ID) el.classList.add('self');
+  }
+}
+// 输入设备码直接连接
+$('#code-go').onclick = () => {
+  const id = $('#code-id').value.replace(/\D/g, '');
+  if (id.length !== 9) return toast('设备码是 9 位数字');
+  if (id === SELF_ID) return toast('这是本机的设备码');
+  remote.request({ id, name: id.replace(/(\d{3})(?=\d)/g, '$1 '), pass: $('#code-pass').value.trim() }, 'office');
+};
+for (const id of ['#code-id', '#code-pass']) $(id).onkeydown = (e) => { if (e.key === 'Enter') $('#code-go').click(); };
+document.querySelectorAll('.tabs button').forEach((b) => {
+  b.onclick = () => {
+    document.querySelectorAll('.tabs button').forEach((x) => x.classList.toggle('on', x === b));
+    $('#tab-devices').hidden = b.dataset.tab !== 'devices';
+    $('#tab-ssh').hidden = b.dataset.tab !== 'ssh';
+  };
+});
+
+// ================= 远程桌面 =================
+const KEYMAP = {
+  Space: 'space', Escape: 'escape', Tab: 'tab', Enter: 'return', NumpadEnter: 'enter', Backspace: 'backspace',
+  Delete: 'delete', Insert: 'insert', Home: 'home', End: 'end', PageUp: 'pageup', PageDown: 'pagedown',
+  ArrowLeft: 'left', ArrowRight: 'right', ArrowUp: 'up', ArrowDown: 'down',
+  ShiftLeft: 'shift', ShiftRight: 'right_shift', ControlLeft: 'control', ControlRight: 'right_control',
+  AltLeft: 'alt', AltRight: 'right_alt', MetaLeft: 'meta', MetaRight: 'right_meta', ContextMenu: 'menu',
+  Backquote: '`', Minus: '-', Equal: '=', BracketLeft: '[', BracketRight: ']', Backslash: '\\',
+  Semicolon: ';', Quote: "'", Comma: ',', Period: '.', Slash: '/',
+  CapsLock: 'caps_lock', NumLock: 'num_lock', ScrollLock: 'scroll_lock', PrintScreen: 'printscreen',
+  NumpadAdd: 'add', NumpadSubtract: 'subtract', NumpadMultiply: 'multiply', NumpadDivide: 'divide', NumpadDecimal: 'numpad_decimal',
+};
+function keyName(code) {
+  if (KEYMAP[code]) return KEYMAP[code];
+  let m;
+  if ((m = /^Key([A-Z])$/.exec(code))) return m[1].toLowerCase();
+  if ((m = /^Digit(\d)$/.exec(code))) return m[1];
+  if ((m = /^Numpad(\d)$/.exec(code))) return 'numpad_' + m[1];
+  if ((m = /^F(\d{1,2})$/.exec(code))) return 'f' + m[1];
+  return null;
+}
+
+const isMacLocal = /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent);
+const MODS = new Set(['shift', 'right_shift', 'control', 'right_control', 'alt', 'right_alt', 'meta', 'right_meta', 'caps_lock']);
+const SWAP = { meta: 'control', control: 'meta', right_meta: 'right_control', right_control: 'right_meta' };
+
+// 偏好设置（码率 / 帧率 / 分辨率）记在本机
+// （读坏了的内容不能让整页白屏：按没存过处理）
+const prefs = (() => { try { const v = JSON.parse(localStorage.getItem('sd_prefs') || '{}'); return v && typeof v === 'object' ? v : {}; } catch { return {}; } })();
+['r-quality', 'r-fps', 'r-res'].forEach((id) => {
+  const el = $('#' + id);
+  if (prefs[id] && [...el.options].some((o) => o.value === prefs[id])) el.value = prefs[id];
+  el.addEventListener('change', () => {
+    prefs[id] = el.value;
+    try { localStorage.setItem('sd_prefs', JSON.stringify(prefs)); } catch {}
+  });
+});
+// 远控画面页对 mobile.js / gamepad.js 开放的接口和事件（begin / close / host）
+const SD = {
+  hooks: {},
+  on(ev, f) { (this.hooks[ev] = this.hooks[ev] || []).push(f); },
+  emit(ev, ...a) { for (const f of this.hooks[ev] || []) { try { f(...a); } catch (e) { console.warn(ev, e); tele('error', 'err.hook', { hook: ev, msg: String((e && e.message) || e), stack: String((e && e.stack) || '').slice(0, 2000) }); } } },
+};
+window.SD = SD;
+const remote = (() => {
+  const video = $('#screen');
+  const stage = $('#stage');
+  const bar = $('#bar');
+  const msg = $('#remote-msg');
+  let idDev = ''; // 当前会话的设备码（校验设备身份签名用）
+  let pc = null, dc = null, sid = null, mode = 'office', statTimer = null, last = null, hstat = null;
+  // 通路选择：点对点直连丢包严重时，改成只走服务器中继（那条路往往是好的）。按设备记住，下次直接走中继
+  let lastDecoded = null, statTick = 0, hudNote = '', lastExit = '', lastRemote = '';
+  let lastDev = null, forceRelay = false, curRelay = false, lossStreak = 0, lossSum = 0, pendingReconnect = null;
+  // 自动改走中继之后回头比一比：{ n, sum, why }。中继并不比直连好（比如丢包出在对方本地网络，或中继那一段更差），
+  // 就改回直连，并在 24 小时内不再自动改走中继——以前切过去就一直走中继，哪怕中继更糟
+  let relayEval = null;
+  const relayBadKey = (id) => 'sd_relaybad_' + id;
+  const relayUseless = (id) => Date.now() - Number(localStorage.getItem(relayBadKey(id)) || 0) < 24 * 3600 * 1000;
+  // 记忆最多保留一天：线路问题可能已经解决（比如换了网络、服务器配置改了），不能一次丢包就永远走中继。
+  // 键名带版本号：改掉境外 STUN 之前记下的那些全部作废
+  const RELAY_DELAY = 2000;
+  // 诊断模式：打开后把这次连接的全过程（两端的地址、每条通路的打洞结果、状态变化、每 2 秒的线路数据）
+  // 实时报给服务器存成日志，排查“连不上 / 跳中继 / 过一会断开”用。被控端看到会话带这个标记也会同样上报
+  let diagOn = localStorage.getItem('sd_diag') === '1';
+  // 连上之后中途断了、要自动重连时，后面的重连自动带上诊断（不用再请对方手动打开），出问题的线路在服务器上就有记录可查
+  let diagAuto = false;
+  const diagging = () => diagOn || diagAuto;
+  let connectedAt = 0, failRetry = 0;
+  // 每条都进本机的环形缓冲（出事时随事故整包上传）；开了诊断才像以前一样经信令实时发给服务器
+  const diag = (ev, d) => { tele('log', 'diag.' + ev, d, 'debug'); return diagging() && sid && sigSend({ type: 'diag', sid, ev, d }); };
+  // 这次会话什么时候开始的（记时长用）
+  let beganAt = 0;
+  const candBrief = (c) => String((c && c.candidate) || '').replace(/^candidate:\S+ \d+ /, '').replace(/ generation.*$/, '');
+  const relayKey = (id) => 'sd_relay2_' + id;
+  const relayPinned = (id) => Date.now() - Number(localStorage.getItem(relayKey(id)) || 0) < 24 * 3600 * 1000;
+  // 本端能不能解 H.265：能的话告诉被控端，它的显卡也能编就用 H.265（同画质省三成码率）。
+  // localStorage sd_h265=0 可手动关掉；这台设备用 H.265 解不出画面时本次打开期间自动退回 H.264
+  const canH265 = (id) => {
+    try {
+      if (localStorage.getItem('sd_h265') === '0' || sessionStorage.getItem('sd_noh265_' + id)) return false;
+      // Windows 上的 Edge 内核（客户端窗口 WebView2、Edge 浏览器）：0.12.71 给 WebView2 打开 H.265 接收后，
+      // 它报“能解”，可一收到 H.265 画面渲染进程就崩（页面变成浏览器错误页，部分 Windows 机型 3～5 秒就崩）。一律用 H.264
+      if (/Windows/.test(navigator.userAgent) && /Edg\//.test(navigator.userAgent)) return false;
+      return RTCRtpReceiver.getCapabilities('video').codecs.some((c) => /^video\/(h265|hevc)$/i.test(c.mimeType));
+    } catch { return false; }
+  };
+  let h265Stuck = 0;
+  // Windows 上的 Edge 内核：WebRTC 不认 H.265，但能用 WebCodecs 硬解时，请被控端把 H.265 装进 H.264 外壳发来（见 h265wc.js）。
+  // sd_wc=0 可关掉；某台设备解出问题时本次打开期间对它不再用（sd_nowc_<设备>）
+  let wcOk = false, wcWant = false, wcRx = null;
+  // 原生解码（Windows 客户端试验功能，见 native/src/ndec/）：客户端注入了本机服务的地址，就由客户端程序解码、显示，
+  // 这条路只要编码帧变换、不要 WebCodecs
+  const ndec = EMBED && EMBED.ndec && window.SDWC && SDWC.canTransform && SDWC.canTransform() ? EMBED.ndec : null;
+  if (window.SDWC && SDWC.probe) SDWC.probe().then((v) => { wcOk = v; });
+  const canWc = (id) => {
+    try {
+      if ((!wcOk && !ndec) || canH265(id)) return false;
+      if (localStorage.getItem('sd_wc') === '0' || localStorage.getItem('sd_h265') === '0' || sessionStorage.getItem('sd_nowc_' + id)) return false;
+      return true;
+    } catch { return false; }
+  };
+  // 切到后台时断开、等回到前台再连的那台设备
+  let resume = null;
+  function tryResume() {
+    if (!resume || document.hidden || sid || pc) return;
+    if (Date.now() - resume.at > 30 * 60 * 1000) { resume = null; setMsg(''); if (LAUNCH) return leave(); show('home'); return; }
+    // 信令还没连上：等它连上（收到 ok）再来
+    if (!sig || sig.readyState !== 1 || !sigReady) return;
+    const r = resume;
+    resume = null;
+    setMsg('正在重新连接…');
+    request(r.d, r.m);
+  }
+  // 回到前台：连接还在但画面通路已经卡住（后台时探测包发不出去），原地重连一次
+  function onVisible() {
+    if (resume) return tryResume();
+    if (pc && sid && (pc.connectionState === 'disconnected' || pc.connectionState === 'failed')) reconnect('正在恢复连接…', undefined, 'visible');
+  }
+  // kind：为什么重连（只用于记录；retry / relay / peer / h265 / relay-revert 这几种算异常，会整包上报）
+  function reconnect(text, delay, kind) {
+    if (!lastDev || !sid) return;
+    pendingReconnect = { d: lastDev, m: mode, text, delay, kind: kind || 'manual' };
+    close();
+  }
+  // 对方那边结束了会话：连上过的就自动重连（最多连续 3 次）。Windows 上解锁、登录会换到另一个用户会话，
+  // 被控端的工作进程随之重启，一两秒后就又在线了——不该让人对着“对方已断开”手动点重试
+  let peerRetry = 0, peerRetryAt = 0, kicked = false;
+  function peerEnded(endSid) {
+    if (endSid !== sid) return;
+    if (Date.now() - peerRetryAt > 120000) peerRetry = 0;
+    // 对方本机的人在浮窗上点了“断开”：尊重对方，不自动连回去
+    if (connectedAt && lastDev && peerRetry < 3 && !kicked) {
+      peerRetry++;
+      peerRetryAt = Date.now();
+      diagAuto = true;
+      diag('peer-retry', { n: peerRetry });
+      return reconnect('对方的程序重新启动了（比如刚解锁或登录），正在自动重连…', 3000, 'peer');
+    }
+    close('对方已断开', endSid);
+  }
+  const down = new Set();
+
+  // 观看模式：只看不动，键鼠和剪贴板都不发，只保留画质设置
+  const send = (o) => dc && dc.readyState === 'open' && !(VIEW && o.t !== 'cfg' && o.t !== 'disp' && o.t !== 'cstat' && o.t !== 'audio' && o.t !== 'kf') && dc.send(JSON.stringify(o));
+  const setMsg = (t) => {
+    msg.textContent = t || '';
+    msg.hidden = !t;
+  };
+
+  function request(device, m) {
+    if (sid || pc) return;
+    mode = m === 'extend' ? 'office' : m;
+    lastDev = device;
+    forceRelay = !LAN_ONLY && relayPinned(device.id);
+    lossStreak = 0;
+    lossSum = 0;
+    {
+      // 只评估自动改走中继、还没评估过的（这条记录只有自动切换会写，手动开关会把它删掉；以前写下的也算）
+      let why = null;
+      try { why = JSON.parse(localStorage.getItem('sd_relaywhy_' + device.id) || 'null'); } catch {}
+      relayEval = forceRelay && why && !why.judged ? { n: 0, sum: 0, why } : null;
+    }
+    $('#r-relay').classList.toggle('on', forceRelay);
+    $('#r-mode').value = mode;
+    syncModeSeg();
+    wcWant = canWc(device.id);
+    sigSend({ type: 'connect', device: device.id, opts: { ...cfg(), clip2: true, h265: canH265(device.id), h265wc: wcWant, view: !!(PREVIEW || VIEW), extend: EXTEND }, pass: device.pass || (EMBED && EMBED.device === device.id && EMBED.pass) || (LAUNCH && LAUNCH.device === device.id && LAUNCH.pass) || '' });
+  }
+  // 页内预览：只看不操作
+  const PREVIEW = !!(EMBED && EMBED.preview);
+  // 声音：远端系统声音 + 本机麦克风（web/audio.js）；无线副屏默认静音
+  const audio = sdAudio({ video, send, toast, view: VIEW, preview: PREVIEW, extend: EXTEND });
+  // 预览框实际有一千多像素宽，720p 放大后发糊：用 1080p、4M、20 帧（码率仍会按线路自动往下调）
+  const cfg = () => (PREVIEW ? { mode: 'office', fps: 20, kbps: 4000, res: 1080, diag: false } : {
+    mode,
+    fps: EXTEND ? Math.min(+$('#r-fps').value || 60, 60) : +$('#r-fps').value,
+    kbps: EXTEND ? Math.min(+$('#r-quality').value || 10000, 12000) : +$('#r-quality').value,
+    res: +$('#r-res').value,
+    diag: diagging(),
+    // 远程终端：在普通浏览器里请被控端多开一条 term 通道（SuperDesk 自己的窗口另开独立终端窗口，不需要）
+    term: !((EMBED && EMBED.tb) || VIEW) });
+  // 最后一帧缩略图：会话中每 20 秒交一张小图给服务器（只放在服务器内存里），“我的设备”页的预览框默认显示它
+  let thumbTick = 0;
+  function sendThumb() {
+    if (!sid || !video.videoWidth) return;
+    try {
+      // 设备卡片上铺满显示，480 宽太糊：先按 1280 宽、质量 0.75 出，超了再逐级缩小
+      for (const [w, q] of [[1280, 0.75], [960, 0.7], [640, 0.6]]) {
+        const c = document.createElement('canvas');
+        c.width = Math.min(w, video.videoWidth); c.height = Math.round((c.width * video.videoHeight) / video.videoWidth);
+        c.getContext('2d').drawImage(video, 0, 0, c.width, c.height);
+        const data = c.toDataURL('image/jpeg', q);
+        if (data.length < 230 * 1024) { sigSend({ type: 'thumb', sid, data }); break; }
+      }
+    } catch {}
+  }
+  if (PREVIEW) {
+    // 告诉外层页面“我加载出来了”：外层等不到这句话就知道嵌入被系统拦了，会改用独立窗口
+    parent.postMessage({ sd: 'hello' }, '*');
+    // 双击：交给外层页面弹出正式的远控窗口（外层会把这个小预览关掉）
+    document.addEventListener('dblclick', () => parent.postMessage({ sd: 'popout' }, '*'));
+  }
+
+  // Mac 控 Windows / Linux（或反过来）时，默认把 ⌘ 和 Ctrl 互换，常用快捷键就能顺手用
+  let swapMeta = false;
+  const setSwap = (on) => {
+    swapMeta = on;
+    $('#r-swap').classList.toggle('on', on);
+  };
+  const mapKey = (k) => (swapMeta && SWAP[k]) || k;
+
+  function begin(newSid, device) {
+    kicked = false;
+    sid = newSid;
+    idDev = String((device && device.id) || '');
+    $('#r-name').textContent = shownName(device);
+    $('#r-name').title = shownName(device) === device.name ? device.name : shownName(device) + '（设备名：' + device.name + '）';
+    $('#r-display').hidden = true;
+    $('#r-tabs').hidden = true;
+    delete $('#r-display').dataset.cur;
+    delete $('#r-display').dataset.n;
+    thumbTick = 0;
+    setSwap(isMacLocal !== (device.platform === 'darwin'));
+    setMsg('正在连接…');
+    bar.classList.remove('hide');
+    show('remote');
+    // 无线副屏只走内网：不给打洞 / 中继服务器，本机就只会收集内网地址
+    // H.265 外壳模式要用编码帧变换：浏览器只有老接口时得在建连接时声明（见 h265wc.js）
+    const wcLegacy = wcWant && SDWC.legacy();
+    pc = new RTCPeerConnection({ iceServers: LAN_ONLY ? [] : ice, iceTransportPolicy: forceRelay ? 'relay' : 'all', ...(wcLegacy ? { encodedInsertableStreams: true } : {}) });
+    audio.begin(pc);
+    connectedAt = 0;
+    beganAt = Date.now();
+    tele('session', sid);
+    tele('log', 'sess.begin', { device: device.id, mode, relay: forceRelay, via: PREVIEW ? 'preview' : EXTEND ? 'extend' : EMBED ? 'embed' : LAUNCH ? 'launch' : 'page', how: (LAUNCH && LAUNCH.how) || '', view: VIEW || PREVIEW, platform: device.platform, devVer: device.version });
+    diag('begin', { forceRelay, pinnedAt: Number(localStorage.getItem(relayKey(device.id)) || 0), ice: ice.map((x) => x.urls), ua: navigator.userAgent, embed: !!EMBED, dev: device.name, devVer: device.version, mode });
+    {
+      const p = pc;
+      p.oniceconnectionstatechange = () => diag('ice-state', p.iceConnectionState);
+      p.onicegatheringstatechange = () => diag('gather-state', p.iceGatheringState);
+      p.onsignalingstatechange = () => diag('sig-state', p.signalingState);
+      p.onicecandidateerror = (e) => diag('cand-error', { url: e.url, code: e.errorCode, text: e.errorText, addr: e.address, port: e.port });
+    }
+    if (forceRelay) {
+      // 保险：固定走中继却 12 秒都连不上（比如服务器的中继端口没放行），就取消固定、改回自动选择，不能把人卡死在连不上
+      const mine = pc;
+      setTimeout(() => {
+        if (pc === mine && pc.connectionState !== 'connected' && lastDev) {
+          diag('relay-revert', { state: pc.connectionState, ice: pc.iceConnectionState });
+          localStorage.removeItem(relayKey(lastDev.id));
+          toast('服务器中继连不上，已改回自动选择通路', 5000);
+          reconnect('中继连不上，正在改回自动选择通路…', undefined, 'relay-revert');
+        }
+      }, 12000);
+    }
+    // 代理软件虚拟网卡上的假地址（198.18.x / 198.19.x）不发给对方：它只在本机有意义
+    pc.onicecandidate = (e) => {
+      if (e.candidate) diag('lcand', candBrief(e.candidate) + (/ 198\.1[89]\./.test(e.candidate.candidate) ? '  [代理假地址，不发给对方]' : ''));
+      if (!e.candidate || / 198\.1[89]\./.test(e.candidate.candidate)) return;
+      if (LAN_ONLY && !lanCand(e.candidate.candidate)) return;
+      const mine = pc, mySid = sid;
+      const go = () => pc === mine && sigSend({ type: 'signal', sid: mySid, data: { candidate: e.candidate } });
+      // 直连和中继是“谁先通用谁”，定下来就不换。让中继晚 2 秒参加，给直连留出打洞的时间：
+      // 能直连就走直连（不占服务器带宽和中继端口），打不通再由中继兜底，只是多等这 2 秒
+      if (!forceRelay && / typ relay/.test(e.candidate.candidate)) setTimeout(go, RELAY_DELAY);
+      else go();
+    };
+    pc.ontrack = (e) => {
+      // 尽量压低接收端缓冲，降低延迟
+      try { e.receiver.jitterBufferTarget = 0; } catch {}
+      try { e.receiver.playoutDelayHint = 0; } catch {}
+      audio.track(e);
+      if (wcWant && e.track.kind === 'video' && !wcRx) {
+        const dev = lastDev;
+        try {
+          wcRx = SDWC.attach(e.receiver, {
+            video,
+            ndec,
+            send,
+            log: (ev, d) => { tele('log', ev, d); diag(ev, d); },
+            // 外壳模式解不好：本次打开期间对这台设备改回普通 H.264
+            fail: (why) => {
+              tele('snap', 'H.265 硬解退回 H.264：' + why);
+              try { if (dev) sessionStorage.setItem('sd_nowc_' + dev.id, '1'); } catch {}
+              if (lastDev) reconnect('H.265 硬解出了问题，改用 H.264 重新连接…', undefined, 'h265');
+            },
+          });
+        } catch (err) {
+          diag('wc-attach-error', String(err));
+        }
+      } else if (wcLegacy && e.track.kind !== 'video') SDWC.passthrough(e.receiver);
+      if (wcRx && wcRx.active) wcRx.adopt(e.streams[0]);
+      else if (video.srcObject !== e.streams[0]) video.srcObject = e.streams[0];
+      video.play().then(() => audio.playing(), () => {});
+    };
+    pc.ondatachannel = (e) => {
+      if (e.channel.label === 'file') return;   // 文件传输已经搬到独立的窗口，这条通道这里不用
+      if (e.channel.label === 'clip') return clip.attach(e.channel);   // 剪贴板同步（文字、图片、文件清单）
+      if (e.channel.label === 'term') return termPanel.attach(e.channel);
+      dc = e.channel;
+      dc.onopen = () => {
+        setMsg('');
+        send({ t: 'cfg', ...cfg() });
+        audio.open();
+        remoteCursor.ask();
+      };
+      dc.onmessage = (ev) => onHostMsg(JSON.parse(ev.data));
+    };
+    pc.onconnectionstatechange = () => {
+      if (!pc) return;
+      diag('conn-state', pc.connectionState);
+      if (pc.connectionState === 'failed') {
+        // 连上之后中途断的（线路丢包把保活探测丢光了）：自动原地重连，最多连续 3 次，不把人踢回设备列表
+        if (connectedAt && Date.now() - connectedAt > 60000) failRetry = 0;
+        if (connectedAt && failRetry < 3 && lastDev) {
+          failRetry++;
+          diagAuto = true;
+          diag('auto-retry', { n: failRetry, lasted: Math.round((Date.now() - connectedAt) / 1000) });
+          return reconnect(`线路中断，正在自动重连（第 ${failRetry} 次）…`, undefined, 'retry');
+        }
+        close(connectedAt ? '连接中断：线路丢包太严重，多次重连都没能恢复' : LAN_ONLY ? '连不上主电脑：无线副屏只走内网，请确认这台设备和主电脑连的是同一个局域网' : '连接失败：网络无法打通，请检查端口转发 / TURN 设置', undefined, 'failed');
+      }
+      else if (pc.connectionState === 'disconnected') setMsg('网络不稳定，正在恢复…');
+      else if (pc.connectionState === 'connected') {
+        connectedAt = connectedAt || Date.now(); setMsg('');
+        // 无线副屏只走内网：连上后再核对一遍实际走的那条路，对方地址不是内网的就断开（防漏网的地址）
+        if (LAN_ONLY) {
+          const mine = pc;
+          mine.getStats().then((st) => {
+            if (pc !== mine) return;
+            let pair = null;
+            st.forEach((r) => { if (r.type === 'transport' && r.selectedCandidatePairId) pair = st.get(r.selectedCandidatePairId) || pair; });
+            if (!pair) st.forEach((r) => { if (r.type === 'candidate-pair' && r.nominated && r.state === 'succeeded') pair = pair || r; });
+            const rc = pair && st.get(pair.remoteCandidateId), lc = pair && st.get(pair.localCandidateId);
+            const bad = (c) => c && (c.candidateType === 'relay' || c.candidateType === 'srflx' || (c.address && !lanAddr(c.address)));
+            tele('log', 'ext.path', { ok: !(bad(rc) || bad(lc)), l: lc && lc.candidateType, r: rc && rc.candidateType });
+            if (bad(rc) || bad(lc)) close('无线副屏只走内网：这条连接经过了外网，已断开。请让这台设备和主电脑连同一个局域网', undefined, 'not-lan');
+          }).catch(() => {});
+        }
+      }
+    };
+    statTimer = setInterval(stats, 1000);
+    SD.emit('begin', device);
+  }
+
+  async function onSignal(m) {
+    if (!pc || m.sid !== sid) return;
+    const d = m.data;
+    try {
+      // 对方核对验证码 / 访问密码没通过
+      if (d.denied) { diag('denied', d.denied); return close(String(d.denied), undefined, 'denied'); }
+      if (d.sdp) {
+        diag('rsdp', d.sdp.type);
+        // 设备身份：验对方给这份 offer 里证书指纹的签名，公钥和上次钉住的不一样就拦下（identity.js）
+        if (d.sdp.type === 'offer' && window.SDID) {
+          const mySid = sid, idr = await SDID.check(idDev, sid, d.sdp.sdp, d.auth);
+          if (!pc || sid !== mySid) return;
+          diag('ident', idr.state + (idr.fp ? ' ' + idr.fp : ''));
+          // 验签结果常开上报（只有状态和公开的指纹），否则服务器上分不清“已验证”和“未验证”
+          tele('log', 'id.check', { state: idr.state, ok: !!idr.ok, fp: idr.fp || '', device: idDev }, idr.ok ? 'info' : 'warn');
+          if (!idr.ok) return close(idr.msg || '设备身份校验没通过', undefined, 'ident');
+        }
+        // 无线副屏只走内网：对方描述里自带的非内网地址先剔掉（签名只管证书指纹，上面已经按原文验过）
+        await pc.setRemoteDescription(LAN_ONLY ? { type: d.sdp.type, sdp: lanSdp(d.sdp.sdp) } : d.sdp);
+        if (d.sdp.type === 'offer') {
+          audio.beforeAnswer();
+          const ans = await pc.createAnswer();
+          await pc.setLocalDescription({ type: ans.type, sdp: audio.munge(ans.sdp) });
+          // 本控制端的身份签名：被控端凭它查自己的授权名单（identity.js）
+          const mySid2 = sid, myAuth = window.SDID ? await SDID.signAnswer(sid, pc.localDescription.sdp) : null;
+          if (!pc || sid !== mySid2) return;
+          sigSend({ type: 'signal', sid, data: myAuth ? { sdp: pc.localDescription, auth: myAuth } : { sdp: pc.localDescription } });
+        }
+      } else if (d.candidate) {
+        diag('rcand', candBrief(d.candidate));
+        // 无线副屏只走内网：对方的公网地址、中继地址一概不用
+        if (LAN_ONLY && !lanCand(d.candidate.candidate || '')) { diag('rcand-drop', 'not-lan'); return; }
+        // 对方的中继地址同样晚 2 秒再用（理由同上）
+        const mine = pc;
+        if (!forceRelay && / typ relay/.test(d.candidate.candidate || '')) setTimeout(() => pc === mine && pc.addIceCandidate(d.candidate).catch(() => {}), RELAY_DELAY);
+        else await pc.addIceCandidate(d.candidate);
+      }
+    } catch (err) {
+      console.warn('signal', err);
+      diag('signal-error', String(err));
+    }
+  }
+
+  function onHostMsg(m) {
+    if (m.t === 'info') {
+      const sel = $('#r-display');
+      const prev = sel.dataset.cur, prevN = +sel.dataset.n || 0;
+      sel.textContent = '';
+      const label = (d, i) => `${d.dedi ? '虚拟屏' : '屏幕 ' + (i + 1) + (d.primary ? '（主）' : '')} ${d.w}×${d.h}`;
+      m.displays.forEach((d, i) => {
+        const o = new Option(label(d, i), d.id, false, d.id === m.cur);
+        if (d.name) o.title = d.name;
+        sel.add(o);
+      });
+      // 屏幕切换做成标签：主屏 | 屏幕 2 | 虚拟屏 ×  ＋ ，点一下就切（下拉框留着不显示，老代码还在读它的状态）。
+      // 像浏览器的标签页：虚拟屏的标签上有 ×（关掉它），末尾的 ＋ 新建一块虚拟屏（没装驱动时先装，见 vdisplay.js）。
+      // 观看、无线副屏、手机（手机的虚拟屏是自动建的）不给 ＋ / ×
+      sel.hidden = true;
+      const tabs = $('#r-tabs');
+      tabs.textContent = '';
+      const vd = m.vd || {};
+      const vdUi = !VIEW && !EXTEND && !!window.vdFit && !vdFit.phone && !!vd.ok;
+      let closable = false;
+      const closeX = () => {
+        const x = document.createElement('span');
+        x.className = 'x';
+        x.textContent = '×';
+        x.title = '关闭虚拟屏';
+        x.onclick = (e) => { e.stopPropagation(); vdFit.vdClose(); };
+        return x;
+      };
+      // 标签页标题：屏幕名称 + 分辨率（名称是被控端给的显示器型号 / “内建显示器”之类，没有就按序号叫）
+      // 内容包一层 .in：地方不够时标签可以压窄（先缩分辨率、再缩名称），× 照旧露在外面
+      const tabTitle = (b, name, res) => {
+        const box = document.createElement('span');
+        box.className = 'in';
+        box.innerHTML = '<svg class="ic" viewBox="0 0 16 16"><rect x="1.75" y="2.5" width="12.5" height="8.5" rx="1.3"/><path d="M5.5 13.75h5M8 11v2.75"/></svg>';
+        const t = document.createElement('span');
+        t.className = 't';
+        t.textContent = name;
+        box.append(t);
+        if (res) {
+          const r = document.createElement('span');
+          r.className = 'res';
+          r.textContent = res;
+          box.append(r);
+        }
+        b.append(box);
+      };
+      m.displays.forEach((d, i) => {
+        const b = document.createElement('button');
+        b.type = 'button';
+        tabTitle(b, d.dedi ? '虚拟屏' : d.name || (d.primary ? '主屏' : `屏幕 ${i + 1}`), d.w && d.h ? `${d.w}×${d.h}` : '');
+        b.title = label(d, i) + (d.name ? '（' + d.name + '）' : '');
+        if (d.id === m.cur) b.className = 'on';
+        b.onclick = () => { if (d.id !== m.cur) send({ t: 'disp', id: d.id }); };
+        // 对方还接着别的显示器时才能关（没接显示器时虚拟屏就是唯一的屏）
+        if (d.dedi && vdUi && vd.on && vd.phys) { b.append(closeX()); closable = true; }
+        tabs.append(b);
+      });
+      // 虚拟屏开着、却认不出是哪一块（比如它当上了主屏）：单独给一个“虚拟屏 ×”
+      if (vdUi && vd.on && vd.phys && !closable) {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'vd-only';
+        tabTitle(b, '虚拟屏', '');
+        b.title = '虚拟屏开着';
+        b.append(closeX());
+        tabs.append(b);
+      }
+      if (vdUi && !vd.on) {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'add';
+        vdFit.addLook(b);
+        b.onclick = () => vdFit.vdAdd(b);
+        tabs.append(b);
+      }
+      // 只有一块屏也显示标签：标题栏上能看到现在是哪块屏、多大分辨率
+      tabs.hidden = !m.displays.length && !tabs.querySelector('.add, .x');
+      sel.dataset.cur = m.cur;
+      sel.dataset.n = m.displays.length;
+      // 切了屏幕、或对方插拔了显示器：提示一下现在看的是哪块屏
+      const i = m.displays.findIndex((d) => d.id === m.cur);
+      if (prev && i >= 0 && (prev !== m.cur || prevN !== m.displays.length) && m.displays.length > 1) {
+        const d = m.displays[i];
+        toast(`${prevN !== m.displays.length ? `对方现在有 ${m.displays.length} 块屏幕，` : ''}正在显示${label(d, i)}${d.name ? '（' + d.name + '）' : ''}`);
+      }
+      const rr = $('#r-rres');
+      rr.textContent = '';
+      for (const [w, h] of m.modes || []) rr.add(new Option(w + ' × ' + h, w + 'x' + h, false, m.now && m.now[0] === w && m.now[1] === h));
+      // 控制端不再手动改对方的分辨率：这一行不显示（列表照旧填，留给老代码读）
+      $('#r-rres-row').hidden = true;
+      // 远端分辨率（原始/跟随窗口/自定义）和虚拟屏：见 vdisplay.js
+      if (!VIEW && window.vdFit) vdFit.onInfo(m, send);
+      if (EXTEND && Array.isArray(m.displays)) {
+        const dedi = m.displays.find((d) => d.dedi);
+        if (dedi && m.cur !== dedi.id) send({ t: 'disp', id: dedi.id });
+      }
+      // 虚拟屏那边已经用询问框说过的不再弹；太长的（老版本客户端带整段诊断）只留开头
+      if (m.error && window.vdErrShown !== m.error) toast(m.error.length > 140 ? m.error.slice(0, 140) + '…' : m.error, 6000);
+    } else if (m.t === 'notice') {
+      if (m.kick || /在本机断开/.test(m.text || '')) kicked = true;
+      toast(m.text, 4000);   // 被控端的提示（比如正在等对方在本机确认，远程键鼠暂停）
+    } else if (m.t === 'cursor') {
+      remoteCursor.on(m);
+    } else if (m.t === 'cpos' && EXTEND && typeof m.x === 'number') {
+      drawExtPtr(m.x, m.y);
+    } else if (m.t === 'hstat') {
+      // 被控端自己报的发送情况：比浏览器这边的统计可靠（有的内核取不到），也能看出问题出在哪一头
+      hstat = { ...m, at: Date.now() };
+      // 刚改走中继：跳过头 3 份（刚连上数字不稳），再攒 15 份（约 30 秒）和直连时比
+      if (relayEval && lastDev && ++relayEval.n > 3) {
+        relayEval.sum += Number(m.loss) || 0;
+        if (relayEval.n >= 18) {
+          const relayLoss = relayEval.sum / 15, why = relayEval.why, direct = Number(why.avg || why.loss) || 0;
+          relayEval = null;
+          diag('relay-eval', { relayLoss, direct });
+          if (relayLoss >= Math.max(3, direct * 0.7)) {
+            localStorage.removeItem(relayKey(lastDev.id));
+            localStorage.setItem(relayBadKey(lastDev.id), String(Date.now()));
+            toast(`走中继丢包 ${relayLoss.toFixed(0)}%，并不比直连（${direct.toFixed(0)}%）好，已改回直连`, 6000);
+            reconnect('中继并不比直连好，正在改回直连…', undefined, 'relay-back');
+          } else {
+            localStorage.setItem('sd_relaywhy_' + lastDev.id, JSON.stringify({ ...why, judged: true, relayLoss }));
+          }
+        }
+      }
+      // 直连时连续 3 次（约 6 秒）上报丢包 ≥5%：这条点对点通路不行，自动改走中继重连一次
+      // （刚验证过“这台走中继也不见好”的，24 小时内不再自动切）
+      lossStreak = !curRelay && !forceRelay && m.loss >= 5 ? lossStreak + 1 : 0;
+      lossSum = lossStreak ? lossSum + Number(m.loss) : 0;
+      if (lossStreak >= 3 && lastDev && relayUseless(lastDev.id)) lossStreak = lossSum = 0;
+      if (lossStreak >= 3 && lastDev) {
+        localStorage.setItem(relayKey(lastDev.id), String(Date.now()));
+        // 记下切换那一刻直连的状况：切到中继后仍显示在监测卡片上，否则事后无从判断直连到底哪里不行；
+        // avg 是触发切换那 3 份的平均丢包，用来和中继比
+        localStorage.setItem('sd_relaywhy_' + lastDev.id, JSON.stringify({ at: Date.now(), auto: true, avg: lossSum / lossStreak, loss: m.loss, rtt: m.rtt, kbps: m.kbps, fps: m.fps, exit: lastExit, remote: lastRemote }));
+        diag('auto-relay', { loss: m.loss, rtt: m.rtt, kbps: m.kbps, fps: m.fps, exit: lastExit, remote: lastRemote });
+        toast('点对点线路丢包严重，已自动改走服务器中继', 5000);
+        reconnect('点对点线路丢包严重，正在改走服务器中继…', undefined, 'relay');
+      }
+      // 对方采集或编码起不来时，把原因直接显示出来，而不是只有黑屏
+      if (m.err) setMsg('对方的电脑没能产生画面：' + m.err + (m.ver ? '（客户端 ' + m.ver + '）' : ''));
+      else if (msg.textContent.startsWith('对方的电脑没能产生画面')) setMsg('');
+    } else if (m.t === 'clip') {
+      clip.fromRemote(m.s);
+    } else if (['privacy', 'draw', 'pimg', 'sec'].includes(m.t) && window.sdExtras) {
+      window.sdExtras.onHostMsg(m);   // 隐私屏、画笔（annotate.js）
+    } else if (m.t === 'apps' || m.t === 'launched') {
+      apps.on(m);
+    }
+    SD.emit('host', m);   // mobile.js / gamepad.js 关心的消息（如手柄状态 padst）
+  }
+
+  // kind：这次结束属于哪一类（只用于记录）：sig-lost 信令断了、failed 线路打不通、denied 对方拒绝
+  function close(reason, onlySid, kind) {
+    if (onlySid && onlySid !== sid) return;
+    if (!sid && !pc) {
+      // 正等着自动恢复时人点了“断开”：不等了，直接走（以前这一下什么都不做，要等它自己连回来再点一次）
+      if (!reason && resume) { resume = null; tele('log', 'sess.resume-cancel', {}); }
+      // 在远控画面上但已经没有会话（自动恢复 / 换通路重连被服务器拒绝了）：回设备列表，别把人困在这里。
+      // 还在等回前台自动恢复的不算（resume 还在）
+      if (!EMBED && !resume && !$('#v-remote').hidden) {
+        if (LAUNCH) {
+          // 控制台启动的：发起过连接、或者是人点的“断开”，就回控制台；还没连上服务器（没发起过）就留在这里等它重连
+          if (launchTried || !reason) leave(reason); else setMsg('连不上服务器，正在重试…');
+          return;
+        }
+        setMsg(''); show('home'); if (reason) toast(reason, 4000);
+      }
+      return;
+    }
+    diag('close', { reason: reason || '', reconnect: pendingReconnect ? pendingReconnect.text : '', state: pc && pc.connectionState, ice: pc && pc.iceConnectionState, byPeer: !!onlySid });
+    {
+      // 会话结束的摘要；非正常结束（不是人点的断开、不是切后台、不是对方本机点的断开）整包上报
+      const bg = !pendingReconnect && bgCaused() && !!connectedAt && !!lastDev && !kicked;
+      const why = pendingReconnect ? pendingReconnect.kind : !reason ? 'user' : kicked ? 'kicked' : bg ? 'bg' : kind || (onlySid ? 'peer-end' : 'closed');
+      tele('log', 'sess.end', { why, reason: reason || '', byPeer: !!onlySid, reconnect: !!pendingReconnect, connected: !!connectedAt, dur: beganAt ? Math.round((Date.now() - beganAt) / 1000) : 0, relay: curRelay, state: pc && pc.connectionState, device: lastDev && lastDev.id });
+      if (['retry', 'relay', 'peer', 'h265', 'relay-revert', 'peer-end', 'sig-lost', 'failed', 'closed'].includes(why)) tele('incident', 'sess.' + why, { msg: reason || (pendingReconnect && pendingReconnect.text) || why, device: lastDev && lastDev.id });
+      tele('session', null);
+    }
+    sendThumb();
+    if (sid) sigSend({ type: 'end', sid });
+    clearInterval(statTimer);
+    if (extPtr) extPtr.hidden = true;
+    audio.close();
+    if (dc) dc.close();
+    termPanel.detach();
+    if (pc) pc.close();
+    if (wcRx) wcRx.close();
+    pc = dc = sid = last = hstat = lastDecoded = wcRx = null;
+    if (window.vdFit) vdFit.detach();
+    $('#hudw').hidden = true;
+    down.clear();
+    video.srcObject = null;
+    remoteCursor.reset();
+    if (window.sdExtras) window.sdExtras.reset();
+    SD.emit('close');
+    if (document.pointerLockElement) document.exitPointerLock();
+    if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+    if (!pendingReconnect) failRetry = 0;
+    // 手机切到后台时浏览器会掐掉连接：连上过的就留在远控画面，回到前台自动重连（见 tryResume），不退回设备列表
+    if (!pendingReconnect && bgCaused() && connectedAt && lastDev && !kicked) {
+      resume = { d: lastDev, m: mode, at: Date.now() };
+      show('remote');
+      // 人就在这个页面上（刚回前台几秒内断的，或网络自己闪断）就别说“回来后”
+      setMsg(document.hidden ? '切到后台时连接断开了，回来后自动重连…' : '连接断开了，正在自动重连…');
+      return;
+    }
+    if (pendingReconnect) {
+      // 换通路重连：不回到设备列表，原地重新发起
+      const p = pendingReconnect;
+      pendingReconnect = null;
+      show('remote');
+      setMsg(p.text || '正在重新连接…');
+      setTimeout(() => request(p.d, p.m), p.delay || 700);
+      return;
+    }
+    if (EMBED) return embedMsg(reason || '已断开', true);
+    if (LAUNCH) return leave(reason);
+    if (!$('#v-remote').hidden) show('home');
+    if (reason) toast(reason, 4000);
+  }
+
+  async function stats() {
+    if (!pc) return;
+    const rep = await pc.getStats();
+    let fps = 0, bytes = 0, rtt = null, relay = false, w = 0, h = 0, decoded = null, extra = {}, exit = '', chan = null, hwDec;
+    // 当前实际在用的那条通路：以传输层选中的为准。不能要求它的状态是“通”——线路抖动时状态会暂时变成“探测中”，
+    // 以前那样写会在中继线路丢包时把“中继”误显示成“直连”
+    let selId = null;
+    rep.forEach((r) => { if (r.type === 'transport' && r.selectedCandidatePairId) selId = r.selectedCandidatePairId; });
+    rep.forEach((r) => {
+      if (r.type === 'inbound-rtp' && r.kind === 'video') {
+        fps = r.framesPerSecond || 0;
+        decoded = r.framesDecoded;
+        extra = { lost: r.packetsLost, nack: r.nackCount, pli: r.pliCount, keys: r.keyFramesDecoded, fec: r.fecPacketsReceived, fecFix: r.fecPacketsReceived == null ? undefined : r.fecPacketsReceived - (r.fecPacketsDiscarded || 0), jb: r.jitterBufferEmittedCount ? Math.round((r.jitterBufferDelay / r.jitterBufferEmittedCount) * 1000) : undefined, freeze: r.freezeCount, codec: ((rep.get(r.codecId) || {}).mimeType || '').replace('video/', '') };
+        bytes = r.bytesReceived;
+        w = r.frameWidth; h = r.frameHeight;
+        // 浏览器是不是用显卡解码（Chromium 内核才有这一项）
+        if (typeof r.powerEfficientDecoder === 'boolean') hwDec = r.powerEfficientDecoder;
+      } else if (r.type === 'candidate-pair' && (selId ? r.id === selId : r.nominated)) {
+        rtt = r.currentRoundTripTime;
+        const lc = rep.get(r.localCandidateId), rc = rep.get(r.remoteCandidateId);
+        relay = (lc && lc.candidateType === 'relay') || (rc && rc.candidateType === 'relay') || viaOurRelay(rc);
+        // 本端被对方看到的出口地址：正常应该是自己宽带的公网地址；如果是个陌生地址，说明流量被代理绕走了
+        exit = (lc && (lc.address || lc.ip)) || '';
+        // 连接信息面板用：走的是 UDP 还是 TCP，两端的地址
+        chan = { proto: (lc && (lc.relayProtocol || lc.protocol)) || 'udp', local: exit, remote: (rc && (rc.address || rc.ip)) || '' };
+        if (!relay) { lastExit = `${exit || '?'}（${(lc && lc.candidateType) || '?'}）`; lastRemote = `${(rc && (rc.address || rc.ip)) || '?'}（${(rc && rc.candidateType) || '?'}）`; }
+      }
+    });
+    // H.265 外壳模式：画面是自己解的，浏览器的 H.264 解码器一帧都没解，解码数、分辨率、编码格式以自己的为准
+    if (wcRx && wcRx.active) {
+      const s = wcRx.stats();
+      decoded = s.decoded;
+      w = s.w; h = s.h;
+      hwDec = true;
+      extra = { ...extra, codec: 'H265', wc: s.native ? 2 : 1, ndMs: s.decMs, keys: s.keys, wcGaps: s.gaps, wcErr: s.errors, wcDrop: s.dropped };
+    }
+    // 用 H.265 收了不少数据却一帧都解不出来（个别显卡驱动 / 浏览器声明能解其实不行）：本次打开期间对这台设备改用 H.264 重连
+    if (extra.codec === 'H265' && !extra.wc && !decoded && bytes > 1000000 && ++h265Stuck >= 10 && lastDev) {
+      h265Stuck = 0;
+      try { sessionStorage.setItem('sd_noh265_' + lastDev.id, '1'); } catch {}
+      diag('h265-fallback', { bytes });
+      return reconnect('H.265 画面解不出来，改用 H.264 重新连接…', undefined, 'h265');
+    }
+    // 实际解出来的帧率按“解码帧数的增量”算：有的内核不提供现成的每秒帧数
+    if (decoded != null) {
+      if (lastDecoded != null) fps = decoded - lastDecoded;
+      lastDecoded = decoded;
+    }
+    // 把这边实际解出的情况回报给被控端（写进它的日志，排查“有数据但画面不动”用）
+    statTick = (statTick + 1) % 2;
+    if (statTick === 0) send({ t: 'cstat', fps, w, h, ...extra });
+    // 连上 3 秒后交第一张缩略图，之后每 20 秒一张
+    if (decoded && (++thumbTick === 3 || thumbTick % 20 === 0)) sendThumb();
+    // 每 2 秒一条线路数据：没开诊断时只进本机的环形缓冲（不带逐条通路的明细），开了诊断照旧带明细实时上报
+    if (statTick === 0) {
+      const pairs = [];
+      if (diagging()) rep.forEach((r) => {
+        if (r.type !== 'candidate-pair') return;
+        const lc = rep.get(r.localCandidateId) || {}, rc = rep.get(r.remoteCandidateId) || {};
+        pairs.push({
+          l: `${lc.candidateType}${lc.relayProtocol ? '/' + lc.relayProtocol : ''} ${lc.address || lc.ip || '?'}:${lc.port}`, r: `${rc.candidateType} ${rc.address || rc.ip || '?'}:${rc.port}`,
+          st: r.state, nom: !!r.nominated, tx: r.requestsSent, rx: r.responsesReceived, reqIn: r.requestsReceived, resOut: r.responsesSent, rtt: r.currentRoundTripTime == null ? null : Math.round(r.currentRoundTripTime * 1000), out: r.bytesSent, in: r.bytesReceived,
+        });
+      });
+      const h2 = hstat && Date.now() - hstat.at < 6000 ? hstat : null;
+      diag('stat', {
+        conn: pc.connectionState, ice: pc.iceConnectionState, relay, forceRelay, fps, w, h, bytes, rtt: rtt == null ? null : Math.round(rtt * 1000), ...extra,
+        host: h2 && { fps: h2.fps, kbps: h2.kbps, target: h2.target, loss: h2.loss, rtt: h2.rtt, encMs: h2.encMs, err: h2.err || undefined },
+        pairs: diagging() ? pairs.slice(0, 24) : undefined,
+      });
+    }
+    const mbps = last ? ((bytes - last) * 8) / 1e6 : 0;
+    last = bytes;
+    const path = relay ? '中继' : '直连';
+    const hs = hstat && Date.now() - hstat.at < 6000 ? hstat : null;
+    // 连接信息面板：顶上一行网络延时，下面分三段（画面 / 连接 / 编码），只列看得懂、用得上的。
+    // 被控端上报的数据优先（发送码率、丢包、往返、编码耗时），浏览器这边补收到的帧率、解码方式、通道
+    const r = hs && hs.rtt ? hs.rtt : rtt == null ? null : Math.round(rtt * 1000);
+    const lvl = (v, warn, bad) => (v == null ? '' : v > bad ? 'bad' : v > warn ? 'warn' : 'ok');
+    const bw = (kbps) => (kbps >= 1000 ? (kbps / 1000).toFixed(1) + ' Mbps' : Math.round(kbps) + ' Kbps');
+    const loss = hs ? hs.loss : null;
+    const pic = [
+      ['帧率', `${Math.round(fps || (hs ? hs.fps : 0))} fps`],
+      ['带宽占用', bw(hs ? hs.kbps : mbps * 1000)],
+      ['丢包率', loss == null ? '-' : Number(loss).toFixed(1) + '%', lvl(Number(loss), 2, 8)],
+      ['分辨率', `${w || '-'}×${h || '-'}`],
+    ];
+    if (hs) pic.push(['编码耗时', `${hs.encMs} ms`, hs.fps > 5 ? lvl(hs.encMs, 40, 80) : '']);
+    const plat = { win32: 'Windows', darwin: 'macOS', linux: 'Linux' };
+    const link = [
+      // 走的是 IPv6（对端地址带冒号）：标出来，方便看 IPv6 打洞有没有起作用
+      ['通道', `${(chan ? chan.proto : 'udp').toUpperCase()} ${path}${chan && !relay && /:.*:/.test(chan.remote || '') ? '（IPv6）' : ''}${forceRelay ? '（已固定）' : ''}`, relay ? 'warn' : ''],
+    ];
+    if (chan && chan.local) link.push(['本端地址', chan.local]);
+    if (chan && chan.remote) link.push(['对端地址', chan.remote]);
+    if (hs && hs.ver) link.push(['对方版本', hs.ver]);
+    const os = lastDev && (lastDev.os || plat[lastDev.platform]);
+    if (os) link.push(['对方系统', os]);
+    const codec = [];
+    if (hs) {
+      codec.push(['编解码器', `${hs.hw ? '硬编' : '软编'}${hwDec == null ? '' : hwDec ? '/硬解' : '/软解'}`]);
+      if (hs.codec) codec.push(['编码格式', hs.codec + (hs.fpsCap && hs.fpsCap < +$('#r-fps').value ? `（限 ${hs.fpsCap} 帧）` : '')]);
+      if (hs.fec) codec.push(['纠错', `${hs.fec}%${extra.fecFix ? `，补回 ${extra.fecFix} 包` : ''}`]);
+    } else if (extra.codec) codec.push(['编码格式', extra.codec.replace(/^H26/, 'H.26')]);
+    curRelay = relay;
+    // 各环节耗时这类排障细节不再占面板：放到“编码格式”那一行的悬停提示里
+    const pipeTip = hs && hs.pipe ? hs.pipe : '';
+    hudNote = '';
+    // 走了中继（且不是被固定的）：把直连都试了哪些地址、各是什么结果列出来，方便判断为什么没打通
+    if (relay && !forceRelay) {
+      const T = { host: '本地', srflx: '公网', prflx: '探测到', relay: '中继' };
+      const ST = { succeeded: '通', failed: '不通', 'in-progress': '探测中', waiting: '等待', frozen: '未试' };
+      const count = (kind) => { const c = {}; rep.forEach((x) => { if (x.type === kind) c[x.candidateType] = (c[x.candidateType] || 0) + 1; }); return Object.entries(c).map(([k, n]) => `${T[k] || k}×${n}`).join(' ') || '无'; };
+      const tries = [];
+      rep.forEach((x) => {
+        if (x.type !== 'candidate-pair') return;
+        const lc = rep.get(x.localCandidateId), rc = rep.get(x.remoteCandidateId);
+        if (!lc || !rc || lc.candidateType === 'relay' || rc.candidateType === 'relay') return;
+        tries.push(`${T[lc.candidateType] || lc.candidateType}→${T[rc.candidateType] || rc.candidateType} ${rc.address || rc.ip || ''}：${ST[x.state] || x.state}`);
+      });
+      hudNote = `直连没打通。本端地址：${count('local-candidate')}；对端地址：${count('remote-candidate')}\n` + (tries.length ? tries.slice(0, 8).join('\n') : '没有可尝试的直连组合');
+    }
+    // 这台设备是因为直连丢包才改走中继的：把当时直连的数据列出来
+    if (lastDev && forceRelay) {
+      try {
+        const y = JSON.parse(localStorage.getItem('sd_relaywhy_' + lastDev.id) || 'null');
+        if (y) hudNote = `改走中继的原因（${new Date(y.at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })} 直连时）：丢包 ${y.loss}%，往返 ${y.rtt} ms，码率 ${(y.kbps / 1000).toFixed(1)} M，本端 ${y.exit || '?'}，对端 ${y.remote || '?'}`;
+      } catch {}
+    }
+    const hud = $('#hud');
+    const head = document.createElement('div');
+    head.className = 'head';
+    head.innerHTML = '<svg width="16" height="13" viewBox="0 0 20 16"><rect x="0" y="11" width="3.5" height="5" rx="1"/><rect x="5.5" y="7.5" width="3.5" height="8.5" rx="1"/><rect x="11" y="4" width="3.5" height="12" rx="1"/><rect x="16.5" y="0" width="3.5" height="16" rx="1"/></svg>';
+    const ht = document.createElement('b');
+    ht.textContent = `网络延时：${r == null ? '-' : r + ' ms'}`;
+    head.append(ht);
+    const sec = (list) => {
+      const g = document.createElement('div');
+      g.className = 'sec';
+      for (const [k, v, c] of list) {
+        const d = document.createElement('div'), a = document.createElement('span'), b2 = document.createElement('span');
+        a.textContent = k; b2.textContent = v; if (c) b2.className = c;
+        if (k === '编码格式' && pipeTip) d.title = pipeTip;
+        d.append(a, b2); g.append(d);
+      }
+      return g;
+    };
+    hud.replaceChildren(head, ...[pic, link, codec].filter((x) => x.length).map(sec));
+    if (hudNote) { const n = document.createElement('div'); n.className = 'note'; n.textContent = hudNote; hud.append(n); }
+    {
+      // 诊断模式开关：卡片每秒重画，所以用“按下”而不是“点击”来响应
+      const t = document.createElement('div'), a = document.createElement('span'), b3 = document.createElement('span');
+      t.className = 'diag';
+      t.title = '打开后，这次连接的地址、打洞结果、状态变化和线路数据会实时上报到你自己的服务器，用来排查连接问题';
+      a.textContent = '诊断上报'; b3.textContent = diagOn ? '已开启 ●' : '关（点此开启）'; if (diagOn) b3.className = 'ok';
+      t.append(a, b3);
+      t.onpointerdown = (e) => {
+        e.preventDefault(); e.stopPropagation();
+        diagOn = !diagOn;
+        localStorage.setItem('sd_diag', diagOn ? '1' : '0');
+        send({ t: 'cfg', ...cfg() });
+        diag('diag-on', { conn: pc && pc.connectionState });
+        toast(diagOn ? '诊断模式已开启：连接信息会实时上报到服务器' : '诊断模式已关闭', 3000);
+      };
+      hud.append(t);
+    }
+    // 右上角的信号图标：按丢包和往返时间分四档；走中继时旁边标一个“中继”
+    {
+      const loss = hs ? hs.loss : null, r = hs && hs.rtt ? hs.rtt : rtt == null ? null : Math.round(rtt * 1000);
+      const lv = loss == null && r == null ? 0 : (loss || 0) < 1 && (r || 0) < 80 ? 4 : (loss || 0) < 3 && (r || 0) < 150 ? 3 : (loss || 0) < 8 && (r || 0) < 300 ? 2 : 1;
+      $('#hud-ico').dataset.l = lv;
+      const tag = (relay ? '中继 ' : '直连 ') + (r == null ? '' : r + 'ms');
+      $('#hud-tag').textContent = tag; $('#hud-tag').className = relay ? 'relay' : '';
+      // 窗口标题也带上连接状态（Windows 上显示在系统标题栏里；macOS 的标题栏由本页自己画，不显示这行字）
+      if (EMBED && lastDev) { const t = shownName(lastDev) + ' · ' + tag.trim(); if (document.title !== t) document.title = t; }
+      $('#hudw').hidden = false;
+    }
+  }
+
+  // ---------- 坐标换算 ----------
+  function norm(cx, cy) {
+    // 手机上画面可能被转了 90°（方向按钮）：先换到画面自己的坐标里（没转时原样）
+    const R = window.sdRot;
+    if (R && R.on) ({ x: cx, y: cy } = R.pt(cx, cy));
+    const r = R ? R.rect(video) : video.getBoundingClientRect();
+    const vw = video.videoWidth, vh = video.videoHeight;
+    if (!vw || !vh) return null;
+    const s = Math.min(r.width / vw, r.height / vh);
+    const w = vw * s, h = vh * s;
+    const x = (cx - r.left - (r.width - w) / 2) / w;
+    const y = (cy - r.top - (r.height - h) / 2) / h;
+    return { x: Math.min(1, Math.max(0, x)), y: Math.min(1, Math.max(0, y)) };
+  }
+
+  // ---------- 鼠标 ----------
+  let pendAbs = null, pendDx = 0, pendDy = 0, raf = 0;
+  function flush() {
+    raf = 0;
+    if (pendDx || pendDy) send({ t: 'r', dx: pendDx, dy: pendDy });
+    else if (pendAbs) send({ t: 'm', ...pendAbs });
+    pendAbs = null; pendDx = pendDy = 0;
+  }
+  const queue = () => raf || (raf = requestAnimationFrame(flush));
+  const locked = () => document.pointerLockElement === video;
+
+  // ---------- 鼠标指针：由本机来画 ----------
+  // 以前远端的指针是画在视频里传过来的：你一动鼠标，要等这一帧走完 采集 → 编码 → 网络 → 解码 才看到它动，
+  // 所以总觉得指针“拖着走”。现在让被控端只把“指针长什么样”发过来，把本机的鼠标指针换成那个形状：
+  // 指针由本机系统直接画，一动就跟，和画面延迟无关。视频里不再带指针。
+  // 被控端不支持（老版本、Mac）时它不会回应，一切照旧。锁定鼠标（游戏视角）时本机指针是隐藏的，改回让视频带指针。
+  const remoteCursor = (() => {
+    const shapes = new Map();   // 编号 -> { w, h, hx, hy, sw, img }
+    const built = new Map();    // 编号@显示尺寸@屏幕倍率 -> 写好的 cursor 样式
+    let cur = null, hidden = false, active = false;
+    const want = () => !PREVIEW && !locked();
+    function ask() { send({ t: 'cur', on: want() }); if (!want()) { active = false; video.style.cursor = ''; } }
+    function reset() { shapes.clear(); built.clear(); cur = null; hidden = false; active = false; fallback = false; video.style.cursor = ''; }
+    let fallback = false;   // 被控端取不到指针形状（比如停在锁屏界面）：用本机默认箭头
+    function apply() {
+      if (!active || locked() || fallback) { video.style.cursor = ''; return; }
+      if (hidden) { video.style.cursor = 'none'; return; }
+      const sh = shapes.get(cur);
+      if (!sh || !video.videoWidth) return;
+      // 远端指针是按它屏幕的真实像素画的；我们看到的是缩放后的画面，指针也按同样的比例缩放
+      const r = video.getBoundingClientRect();
+      const shown = Math.min(r.width / video.videoWidth, r.height / video.videoHeight) * video.videoWidth;
+      const k = shown / (sh.sw || video.videoWidth);
+      // 浏览器不接受太大的指针图（超过 128 会被直接忽略）
+      const cw = Math.max(8, Math.min(128, Math.round(sh.w * k))), ch = Math.max(8, Math.min(128, Math.round(sh.h * k)));
+      const dpr = Math.min(3, Math.max(1, Math.round(window.devicePixelRatio || 1)));
+      const key = cur + '@' + cw + 'x' + ch + '@' + dpr;
+      let css = built.get(key);
+      if (!css) {
+        const draw = (mul) => {
+          const c = document.createElement('canvas');
+          c.width = cw * mul; c.height = ch * mul;
+          const g = c.getContext('2d');
+          g.imageSmoothingQuality = 'high';
+          g.drawImage(sh.img, 0, 0, c.width, c.height);
+          return c.toDataURL('image/png');
+        };
+        const hx = Math.min(cw - 1, Math.round(sh.hx * cw / sh.w)), hy = Math.min(ch - 1, Math.round(sh.hy * ch / sh.h));
+        // 两种写法：先是所有浏览器都认的普通写法，再是高分屏上更清晰的写法（不认的浏览器会忽略后一条，保留前一条）
+        css = [`url(${draw(1)}) ${hx} ${hy}, default`];
+        if (dpr > 1) css.push(`-webkit-image-set(url(${draw(dpr)}) ${dpr}x) ${hx} ${hy}, default`);
+        if (built.size > 200) built.clear();
+        built.set(key, css);
+      }
+      for (const c of css) video.style.cursor = c;
+    }
+    function on(m) {
+      active = true;
+      fallback = !!m.def;
+      if (m.def) { hidden = false; tele('log', 'cursor.fallback', {}); return apply(); }
+      if (m.hide) { hidden = true; return apply(); }
+      hidden = false;
+      if (m.rgba) {
+        try {
+          const bin = atob(m.rgba), px = new Uint8ClampedArray(bin.length);
+          for (let i = 0; i < bin.length; i++) px[i] = bin.charCodeAt(i);
+          const img = document.createElement('canvas');
+          img.width = m.w; img.height = m.h;
+          img.getContext('2d').putImageData(new ImageData(px, m.w, m.h), 0, 0);
+          if (shapes.size > 100) shapes.clear();
+          shapes.set(m.id, { w: m.w, h: m.h, hx: m.hx, hy: m.hy, sw: m.sw, img });
+        } catch (e) { return; }
+      }
+      // 只给了编号而本机没存过这个形状（不该发生）：保持现在的样子
+      if (!shapes.has(m.id)) return;
+      cur = m.id;
+      apply();
+    }
+    // 窗口大小、全屏、画面分辨率变了，指针要跟着重新缩放；锁定 / 解锁鼠标时通知被控端换画法
+    window.addEventListener('resize', apply);
+    video.addEventListener('resize', apply);
+    document.addEventListener('fullscreenchange', apply);
+    document.addEventListener('pointerlockchange', ask);
+    // 手机上没有本机鼠标指针：mobile.js 用当前形状自己画
+    const current = () => (active && !fallback ? { sh: shapes.get(cur) || null, hidden } : null);
+    return { ask, on, reset, current, apply };
+  })();
+
+  // 无线副屏：主电脑的鼠标滑到副屏上时，在桌面浏览器里也把宿主指针画出来
+  const extPtr = $('#ext-ptr');
+  const FALLBACK_PTR = 'data:image/svg+xml;utf8,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><path d="M4 2l14 10-6.2 1.2L15 20l-2.4 1-3.2-6.8L4 18z" fill="#fff" stroke="#111" stroke-width="1.5" stroke-linejoin="round"/></svg>');
+  function drawExtPtr(nx, ny) {
+    if (!EXTEND || !extPtr || !video.videoWidth || document.documentElement.classList.contains('mobile')) return;
+    const r = video.getBoundingClientRect();
+    const s = Math.min(r.width / video.videoWidth, r.height / video.videoHeight);
+    const vw = video.videoWidth * s, vh = video.videoHeight * s;
+    const vx = r.left + (r.width - vw) / 2, vy = r.top + (r.height - vh) / 2;
+    const c = remoteCursor.current();
+    if (c && c.hidden) { extPtr.hidden = true; return; }
+    let w = 22, h = 22, hx = 4, hy = 2, src = FALLBACK_PTR;
+    if (c && c.sh) {
+      const k = vw / (c.sh.sw || video.videoWidth);
+      w = Math.max(8, Math.min(64, Math.round(c.sh.w * k)));
+      h = Math.max(8, Math.min(64, Math.round(c.sh.h * k)));
+      hx = Math.round(c.sh.hx * w / c.sh.w);
+      hy = Math.round(c.sh.hy * h / c.sh.h);
+      src = c.sh.img.toDataURL('image/png');
+    }
+    if (extPtr.dataset.src !== src) { extPtr.src = src; extPtr.dataset.src = src; }
+    extPtr.style.width = w + 'px';
+    extPtr.style.height = h + 'px';
+    extPtr.style.transform = `translate3d(${(vx + nx * vw - hx).toFixed(1)}px, ${(vy + ny * vh - hy).toFixed(1)}px, 0)`;
+    extPtr.hidden = false;
+  }
+  if (EXTEND) {
+    document.addEventListener('pointerdown', tryFullscreen, { once: true, capture: true });
+  }
+
+  video.addEventListener('mousemove', (e) => {
+    if (extPtr && !extPtr.hidden) extPtr.hidden = true;
+    if (locked()) { pendDx += e.movementX; pendDy += e.movementY; }
+    else pendAbs = norm(e.clientX, e.clientY);
+    queue();
+  });
+  video.addEventListener('mousedown', (e) => {
+    e.preventDefault();
+    if (!locked()) { const p = norm(e.clientX, e.clientY); if (p) send({ t: 'm', ...p }); }
+    send({ t: 'd', b: e.button });
+  });
+  window.addEventListener('mouseup', (e) => sid && send({ t: 'u', b: e.button }));
+  video.addEventListener('contextmenu', (e) => e.preventDefault());
+  video.addEventListener('wheel', (e) => {
+    e.preventDefault();
+    const k = e.deltaMode === 1 ? 40 : 1;
+    send({ t: 'w', dx: e.deltaX * k, dy: e.deltaY * k });
+  }, { passive: false });
+
+  // ---------- 触摸：手机 / 平板上的触控手势、缩放、指针都在 mobile.js 里 ----------
+
+  // ---------- 键盘 ----------
+  const active = () => sid && !$('#v-remote').hidden;
+  const inTerm = (e) => e.target && e.target.closest && e.target.closest('#term-panel');
+  window.addEventListener('keydown', (e) => {
+    if (!active() || e.target.id === 'soft-kb' || inTerm(e)) return;
+    const raw = keyName(e.code);
+    if (!raw) return;
+    e.preventDefault();
+    const k = mapKey(raw);
+    // 粘贴快捷键：先让剪贴板模块把本机剪贴板追平到远端（要传文件时等传完），再把按键发过去
+    if (raw === 'v' && (e.ctrlKey || e.metaKey) && !e.altKey && !e.repeat) {
+      const p = clip.beforePaste();
+      if (p) {
+        const mod = mapKey(e.metaKey ? 'meta' : 'control');
+        p.finally(() => { if (down.has(mod)) { send({ t: 'k', k, d: 1 }); send({ t: 'k', k, d: 0 }); } else send({ t: 'c', keys: [mod, k] }); });
+        return;
+      }
+    }
+    // Mac 浏览器在按住 ⌘ 时不发普通键的 keyup，远端会卡键，所以这种情况直接发一次“按下+松开”
+    if (isMacLocal && e.metaKey && !MODS.has(raw)) {
+      send({ t: 'k', k, d: 1 });
+      send({ t: 'k', k, d: 0 });
+      return;
+    }
+    if (e.repeat) return; // 按住不放时由远端系统自己连发
+    down.add(k);
+    send({ t: 'k', k, d: 1 });
+  });
+  window.addEventListener('keyup', (e) => {
+    if (!active() || e.target.id === 'soft-kb' || inTerm(e)) return;
+    const raw = keyName(e.code);
+    if (!raw) return;
+    const k = mapKey(raw);
+    e.preventDefault();
+    down.delete(k);
+    send({ t: 'k', k, d: 0 });
+  });
+  const releaseAll = () => { down.forEach((k) => send({ t: 'k', k, d: 0 })); down.clear(); };
+  window.addEventListener('blur', releaseAll);
+
+  // 手机软键盘：见 mobile.js（输入法组字、功能键条）
+  $('#r-kb').onclick = () => $('#soft-kb').focus();
+
+  // ---------- 工具栏 ----------
+  $('#bar-handle').onclick = () => bar.classList.toggle('hide');   // 只在全屏时看得见
+  // 标题栏上“画面设置”按钮显示当前的选择（办公 · 高清 10M · 60 帧 · 最高 2K）
+  // 画质整体拉满（码率、帧率、分辨率三项都在最高档：原画 + 最高帧率 + 原生分辨率）时，
+  // 按钮上画质那一段换成暗金色并带流光（样式见 style.css 的 q-max）；刚拉满的那一下再划过一道光
+  const Q_KEYS = ['#r-quality', '#r-fps', '#r-res'];
+  // 每项的“最高档”：数值最大的那个；分辨率的 0 是原生分辨率，算最高
+  const atTop = (id) => {
+    const e = $(id), rank = (o) => (id === '#r-res' && +o.value === 0 ? Infinity : +o.value);
+    const opts = [...e.options];
+    return opts.length > 0 && e.selectedIndex >= 0 && rank(e.options[e.selectedIndex]) === Math.max(...opts.map(rank));
+  };
+  let qMax = null;
+  function syncModeSeg() {
+    const v = $('#r-mode').value;
+    document.querySelectorAll('#r-mode-seg input').forEach((r) => { r.checked = r.value === v; });
+  }
+  const setSummary = () => {
+    const txt = (id) => { const e = $(id); return e.options[e.selectedIndex] ? e.options[e.selectedIndex].textContent : ''; };
+    const btn = $('#r-set');
+    const max = Q_KEYS.every(atTop);
+    const sum = $('#r-set-sum');
+    const q = Q_KEYS.map(txt).filter(Boolean).join(' · ') || '画质';
+    sum.textContent = '';
+    if (max) { const s = document.createElement('span'); s.className = 'q-gem'; s.textContent = q; sum.append(s); }
+    else sum.textContent = q;
+    syncModeSeg();
+    btn.classList.toggle('q-max', max);
+    Q_KEYS.forEach((id) => $(id).classList.toggle('q-max', max));
+    if (max && qMax === false) {
+      btn.classList.remove('q-flash');
+      void btn.offsetWidth;   // 重新触发动画
+      btn.classList.add('q-flash');
+      setTimeout(() => btn.classList.remove('q-flash'), 1200);
+    }
+    qMax = max;
+  };
+  const pushCfg = () => { setSummary(); send({ t: 'cfg', ...cfg() }); };
+  $('#r-set').onclick = (e) => { e.stopPropagation(); $('#r-pop').hidden = true; $('#r-clip-pop').hidden = true; $('#r-set-pop').hidden = !$('#r-set-pop').hidden; };
+  $('#r-set-pop').onclick = (e) => e.stopPropagation();
+  document.addEventListener('click', () => { $('#r-set-pop').hidden = true; });
+  setTimeout(setSummary, 0);
+  $('#r-mode').onchange = (e) => { mode = e.target.value; pushCfg(); };
+  // 模式的两段开关：点了就改下拉框并当作它变了
+  document.querySelectorAll('#r-mode-seg input').forEach((r) => {
+    r.onchange = () => {
+      if (!r.checked || $('#r-mode').value === r.value) return;
+      $('#r-mode').value = r.value;
+      $('#r-mode').dispatchEvent(new Event('change'));
+    };
+  });
+  // 画面在本机怎么摆：适应窗口（默认）/ 原始大小，记在本机。只改本机显示，坐标换算按画面实际的外框算，照样准
+  {
+    let one = false;
+    try { one = localStorage.getItem('sd_scale') === '1'; } catch {}
+    const html = document.documentElement.classList;
+    const apply = () => {
+      const on = one && !html.contains('mobile') && !EXTEND;
+      $('#stage').classList.toggle('scale-1', on);
+      const b = $('#r-scale');
+      b.classList.toggle('on', on);
+      b.title = on ? '原始大小：画面一个像素对一个像素，放不下才缩小（点一下改成适应窗口）' : '适应窗口：画面等比缩放铺满窗口，对方分辨率低时放大显示（点一下改成原始大小）';
+      // 原始大小按物理像素算：高分屏上 1 个 CSS 像素是好几个物理像素
+      const dpr = window.devicePixelRatio || 1;
+      video.style.width = on && video.videoWidth ? video.videoWidth / dpr + 'px' : '';
+      video.style.height = on && video.videoHeight ? video.videoHeight / dpr + 'px' : '';
+    };
+    $('#r-scale').onclick = () => {
+      one = !one;
+      try { localStorage.setItem('sd_scale', one ? '1' : '0'); } catch {}
+      apply();
+      toast(one ? '原始大小' : '适应窗口', 1500);
+    };
+    video.addEventListener('resize', apply);
+    addEventListener('resize', apply);
+    apply();
+  }
+  // 把远端电脑的屏幕切到另一个分辨率（被控端支持时才显示这一项）
+  $('#r-quality').onchange = pushCfg;
+  $('#r-fps').onchange = pushCfg;
+  $('#r-res').onchange = pushCfg;
+  $('#r-swap').onclick = () => {
+    releaseAll();
+    setSwap(!swapMeta);
+    toast(swapMeta ? '已开启：本机 ⌘ 当作远端 Ctrl' : '已关闭键位互换');
+  };
+  $('#r-display').onchange = (e) => send({ t: 'disp', id: e.target.value });
+  $('#r-keys').onchange = (e) => {
+    if (e.target.value) send({ t: 'c', keys: e.target.value.split(',') });
+    e.target.value = '';
+    e.target.blur();
+  };
+  $('#r-lock').onclick = () => video.requestPointerLock && video.requestPointerLock();
+  document.addEventListener('pointerlockchange', () => {
+    $('#r-lock').classList.toggle('on', locked());
+    video.classList.toggle('nocursor', locked());
+  });
+  $('#r-full').onclick = async () => {
+    if (document.fullscreenElement) return document.exitFullscreen();
+    try {
+      await $('#v-remote').requestFullscreen();
+      if (navigator.keyboard && navigator.keyboard.lock) navigator.keyboard.lock().catch(() => {}); // 全屏时接管 Esc / Win 等系统键
+    } catch { toast('当前浏览器不支持全屏'); }
+  };
+  // ---------- 剪贴板 ----------
+  // 网页自己读写不了系统剪贴板（只有 https 的页面才被允许，而且每次都要用户点头）。
+  // 在 SuperDesk 自己的窗口里，读写交给本机程序：新版客户端提供 clipBase（fetch 访问，文字、图片、文件都能读写，见 clipnative.rs）；
+  // 老版客户端只有 sdapp://clip-get / clip-set#内容 两个跳转（只有文字）。普通浏览器里退回老办法（能用系统接口就用，不能就弹输入框）。
+  // 新版被控端开一条 clip 数据通道（文字、图片、文件清单，见 clipsync.rs）；老被控端只认键鼠通道上的 clip / getclip（只有文字）
+  const clip = (() => {
+    const NATIVE = !!(EMBED && EMBED.clip);
+    const BASE = (EMBED && EMBED.clipBase) || '';
+    const MAXIMG = 20 * 1024 * 1024, CHUNK = 64 * 1024 - 4;
+    const hist = [];                      // 最近传过的：{ kind: text|image|files, s, url, w, h, size, files, sep, dir: 'up' | 'down', key }
+    const list = $('#r-clip-list');
+    let ch = null;                        // clip 数据通道（新版被控端才有）
+    let hello = null;                     // 被控端打的招呼：{ drop, sep }
+    let auto = localStorage.getItem('sd_clipauto') !== '0';
+    let rFiles = null;                    // 远端剪贴板里的文件清单 { list, sep }
+    let lFiles = null;                    // 本机剪贴板里的文件（只有客户端窗口里拿得到）
+    let lastSeq, lastKey = '', pushedKey = '', checking = null, pushing = null, pollTimer = 0, incoming = null, sendId = 0;
+    const acks = new Map();
+    const canWrite = () => !VIEW;
+    const open = () => ch && ch.readyState === 'open';
+    const nat = (p, o) => fetch(BASE + p, o);
+    const natJson = async (p, o) => (await nat(p, o)).json();
+    const chSend = (o) => open() && canWrite() && ch.send(JSON.stringify(o));
+    const stamp = () => { const d = new Date(), z = (n, w = 2) => String(n).padStart(w, '0'); return `${d.getFullYear()}${z(d.getMonth() + 1)}${z(d.getDate())}-${z(d.getHours())}${z(d.getMinutes())}${z(d.getSeconds())}-${z(d.getMilliseconds(), 3)}`; };
+    const filesKey = (f) => 'f:' + f.map((x) => x.path + ':' + x.size).join('|');
+    const imgKey = (size, w, h) => `i:${size}:${w}x${h}`;
+    const names = (f) => f.slice(0, 4).map((x) => x.name).join('、') + (f.length > 4 ? ' 等' : '');
+    // 提示里给内容开个头，认得出是哪一段
+    const brief = (s) => { const t = String(s).replace(/\s+/g, ' ').trim(); return '「' + (t.length > 20 ? t.slice(0, 20) + '…' : t) + '」'; };
+    const devName = () => ($('#r-name') && $('#r-name').textContent.trim()) || '远端';
+    // 本机复制了文件：总大小在这以内、又只开着一个远控窗口，就直接传过去；再大就先问一声
+    const AUTO_FILES = 200 * 1024 * 1024;
+    const totalSize = (f) => f.reduce((a, x) => a + (x.size || 0), 0);
+    let wins = 1, front = true;           // 客户端里开着几个远控窗口、自己是不是最近在前台的那个
+
+    // ----- 写本机剪贴板 -----
+    function copyLocal(s, okMsg, quiet) {
+      if (BASE) return nat('/text', { method: 'POST', body: s }).then((r) => r.json()).then((r) => { if (!r.ok) throw new Error(r.msg); if (!quiet) toast(okMsg); }).catch((e) => toast('写本机剪贴板失败：' + e.message));
+      if (NATIVE && s.length < 200000) { location.href = 'sdapp://clip-set#' + encodeURIComponent(s); if (!quiet) toast(okMsg); }
+      else if (navigator.clipboard && window.isSecureContext) navigator.clipboard.writeText(s).then(() => !quiet && toast(okMsg), () => !quiet && prompt('内容（请手动复制）：', s));
+      else if (!quiet) prompt('内容（请手动复制）：', s);
+    }
+    async function imageLocal(blob, okMsg, quiet) {
+      try {
+        if (BASE) { const r = await natJson('/image', { method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: await blob.arrayBuffer() });  // macOS 的 WebView 经自定义协议发 Blob 会丢数据，改发 ArrayBuffer
+ if (!r.ok) throw new Error(r.msg); }
+        else if (navigator.clipboard && navigator.clipboard.write && window.ClipboardItem && window.isSecureContext) await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
+        else throw new Error('浏览器不允许网页写入图片，可以在剪贴板列表里右键图片另存');
+        if (!quiet) toast(okMsg);
+      } catch (e) { if (!quiet || BASE) toast('图片没能放进本机剪贴板：' + e.message, 4000); }
+    }
+
+    // ----- 最近列表 -----
+    function remember(h) {
+      const i = hist.findIndex((x) => x.key === h.key);
+      if (i >= 0) { const [old] = hist.splice(i, 1); if (old.url && old.url !== h.url) URL.revokeObjectURL(old.url); }
+      hist.unshift(h);
+      while (hist.length > 15) { const old = hist.pop(); if (old.url) URL.revokeObjectURL(old.url); }
+      render();
+    }
+    function render() {
+      list.textContent = '';
+      if (!hist.length) { const e = document.createElement('div'); e.className = 'clip-empty'; e.textContent = '还没有传过内容'; list.append(e); }
+      for (const h of hist) {
+        const it = document.createElement('div');
+        it.className = 'clip-it';
+        const d = document.createElement('span'); d.className = 'dir'; d.textContent = h.dir === 'up' ? '发出' : '取回';
+        const t = document.createElement('span'); t.className = 'txt';
+        it.append(d);
+        if (h.kind === 'image') {
+          const im = document.createElement('img'); im.className = 'th'; im.src = h.url; im.alt = '';
+          it.append(im);
+          t.textContent = `图片 ${h.w}×${h.h}`;
+          it.title = `图片 ${h.w}×${h.h}，${(h.size / 1024).toFixed(0)} KB\n\n点一下：再发到远端，同时放进本机剪贴板`;
+          it.onclick = () => { sendImage(h.blob, h.w, h.h); imageLocal(h.blob, '已放进两边的剪贴板'); $('#r-clip-pop').hidden = true; };
+        } else if (h.kind === 'files') {
+          t.textContent = `${h.files.length} 个文件：${names(h.files)}`;
+          it.title = h.files.map((x) => x.name).join('\n') + (h.dir === 'down' ? '\n\n点一下：取回到本机并放进本机剪贴板' : '\n\n点一下：再传一次到远端剪贴板');
+          it.onclick = () => { if (h.dir === 'down') pullFiles(h.files, h.sep); else pushFiles(true); };
+        } else {
+          t.textContent = h.s.replace(/\s+/g, ' ').slice(0, 80);
+          it.title = h.s.slice(0, 600) + '\n\n点一下：再发到远端，同时放进本机剪贴板';
+          it.onclick = () => { sendText(h.s); copyLocal(h.s, '已放进两边的剪贴板'); $('#r-clip-pop').hidden = true; };
+        }
+        it.append(t);
+        list.append(it);
+      }
+    }
+    // 两边剪贴板里的文件：只显示清单，点了才传
+    function renderFiles() {
+      const box = $('#r-clip-files');
+      box.textContent = '';
+      const add = (title, f, btn, fn) => {
+        const e = document.createElement('div'); e.className = 'clip-fl';
+        const a = document.createElement('div'); a.textContent = title;
+        const n = document.createElement('div'); n.className = 'nm'; n.textContent = names(f); n.title = f.map((x) => x.name).join('\n');
+        e.append(a, n);
+        if (btn) { const b = document.createElement('button'); b.textContent = btn; b.onclick = fn; e.append(b); }
+        else { const m = document.createElement('div'); m.className = 'nm'; m.textContent = '在 SuperDesk 客户端里可以直接粘贴文件'; e.append(m); }
+        box.append(e);
+      };
+      if (rFiles && rFiles.list.length) add(`远端剪贴板里有 ${rFiles.list.length} 个文件`, rFiles.list, BASE && canWrite() ? '粘贴到本机（下载目录）' : '', () => pullFiles(rFiles.list, rFiles.sep));
+      if (lFiles && lFiles.length && open() && hello && canWrite()) add(`本机剪贴板里有 ${lFiles.length} 个文件`, lFiles, pushedKey === filesKey(lFiles) ? '再传一次到远端剪贴板' : '传到远端剪贴板', () => pushFiles(true));
+      box.hidden = !box.childElementCount;
+    }
+
+    // ----- 发给远端 -----
+    function sendText(s) {
+      if (open()) chSend({ t: 'text', s }); else send({ t: 'clip', s });
+    }
+    async function sendImage(blob, w, h) {
+      if (!open()) return toast('远端的版本还不支持同步图片');
+      if (blob.size > MAXIMG) return toast('图片超过 20 MB，没有发送');
+      const buf = new Uint8Array(await blob.arrayBuffer());
+      const id = ++sendId;
+      chSend({ t: 'img', id, size: buf.length, w, h });
+      ch.bufferedAmountLowThreshold = 1 << 20;
+      for (let o = 0; o < buf.length; o += CHUNK) {
+        if (!open()) return;
+        while (ch.bufferedAmount > 4 << 20) await new Promise((r) => ch.addEventListener('bufferedamountlow', r, { once: true }));
+        const part = buf.subarray(o, o + CHUNK), f = new Uint8Array(4 + part.length);
+        new DataView(f.buffer).setUint32(0, id);
+        f.set(part, 4);
+        ch.send(f);
+      }
+    }
+    const imgSize = async (blob) => { try { const b = await createImageBitmap(blob); const r = [b.width, b.height]; b.close(); return r; } catch { return [0, 0]; } };
+    async function upImage(blob, w, h, manual) {
+      if (!w) [w, h] = await imgSize(blob);
+      lastKey = imgKey(blob.size, w, h);
+      await sendImage(blob, w, h);
+      remember({ kind: 'image', blob, url: URL.createObjectURL(blob), w, h, size: blob.size, dir: 'up', key: 'u' + lastKey });
+      if (manual) toast('图片已发送，在远端粘贴即可');
+    }
+    function upText(s, manual) {
+      if (!s) return manual && toast('本机剪贴板里没有文字');
+      lastKey = 't:' + s;
+      sendText(s);
+      remember({ kind: 'text', s, dir: 'up', key: 'ut:' + s });
+      if (manual) toast('已发送，在远端粘贴即可');
+    }
+
+    // ----- 客户端窗口：盯着本机剪贴板（变更计数一变就读一次）-----
+    function checkLocal(force) {
+      if (!BASE || !open() || !canWrite()) return Promise.resolve();
+      if (checking) return checking;
+      checking = (async () => {
+        const q = await natJson('/seq' + (document.hasFocus() ? '?f=1' : ''));
+        // 老客户端不报窗口数：不知道开着几个窗口，文件不自动传（文字图片照旧）
+        const known = q.wins != null;
+        if (known) { wins = q.wins; front = !!q.front; }
+        const seq = q.seq;
+        if (!force && seq != null && seq === lastSeq) return;
+        const r = await natJson('/read');
+        lastSeq = r.seq;
+        lFiles = r.kind === 'files' ? r.files : null;
+        renderFiles();
+        // 自动发：开着“自动同步”、且只开着一个远控窗口（开着好几个时不知道该发给谁，只在最近用过的那个窗口里提示，点一下发过去）
+        const direct = auto && wins <= 1;
+        const ask = !force && !direct && (wins <= 1 || front);
+        const to = wins > 1 ? '发到 ' + devName() : '发到远端';
+        if (r.kind === 'files') {
+          // 文件传输不等它传完（传大文件要好几分钟，等着会把这期间复制的文字图片都挡住）
+          if (force) { pushFiles(true); return; }
+          if (r.own || filesKey(r.files) === pushedKey) return;
+          const big = totalSize(r.files) > AUTO_FILES;
+          if (direct && !big && known) { pushFiles(false); return; }
+          if (ask || direct) toast(`本机复制了 ${r.files.length} 个文件：${names(r.files)}`, 10000, { label: to, fn: () => pushFiles(true) });
+          return;
+        }
+        // 刚连上时本机剪贴板里已有的内容也同步过去（这是最常见的用法：先复制，再打开远控粘贴）；自己从远端写进来的不往回发
+        if (!force && r.own) return;
+        if (r.kind === 'text') {
+          if (!force && 't:' + r.text === lastKey) return;
+          if (force || direct) { upText(r.text, force); if (!force) toast('已同步到远端剪贴板：' + brief(r.text)); }
+          else if (ask) { const s = r.text; toast('本机复制了 ' + brief(s), 10000, { label: to, fn: () => upText(s, true) }); }
+        } else if (r.kind === 'image') {
+          if (!force && imgKey(r.img.size, r.img.w, r.img.h) === lastKey) return;
+          if (!force && !direct) {
+            if (ask) { const { w, h } = r.img; toast(`本机复制了一张图片（${w}×${h}）`, 10000, { label: to, fn: async () => upImage(new Blob([await (await nat('/image')).blob()], { type: 'image/png' }), w, h, true) }); }
+            return;
+          }
+          const blob = await (await nat('/image')).blob();
+          await upImage(new Blob([blob], { type: 'image/png' }), r.img.w, r.img.h, force);
+          if (!force) toast(`已同步到远端剪贴板：图片 ${r.img.w}×${r.img.h}`);
+        } else if (force) toast(r.msg || '本机剪贴板是空的');
+      })().catch((e) => { if (force) toast('读本机剪贴板失败：' + e.message); }).finally(() => { checking = null; });
+      return checking;
+    }
+
+    // ----- 文件：按需传 -----
+    async function pullFiles(files, sep) {
+      if (!BASE) return toast('在 SuperDesk 客户端里可以直接粘贴远端的文件');
+      $('#r-clip-pop').hidden = true;
+      stickyToast = `正在取回 ${files.length} 个文件…`;
+      toast(stickyToast, 600000);
+      try {
+        const r = await natJson('/pull', { method: 'POST', body: JSON.stringify({ items: files, sep, stamp: stamp() }) });
+        stickyToast = null;
+        if (!r.ok) throw new Error(r.msg);
+        toast(`已取回 ${r.n} 个文件（在 下载/SuperDesk 剪贴板 里），已放进本机剪贴板，可以直接粘贴` + (r.failed && r.failed.length ? `；${r.failed.length} 个没取成` : ''), 6000);
+      } catch (e) { stickyToast = null; toast('文件没取回来：' + e.message, 6000); }
+    }
+    // 把本机剪贴板里的文件传到远端，再放进远端剪贴板。force 为假时同一批文件只传一次
+    function pushFiles(force) {
+      if (pushing) return pushing;
+      if (!BASE || !open() || !hello || !lFiles || !lFiles.length) return Promise.resolve();
+      const key = filesKey(lFiles);
+      if (!force && key === pushedKey) return Promise.resolve();
+      const files = lFiles;
+      $('#r-clip-pop').hidden = true;
+      pushing = (async () => {
+        stickyToast = `正在把 ${files.length} 个文件传到远端…`;
+        toast(stickyToast, 600000);
+        const r = await natJson('/push', { method: 'POST', body: JSON.stringify({ drop: hello.drop, sep: hello.sep, stamp: stamp() }) });
+        if (!r.ok) throw new Error(r.msg);
+        const id = ++sendId;
+        const ack = await new Promise((res) => { acks.set(id, res); chSend({ t: 'setfiles', id, dir: r.dir, names: r.names }); setTimeout(() => acks.delete(id) && res({ ok: false, msg: '远端没有回应' }), 15000); });
+        stickyToast = null;
+        if (!ack.ok) throw new Error(ack.msg);
+        pushedKey = key;
+        remember({ kind: 'files', files, dir: 'up', key: 'u' + key });
+        renderFiles();
+        toast(`${r.names.length} 个文件已放进远端剪贴板` + (r.failed && r.failed.length ? `（${r.failed.length} 个没传成）` : ''), 4000);
+      })().catch((e) => { stickyToast = null; toast('文件没传过去：' + e.message, 6000); }).finally(() => { stickyToast = null; pushing = null; });
+      return pushing;
+    }
+
+    // ----- 远端发来的 -----
+    function fromRemoteText(s, isAuto) {
+      if (!s) return toast('远端剪贴板里没有文字');
+      lastKey = 't:' + s;
+      remember({ kind: 'text', s, dir: 'down', key: 'dt:' + s });
+      copyLocal(s, '已取回远端剪贴板', isAuto);
+      if (isAuto) toast('远端复制了 ' + brief(s) + '，已放进本机剪贴板');
+    }
+    function fromRemoteImage(blob, w, h, isAuto) {
+      lastKey = imgKey(blob.size, w, h);
+      remember({ kind: 'image', blob, url: URL.createObjectURL(blob), w, h, size: blob.size, dir: 'down', key: 'd' + lastKey });
+      imageLocal(blob, '已取回远端剪贴板里的图片', isAuto);
+      if (isAuto) toast(`远端复制了一张图片（${w}×${h}），已放进本机剪贴板`);
+    }
+    function onChMsg(ev) {
+      if (typeof ev.data !== 'string') {
+        const b = new Uint8Array(ev.data);
+        if (!incoming || b.length < 4 || new DataView(b.buffer, b.byteOffset).getUint32(0) !== incoming.id) return;
+        incoming.parts.push(b.subarray(4));
+        incoming.got += b.length - 4;
+        if (incoming.got >= incoming.size) {
+          const m = incoming; incoming = null;
+          fromRemoteImage(new Blob(m.parts, { type: 'image/png' }), m.w, m.h, m.auto);
+        }
+        return;
+      }
+      let m; try { m = JSON.parse(ev.data); } catch { return; }
+      if (m.t === 'hello') { hello = m; chSend({ t: 'cfg', auto }); renderFiles(); }
+      else if (m.t === 'text') fromRemoteText(m.s, m.auto);
+      else if (m.t === 'img') incoming = m.size > 0 && m.size <= MAXIMG ? { id: m.id, size: m.size, w: m.w, h: m.h, auto: m.auto, parts: [], got: 0 } : null;
+      else if (m.t === 'files') {
+        rFiles = { list: m.list || [], sep: m.sep };
+        renderFiles();
+        remember({ kind: 'files', files: rFiles.list, sep: m.sep, dir: 'down', key: 'd' + filesKey(rFiles.list) });
+        if (!m.auto) { if (BASE && canWrite()) pullFiles(rFiles.list, m.sep); else toast(`远端剪贴板里有 ${rFiles.list.length} 个文件`); }
+        // 远端复制了文件：文件可能很大，不自动下载，提示一下、点了再取
+        else if (rFiles.list.length) { const { list, sep } = rFiles; toast(`远端复制了 ${list.length} 个文件：${names(list)}`, 10000, BASE && canWrite() ? { label: '取回到本机', fn: () => pullFiles(list, sep) } : undefined); }
+      }
+      else if (m.t === 'empty') { if (!m.auto) toast('远端剪贴板里是空的'); }
+      else if (m.t === 'err') toast(m.msg, 5000);
+      else if (m.t === 'ack') { const f = acks.get(m.id); if (f) { acks.delete(m.id); f(m); } }
+      // 远端剪贴板换成了别的内容：之前那份文件清单作废
+      if ((m.t === 'text' || m.t === 'img') && rFiles) { rFiles = null; renderFiles(); }
+    }
+    function attach(c) {
+      ch = c; hello = null; rFiles = null; incoming = null; lastSeq = undefined;
+      c.binaryType = 'arraybuffer';
+      c.onmessage = onChMsg;
+      c.onopen = () => { $('#r-clip-auto-row').hidden = false; clearInterval(pollTimer); if (BASE) pollTimer = setInterval(() => checkLocal(), 1000); };
+      c.onclose = () => { if (ch === c) { ch = null; clearInterval(pollTimer); renderFiles(); } };
+    }
+
+    // 老被控端（键鼠通道上的 clip）发来的文字
+    function fromRemote(s) { fromRemoteText(s, false); }
+    // 本机程序（老版客户端的 sdapp://clip-get）读完剪贴板后回调到这里
+    window.__sdNative = (what, data) => { if (what === 'clip') upText(typeof data === 'string' ? data : '', true); };
+    $('#r-paste').onclick = async () => {
+      if (BASE && open()) return checkLocal(true);
+      if (NATIVE && !BASE) { location.href = 'sdapp://clip-get'; return; }
+      if (BASE) { try { const r = await natJson('/read'); if (r.kind === 'text') return upText(r.text, true); return toast(r.kind === 'empty' ? '本机剪贴板是空的' : '远端的版本还不支持同步图片和文件'); } catch (e) { return toast('读本机剪贴板失败：' + e.message); } }
+      // 普通浏览器：能读图片就读图片
+      if (open() && navigator.clipboard && navigator.clipboard.read) {
+        try {
+          for (const item of await navigator.clipboard.read()) {
+            const type = item.types.find((t) => t.startsWith('image/'));
+            if (type) { let blob = await item.getType(type); if (type !== 'image/png') blob = await toPng(blob); return upImage(blob, 0, 0, true); }
+          }
+        } catch {}
+      }
+      let s = null;
+      try { s = await navigator.clipboard.readText(); } catch { s = prompt('输入要发送到远端剪贴板的文字：'); }
+      upText(s, true);
+    };
+    // 浏览器读到的图片不一定是 PNG：画到画布上再导出
+    async function toPng(blob) {
+      const b = await createImageBitmap(blob), c = document.createElement('canvas');
+      c.width = b.width; c.height = b.height; c.getContext('2d').drawImage(b, 0, 0); b.close();
+      return new Promise((r) => c.toBlob(r, 'image/png'));
+    }
+    $('#r-copy').onclick = () => { if (open()) chSend({ t: 'get' }); else send({ t: 'getclip' }); };
+    $('#r-clip-auto').checked = auto;
+    $('#r-clip-auto').onchange = (e) => { auto = e.target.checked; localStorage.setItem('sd_clipauto', auto ? '1' : '0'); chSend({ t: 'cfg', auto }); if (auto) { lastSeq = undefined; checkLocal(); } };
+    // 普通浏览器：切回这个页面时，如果已经允许读剪贴板，就把本机新复制的文字 / 图片同步过去
+    window.addEventListener('focus', async () => {
+      if (BASE) return checkLocal();
+      if (!auto || !open() || !canWrite() || !navigator.clipboard || !navigator.permissions) return;
+      try {
+        if ((await navigator.permissions.query({ name: 'clipboard-read' })).state !== 'granted') return;
+        for (const item of await navigator.clipboard.read()) {
+          const type = item.types.find((t) => t.startsWith('image/'));
+          if (type) { let blob = await item.getType(type); if (type !== 'image/png') blob = await toPng(blob); const [w, h] = await imgSize(blob); if (imgKey(blob.size, w, h) !== lastKey) { await upImage(blob, w, h, false); toast(`已同步到远端剪贴板：图片 ${w}×${h}`); } return; }
+        }
+        const s = await navigator.clipboard.readText();
+        if (s && 't:' + s !== lastKey) { upText(s, false); toast('已同步到远端剪贴板：' + brief(s)); }
+      } catch {}
+    });
+    // 在远控画面里按粘贴快捷键：本机剪贴板里有还没传过去的文件就先传、再粘贴；文字图片先追平一次，免得刚复制的还没同步过去
+    function beforePaste() {
+      if (!BASE || !open() || !canWrite()) return null;
+      if (lFiles && lFiles.length && filesKey(lFiles) !== pushedKey) return pushFiles(false);
+      if (auto) return Promise.race([checkLocal(), new Promise((r) => setTimeout(r, 1500))]);
+      return null;
+    }
+    $('#r-clip').onclick = (e) => { e.stopPropagation(); $('#r-pop').hidden = true; $('#r-set-pop').hidden = true; $('#r-clip-pop').hidden = !$('#r-clip-pop').hidden; };
+    $('#r-clip-pop').onclick = (e) => e.stopPropagation();
+    document.addEventListener('click', () => { $('#r-clip-pop').hidden = true; });
+    return { fromRemote, attach, beforePaste };
+  })();
+  // ---------- 常用软件：远端可启动的应用（被控端扫开始菜单 / 应用程序文件夹），最近用过的排前面 ----------
+  const apps = (() => {
+    let list = null, buf = [], forSid = null;
+    const grid = $('#r-apps-grid'), q = $('#r-apps-q');
+    const recentKey = () => 'sd_apps_recent_' + ((lastDev && lastDev.id) || '');
+    const recent = () => { try { return JSON.parse(localStorage.getItem(recentKey()) || '{}'); } catch { return {}; } };
+    const empty = (t) => { const d = document.createElement('div'); d.className = 'clip-empty'; d.textContent = t; grid.replaceChildren(d); };
+    function render() {
+      if (!list) return;
+      const k = q.value.trim().toLowerCase(), r = recent();
+      const hit = list.filter((a) => !k || a.name.toLowerCase().includes(k));
+      if (!hit.length) return empty(list.length ? '没有匹配的应用' : '远端没有找到可启动的应用');
+      const used = hit.filter((a) => r[a.id]).sort((a, b) => r[b.id] - r[a.id]).slice(0, 8);
+      const rest = k ? hit.filter((a) => !used.includes(a)) : hit.filter((a) => !used.includes(a));
+      const item = (a) => {
+        const it = document.createElement('div'); it.className = 'app'; it.title = a.name;
+        let ic; if (a.icon) { ic = document.createElement('img'); ic.src = 'data:image/png;base64,' + a.icon; ic.alt = ''; } else { ic = document.createElement('i'); ic.className = 'noico'; }
+        const t = document.createElement('span'); t.textContent = a.name;
+        it.append(ic, t);
+        it.onclick = () => { send({ t: 'launch', id: a.id }); toast('正在远端打开“' + a.name + '”…'); $('#r-apps-pop').hidden = true; };
+        return it;
+      };
+      const cap = (t) => { const c = document.createElement('div'); c.className = 'cap'; c.textContent = t; return c; };
+      const out = [];
+      if (used.length) out.push(cap('最近用过'), ...used.map(item), cap('全部'));
+      out.push(...rest.map(item));
+      grid.replaceChildren(...out);
+    }
+    function load(refresh) {
+      list = null; buf = []; forSid = sid;
+      empty(refresh ? '正在重新扫描远端的应用…' : '正在读取远端的应用…');
+      send({ t: 'apps', refresh: !!refresh });
+    }
+    function on(m) {
+      if (m.t === 'launched') {
+        if (m.ok) { const r = recent(); r[m.id] = Date.now(); localStorage.setItem(recentKey(), JSON.stringify(r)); toast('已在远端打开“' + m.name + '”'); render(); }
+        else toast('打开失败：' + (m.err || '未知原因'), 5000);
+        return;
+      }
+      buf.push(...(m.list || []));
+      if (m.err) return empty('读取失败：' + m.err);
+      if (m.last) { list = buf; buf = []; render(); }
+    }
+    $('#r-apps').onclick = (e) => {
+      e.stopPropagation(); $('#r-pop').hidden = true; $('#r-set-pop').hidden = true; $('#r-clip-pop').hidden = true;
+      const pop = $('#r-apps-pop'); pop.hidden = !pop.hidden;
+      if (pop.hidden) return;
+      if (!list || forSid !== sid) load(false); else render();
+      q.focus();
+    };
+    $('#r-apps-pop').onclick = (e) => e.stopPropagation();
+    // 搜索框里的按键别当成远控键盘发出去
+    q.onkeydown = (e) => { e.stopPropagation(); if (e.key === 'Escape') $('#r-apps-pop').hidden = true; if (e.key === 'Enter') { const f = grid.querySelector('.app'); if (f) f.click(); } };
+    q.onkeyup = (e) => e.stopPropagation();
+    q.oninput = render;
+    $('#r-apps-refresh').onclick = () => load(true);
+    $('#r-apps').hidden = VIEW;   // 观看模式不能操作远端
+    document.addEventListener('click', () => { $('#r-apps-pop').hidden = true; });
+    return { on };
+  })();
+  let hudOn = localStorage.getItem('sd_hud') !== '0';
+  $('#r-hud').classList.toggle('on', hudOn);
+  // 点图标把详情钉住 / 取消（记住这个选择）
+  if (localStorage.getItem('sd_hudpin') === '1') $('#hudw').classList.add('pin');
+  $('#hud-ico').onclick = () => { const on = $('#hudw').classList.toggle('pin'); localStorage.setItem('sd_hudpin', on ? '1' : '0'); };
+  $('#r-hud').onclick = () => { hudOn = !hudOn; localStorage.setItem('sd_hud', hudOn ? '1' : '0'); $('#r-hud').classList.toggle('on', hudOn); $('#hud').hidden = !hudOn; };
+  // 手动开关：固定走中继 / 恢复自动
+  $('#r-relay').onclick = () => {
+    if (!lastDev) return;
+    const on = !forceRelay;
+    if (on) localStorage.setItem(relayKey(lastDev.id), String(Date.now())); else localStorage.removeItem(relayKey(lastDev.id));
+    // 手动选的以手动为准：不再拿自动切换的那套去评估、也不挡着以后的自动切换
+    localStorage.removeItem('sd_relaywhy_' + lastDev.id);
+    localStorage.removeItem(relayBadKey(lastDev.id));
+    reconnect(on ? '正在改走服务器中继…' : '正在改回自动选择通路…');
+  };
+  $('#r-close').onclick = () => {
+    // 在等后台断开后的自动恢复：点断开 = 放弃恢复，回设备列表
+    if (resume && !sid && !pc) {
+      resume = null;
+      setMsg('');
+      if (EMBED) return embedMsg('已断开', true);
+      if (LAUNCH) return leave();
+      show('home');
+      return;
+    }
+    close();
+  };
+  // 报告问题：把最近的运行记录（环形缓冲 + 当前状态）作为一次事故上报到自己的服务器。
+  // 自己画一个小输入框：客户端的远控窗口里弹不出浏览器的 prompt
+  $('#r-report').onclick = () => {
+    if ($('#rp-box')) return;
+    const box = document.createElement('div');
+    box.id = 'rp-box';
+    box.innerHTML = '<div class="rp-card"><b>报告问题</b><p>会把这次连接最近的运行记录上报到你自己的服务器（不含画面、按键和剪贴板内容）。可以简单说一下遇到了什么，也可以留空。</p>' +
+      '<textarea maxlength="500" placeholder="比如：键盘弹不出来 / 画面卡住不动"></textarea><div class="rp-act"><button type="button" data-a="no">取消</button><button type="button" class="primary" data-a="ok">上报</button></div></div>';
+    const ta = box.querySelector('textarea');
+    const done = () => box.remove();
+    // 输入框里的按键、点击别当成远控操作发出去
+    for (const ev of ['keydown', 'keyup', 'mousedown', 'wheel', 'contextmenu', 'pointerdown', 'touchstart', 'click']) box.addEventListener(ev, (e) => e.stopPropagation());
+    ta.addEventListener('keydown', (e) => { if (e.key === 'Escape') done(); });
+    box.querySelector('[data-a="no"]').onclick = done;
+    box.querySelector('[data-a="ok"]').onclick = () => {
+      const id = tele('report', ta.value.trim());
+      done();
+      toast(id ? '已上报，编号 ' + String(id).slice(-6) : window.SDT ? '没有上报：刚刚报过一次（10 秒内只报一次），或者这里关闭了诊断上报' : '没有上报：诊断模块没有加载', 5000);
+    };
+    $('#v-remote').append(box);
+    try { ta.focus(); } catch {}
+  };
+
+  // ---------- 顶部标题栏 ----------
+  // 工具栏、连接状态、文件传输入口都排在窗口最上面一条里。在 SuperDesk 自己的窗口里（macOS）这一条就是窗口的标题栏：
+  // 空白处可以拖动窗口、双击放大；这些动作和“打开文件传输窗口”网页自己做不了，
+  // 通过跳转到 sdapp:// 开头的地址交给本机程序（它会拦下这次跳转，页面不会真的离开）
+  // “更多”：点开 / 点别处收起；里面的按钮点完也收起
+  $('#r-more').onclick = (e) => { e.stopPropagation(); $('#r-clip-pop').hidden = true; $('#r-set-pop').hidden = true; $('#r-pop').hidden = !$('#r-pop').hidden; };
+  document.addEventListener('click', () => { $('#r-pop').hidden = true; });
+  const TB = (EMBED && EMBED.tb) || '';
+  const native = (act) => { if (TB) location.href = 'sdapp://' + act; };
+  document.documentElement.classList.toggle('tb-mac', TB === 'mac');
+  $('#r-ft').hidden = !TB;
+  $('#r-ft').onclick = () => native('files');
+  // 远程终端：SuperDesk 自己的窗口里开独立的终端窗口，普通浏览器里在页面下方开终端面板
+  $('#r-term').hidden = VIEW && !TB;
+  $('#r-term').onclick = () => { $('#r-pop').hidden = true; if (TB) native('term'); else termPanel.toggle(); };
+  if (TB) $('#r-close').hidden = true;   // 关窗口就是断开，不用另一个按钮
+  bar.addEventListener('mousedown', (e) => { if (TB === 'mac' && e.button === 0 && (e.target === bar || e.target.classList.contains('tb-drag') || e.target.id === 'r-name')) native('drag'); });
+  bar.addEventListener('dblclick', (e) => { if (TB === 'mac' && (e.target === bar || e.target.classList.contains('tb-drag') || e.target.id === 'r-name')) native('zoom'); });
+  // 全屏时标题栏收起，鼠标移到屏幕最上沿再滑出来；离开后收回
+  document.addEventListener('fullscreenchange', () => { document.documentElement.classList.toggle('fs', !!document.fullscreenElement); bar.classList.toggle('hide', !!document.fullscreenElement); });
+  document.addEventListener('mousemove', (e) => { if (document.fullscreenElement && !locked()) { if (e.clientY <= 2) bar.classList.remove('hide'); else if (e.clientY > 90 && !bar.matches(':hover')) bar.classList.add('hide'); } });
+
+  // 给 annotate.js（隐私屏、画笔）用
+  window.sdRemote = { send: (o) => send(o), video, stage, toast, viewOnly: () => PREVIEW || VIEW };
+  // 用属性描述符复制：Object.assign 会把 get sid() 之类当场求值成定值
+  Object.defineProperties(SD, Object.getOwnPropertyDescriptors({ send, norm, flush, video, stage, bar, cursor: remoteCursor, releaseAll, get sid() { return sid; }, get open() { return !!dc && dc.readyState === 'open'; }, get dev() { return lastDev; }, get swap() { return swapMeta; } }));
+  function cancelResume() { resume = null; }
+  return { request, begin, onSignal, close, peerEnded, tryResume, onVisible, cancelResume, get pc() { return pc; }, get sid() { return sid; }, get dev() { return lastDev; } };
+})();
+
+// ================= 远程终端面板（网页控制端） =================
+// 用远控会话里的 term 数据通道，协议见被控端 native/src/term.rs：文本 JSON 做控制，二进制帧 = 4 字节终端编号 + 数据
+const termPanel = (() => {
+  const panel = $('#term-panel'), body = $('#tp-body');
+  let ch = null, shells = [], seq = 1, cur = 0, fontSize = 14;
+  const tabs = new Map();
+  const enc = new TextEncoder();
+  try { fontSize = Math.min(28, Math.max(9, parseInt(localStorage.getItem('sd_term_fs'), 10) || 14)); } catch {}
+  const say = (o) => ch && ch.readyState === 'open' && ch.send(JSON.stringify(o));
+  function attach(c) {
+    ch = c; ch.binaryType = 'arraybuffer'; shells = [];
+    ch.onopen = () => say({ t: 'hello' });
+    ch.onmessage = (ev) => {
+      if (typeof ev.data !== 'string') {
+        const u = new Uint8Array(ev.data); if (u.length < 4) return;
+        const t = tabs.get(new DataView(ev.data).getUint32(0)); if (t) t.term.write(u.subarray(4));
+        return;
+      }
+      const m = JSON.parse(ev.data);
+      if (m.t === 'hello') {
+        shells = m.shells || [];
+        $('#tp-shell').replaceChildren(...shells.map((s) => new Option(s.name, s.id)));
+        if (!panel.hidden && !tabs.size) add();
+        return;
+      }
+      const t = tabs.get(m.id); if (!t) return;
+      if (m.t === 'pending') t.term.write('\x1b[33m正在等待对方电脑前的人同意打开终端（最长一分钟）…\x1b[0m\r\n');
+      else if (m.t === 'opened') {
+        t.state = 'open'; t.dot.className = ''; t.name.textContent = m.title || t.name.textContent; t.term.reset(); t.cols = 0; refit(t);
+        if (m.note) { const n = document.createElement('div'); n.className = 'tpn'; n.textContent = m.note; n.onclick = () => n.remove(); t.pane.append(n); }
+      } else if (m.t === 'error') dead(t, m.message || '打开失败');
+      else if (m.t === 'exit') dead(t, '进程已退出，退出码 ' + m.code + '。按回车关闭这个标签页');
+    };
+    ch.onclose = () => { for (const t of tabs.values()) if (t.state !== 'dead') dead(t, '连接已断开'); };
+  }
+  function detach() {
+    ch = null;
+    for (const id of [...tabs.keys()]) drop(id);
+    panel.hidden = true;
+  }
+  function dead(t, why) { t.state = 'dead'; t.dot.className = 'dead'; t.term.write('\r\n\x1b[90m[' + why + ']\x1b[0m\r\n'); }
+  function refit(t) {
+    if (panel.hidden || t.pane.hidden) return;
+    try { t.fit.fit(); } catch {}
+    if (t.state === 'open' && (t.term.cols !== t.cols || t.term.rows !== t.rows)) { t.cols = t.term.cols; t.rows = t.term.rows; say({ t: 'resize', id: t.id, cols: t.cols, rows: t.rows }); }
+  }
+  function add() {
+    if (!ch || ch.readyState !== 'open' || !shells.length) return;
+    const id = seq++, shell = $('#tp-shell').value || shells[0].id;
+    const pane = document.createElement('div'); pane.className = 'tpp'; body.append(pane);
+    const term = new Terminal({ fontFamily: 'ui-monospace, Menlo, Consolas, "Microsoft YaHei", monospace', fontSize, cursorBlink: true, scrollback: 10000, theme: { background: '#0f1115' } });
+    const fit = new FitAddon.FitAddon(); term.loadAddon(fit); term.open(pane);
+    const tab = document.createElement('span'); tab.className = 'tpt';
+    const dot = document.createElement('i'); dot.className = 'wait';
+    const name = document.createElement('span'); name.textContent = (shells.find((s) => s.id === shell) || shells[0]).name.replace(/（.*）/, '');
+    const x = document.createElement('b'); x.textContent = '×'; x.title = '关闭';
+    tab.append(dot, name, x); $('#tp-tabs').append(tab);
+    const t = { id, term, fit, pane, tab, dot, name, state: 'opening', cols: 0, rows: 0 };
+    tabs.set(id, t);
+    tab.onclick = () => select(id);
+    x.onclick = (e) => { e.stopPropagation(); close(id); };
+    term.onData((d) => {
+      if (t.state !== 'open' || !ch || ch.readyState !== 'open') return;
+      const b = enc.encode(d), f = new Uint8Array(4 + b.length);
+      new DataView(f.buffer).setUint32(0, id); f.set(b, 4); ch.send(f);
+    });
+    term.onResize(() => { if (t.state === 'open' && (term.cols !== t.cols || term.rows !== t.rows)) { t.cols = term.cols; t.rows = term.rows; say({ t: 'resize', id, cols: t.cols, rows: t.rows }); } });
+    term.attachCustomKeyEventHandler((e) => { if (e.type === 'keydown' && t.state === 'dead' && e.key === 'Enter') { close(id); return false; } return true; });
+    select(id);
+    term.write('\x1b[90m正在打开…\x1b[0m\r\n');
+    say({ t: 'open', id, cols: term.cols, rows: term.rows, shell });
+  }
+  function select(id) {
+    cur = id;
+    for (const t of tabs.values()) { t.pane.hidden = t.id !== id; t.tab.classList.toggle('on', t.id === id); }
+    const t = tabs.get(id); if (t) { refit(t); t.term.focus(); }
+  }
+  function drop(id) { const t = tabs.get(id); if (!t) return; t.term.dispose(); t.pane.remove(); t.tab.remove(); tabs.delete(id); }
+  function close(id) {
+    const t = tabs.get(id); if (!t) return;
+    if (t.state !== 'dead') say({ t: 'close', id });
+    drop(id);
+    const rest = [...tabs.keys()];
+    if (rest.length) select(rest[rest.length - 1]); else panel.hidden = true;
+  }
+  function toggle() {
+    if (!ch) return toast('对方的 SuperDesk 版本还不支持远程终端，请先升级被控端', 4000);
+    panel.hidden = !panel.hidden;
+    if (!panel.hidden) { if (!tabs.size) add(); else select(cur); }
+  }
+  function setFont(n) {
+    fontSize = Math.min(28, Math.max(9, n));
+    try { localStorage.setItem('sd_term_fs', String(fontSize)); } catch {}
+    for (const t of tabs.values()) { t.term.options.fontSize = fontSize; refit(t); setTimeout(() => refit(t), 60); }
+  }
+  $('#tp-add').onclick = add;
+  $('#tp-hide').onclick = () => { panel.hidden = true; };
+  $('#tp-dec').onclick = () => setFont(fontSize - 1);
+  $('#tp-inc').onclick = () => setFont(fontSize + 1);
+  // 拖上沿调整面板高度
+  $('#tp-grip').onpointerdown = (e) => {
+    e.preventDefault();
+    const box = panel.parentElement.getBoundingClientRect();
+    const mv = (ev) => { panel.style.height = Math.min(box.height - 60, Math.max(160, box.bottom - ev.clientY)) + 'px'; };
+    const up = () => { removeEventListener('pointermove', mv); removeEventListener('pointerup', up); const t = tabs.get(cur); if (t) refit(t); };
+    addEventListener('pointermove', mv); addEventListener('pointerup', up);
+  };
+  new ResizeObserver(() => { const t = tabs.get(cur); if (t) refit(t); }).observe(body);
+  // 鼠标在面板里时别把点击、滚轮当成远端的鼠标操作
+  for (const ev of ['mousedown', 'wheel', 'contextmenu', 'pointerdown', 'touchstart']) panel.addEventListener(ev, (e) => e.stopPropagation());
+  return { attach, detach, toggle };
+})();
+
+// ================= SSH =================
+const sshStore = {
+  get: () => { try { const v = JSON.parse(localStorage.getItem('sd_ssh') || '[]'); return Array.isArray(v) ? v : []; } catch { return []; } },
+  set: (l) => { try { localStorage.setItem('sd_ssh', JSON.stringify(l)); } catch {} },
+};
+function renderSaved() {
+  const list = sshStore.get();
+  const box = $('#ssh-saved');
+  box.textContent = '';
+  $('#ssh-saved-empty').hidden = list.length > 0;
+  list.forEach((h, i) => {
+    const el = document.createElement('div');
+    el.className = 'saved';
+    el.innerHTML = '<span class="who"></span><button>填入</button><button class="danger">删</button>';
+    el.querySelector('.who').textContent = `${h.user}@${h.host}${h.port !== 22 ? ':' + h.port : ''}`;
+    const [use, del] = el.querySelectorAll('button');
+    use.onclick = () => {
+      $('#ssh-host').value = h.host; $('#ssh-port').value = h.port; $('#ssh-user').value = h.user;
+      $('#ssh-pass').focus();
+    };
+    del.onclick = () => { list.splice(i, 1); sshStore.set(list); renderSaved(); };
+    box.appendChild(el);
+  });
+}
+renderSaved();
+
+let term = null, fit = null, sshWs = null, ctrlArmed = false;
+$('#ssh-form').addEventListener('submit', (e) => {
+  e.preventDefault();
+  const o = {
+    host: $('#ssh-host').value.trim(), port: +$('#ssh-port').value || 22, username: $('#ssh-user').value.trim(),
+    password: $('#ssh-pass').value, privateKey: $('#ssh-key').value.trim(), passphrase: $('#ssh-phrase').value,
+  };
+  if ($('#ssh-save').checked) {
+    const list = sshStore.get().filter((h) => !(h.host === o.host && h.user === o.username && h.port === o.port));
+    list.unshift({ host: o.host, port: o.port, user: o.username });
+    sshStore.set(list.slice(0, 20));
+    renderSaved();
+  }
+  $('#ssh-pass').value = ''; $('#ssh-phrase').value = '';
+  openTerm(o);
+});
+
+function openTerm(o) {
+  show('term');
+  $('#t-title').textContent = `${o.username}@${o.host}`;
+  term = new Terminal({ fontFamily: 'ui-monospace, Menlo, Consolas, monospace', fontSize: 14, cursorBlink: true, theme: { background: '#0b0d11' }, scrollback: 5000 });
+  fit = new FitAddon.FitAddon();
+  term.loadAddon(fit);
+  term.open($('#term'));
+  fit.fit();
+  term.writeln('正在连接 ' + o.host + ' …');
+  sshWs = new WebSocket(wsUrl('/ssh'));
+  sshWs.binaryType = 'arraybuffer';
+  const enc = new TextEncoder();
+  sshWs.onopen = () => sshWs.send(JSON.stringify({ type: 'open', token, ...o, cols: term.cols, rows: term.rows }));
+  sshWs.onmessage = (e) => {
+    if (typeof e.data === 'string') {
+      const m = JSON.parse(e.data);
+      if (m.type === 'ready') { term.clear(); term.focus(); }
+      else if (m.type === 'error') term.writeln('\r\n\x1b[31m' + m.message + '\x1b[0m');
+    } else term.write(new Uint8Array(e.data));
+  };
+  sshWs.onclose = () => term && term.writeln('\r\n\x1b[33m[连接已关闭]\x1b[0m');
+  term.onData((d) => {
+    if (ctrlArmed && d.length === 1) {
+      d = String.fromCharCode(d.toUpperCase().charCodeAt(0) & 31);
+      ctrlArmed = false;
+      document.querySelector('[data-ctrl]').classList.remove('on');
+    }
+    if (sshWs.readyState === 1) sshWs.send(enc.encode(d));
+  });
+  term.onResize(({ cols, rows }) => sshWs.readyState === 1 && sshWs.send(JSON.stringify({ type: 'resize', cols, rows })));
+}
+function closeTerm() {
+  if (sshWs) sshWs.close();
+  if (term) term.dispose();
+  term = fit = sshWs = null;
+  $('#term').textContent = '';
+  show('home');
+}
+$('#t-close').onclick = closeTerm;
+$('#t-keys').addEventListener('click', (e) => {
+  const b = e.target.closest('button');
+  if (!b || !sshWs) return;
+  if ('ctrl' in b.dataset) { ctrlArmed = !ctrlArmed; b.classList.toggle('on', ctrlArmed); }
+  else if (sshWs.readyState === 1) sshWs.send(new TextEncoder().encode(JSON.parse('"' + b.dataset.seq + '"')));
+  term.focus();
+});
+window.addEventListener('resize', () => fit && !$('#v-term').hidden && fit.fit());
+
+// ================= 启动 =================
+// 直接打开本页的（STRAY）：已经在跳去控制台了，什么都不显示、不连服务器
+if (STRAY) views.forEach((v) => ($('#v-' + v).hidden = true));
+else if (!token && LAUNCH) { show('remote'); leave('请先登录'); }
+else if (token) start();
+else show('login');

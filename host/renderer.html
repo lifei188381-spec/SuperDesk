@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline'; connect-src ws: wss:">
+<title>SuperDesk</title>
+<style>
+  :root { --bg:#0e1116; --panel:#171b22; --line:#262c36; --text:#e6e9ee; --muted:#8b94a3; --accent:#12b886; --danger:#e5484d; }
+  * { box-sizing: border-box; }
+  html, body { height:100%; }
+  body { margin:0; background:var(--bg); color:var(--text); font:14px/1.5 -apple-system,"PingFang SC","Microsoft YaHei",sans-serif; user-select:none; display:flex; flex-direction:column; }
+  /* 顶栏高度要和主进程里的 HEADER 常量一致 */
+  header { height:46px; flex:none; display:flex; align-items:center; gap:14px; padding:0 14px; border-bottom:1px solid var(--line); -webkit-app-region:drag; }
+  body.mac header { padding-left:84px; }
+  .brand { font-weight:700; font-size:15px; }
+  .tabs { display:flex; gap:4px; -webkit-app-region:no-drag; }
+  .tabs button { border:0; background:transparent; color:var(--muted); font-weight:400; padding:5px 14px; }
+  .tabs button.on { color:var(--text); background:#1e242d; }
+  .head-status { margin-left:auto; display:flex; align-items:center; gap:7px; font-size:12px; color:var(--muted); }
+  main { flex:1; overflow-y:auto; padding:22px 18px; }
+  .wrap { max-width:440px; margin:0 auto; }
+  .card { background:var(--panel); border:1px solid var(--line); border-radius:12px; padding:14px; margin-bottom:12px; }
+  .id { font-size:30px; font-weight:700; letter-spacing:2px; font-variant-numeric:tabular-nums; user-select:text; }
+  .muted { color:var(--muted); font-size:12px; }
+  .status { display:flex; align-items:center; gap:8px; margin-top:6px; }
+  .dot { width:9px; height:9px; border-radius:50%; background:#666; flex:none; }
+  .dot.on { background:var(--accent); box-shadow:0 0 8px var(--accent); }
+  .dot.bad { background:var(--danger); }
+  label { display:block; font-size:12px; color:var(--muted); margin-bottom:9px; }
+  input[type=text], input[type=password] { width:100%; margin-top:4px; background:#0f1319; border:1px solid var(--line); border-radius:8px; padding:8px 10px; color:var(--text); font:inherit; outline:none; user-select:text; }
+  input:focus { border-color:var(--accent); }
+  button { font:inherit; cursor:pointer; border:1px solid var(--accent); background:var(--accent); color:#04130e; font-weight:600; border-radius:8px; padding:8px 14px; }
+  button.sub { background:transparent; color:var(--text); border-color:var(--line); font-weight:400; }
+  .perm { display:flex; justify-content:space-between; padding:3px 0; }
+  .ok { color:var(--accent); } .no { color:var(--danger); }
+  .check { display:flex; align-items:center; gap:8px; color:var(--text); }
+  .rowb { display:flex; gap:8px; align-items:center; justify-content:space-between; }
+  .cta { display:flex; align-items:center; justify-content:space-between; gap:12px; }
+</style>
+</head>
+<body>
+  <header>
+    <span class="brand">SuperDesk</span>
+    <nav class="tabs">
+      <button data-tab="local" class="on">本机</button>
+      <button data-tab="remote">远程控制</button>
+    </nav>
+    <span class="head-status"><span class="dot" id="head-dot"></span><span id="head-state"></span></span>
+  </header>
+
+  <main>
+    <div class="wrap">
+      <div class="card">
+        <div class="muted">本机设备码</div>
+        <div class="id" id="dev-id">--- --- ---</div>
+        <div class="status"><span class="dot" id="dot"></span><span id="state">未连接</span></div>
+        <div class="muted" id="sess"></div>
+      </div>
+
+      <div class="card cta">
+        <div>
+          <div>控制其他设备</div>
+          <div class="muted">登录后可看到同一服务器下所有在线设备，也能用 SSH</div>
+        </div>
+        <button id="go-remote">去控制</button>
+      </div>
+
+      <div class="card">
+        <label>服务器地址<input type="text" id="server" placeholder="ws://your-server:8765" spellcheck="false"></label>
+        <label>接入密钥<input type="password" id="key" placeholder="服务端首次启动时打印的被控端接入密钥"></label>
+        <label>设备名称<input type="text" id="name"></label>
+        <div class="rowb">
+          <label class="check" style="margin:0"><input type="checkbox" id="auto"> 开机自动启动（后台运行）</label>
+          <button id="save">保存并连接</button>
+        </div>
+      </div>
+
+      <div class="card" id="perm-card">
+        <div class="perm"><span>屏幕录制权限</span><span id="p-screen"></span></div>
+        <div class="perm"><span>键鼠控制权限（辅助功能）</span><span id="p-access"></span></div>
+        <div class="muted" id="p-hint"></div>
+        <button class="sub" id="p-ask" style="margin-top:8px" hidden>去授权</button>
+      </div>
+      <p class="muted" style="text-align:center">关闭窗口后 SuperDesk 会留在托盘里继续待命，从托盘菜单退出。</p>
+    </div>
+  </main>
+
+  <script src="renderer.js"></script>
+</body>
+</html>

@@ -1,0 +1,297 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>远程终端</title>
+<link rel="stylesheet" href="vendor/xterm.css">
+<style>
+:root{--bg:#f3f4f6;--card:#fff;--fg:#1f2328;--muted:#6b7280;--line:#e2e5ea;--brand:#2563eb;--hover:#e8ebf0;--bad:#d9363e;--term:#0f1115}
+@media (prefers-color-scheme:dark){:root{--bg:#17191d;--card:#1f2228;--fg:#e6e8eb;--muted:#9aa1ab;--line:#30343c;--brand:#4b83f0;--hover:#2a2e36}}
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+html,body{height:100%;margin:0}
+body{background:var(--bg);color:var(--fg);font:13px/1.45 -apple-system,"PingFang SC","Microsoft YaHei","Segoe UI",sans-serif;display:flex;flex-direction:column;user-select:none;-webkit-user-select:none;cursor:default}
+button{font:inherit;color:inherit;background:none;border:0;border-radius:6px;padding:3px 8px;cursor:pointer}
+button:hover:not(:disabled){background:var(--hover)}
+button:disabled{opacity:.4;cursor:default}
+#bar{display:flex;align-items:center;gap:4px;padding:6px 8px 0;border-bottom:1px solid var(--line);min-height:38px}
+#tabs{display:flex;gap:2px;overflow-x:auto;min-width:0;flex:0 1 auto;scrollbar-width:none}
+#tabs::-webkit-scrollbar{display:none}
+.tab{display:flex;align-items:center;gap:6px;height:31px;padding:0 6px 0 12px;border:1px solid transparent;border-bottom:0;border-radius:8px 8px 0 0;color:var(--muted);white-space:nowrap;max-width:220px;flex:none}
+.tab:hover{background:var(--hover)}
+.tab.on{background:var(--term);border-color:var(--line);color:#e6e8eb}
+.tab .t{overflow:hidden;text-overflow:ellipsis}
+.tab .dot{width:7px;height:7px;border-radius:50%;background:#1a9f55;flex:none}
+.tab .dot.wait{background:#e0a400}.tab .dot.dead{background:#888}
+.tab .x{width:20px;height:20px;padding:0;line-height:18px;border-radius:5px;color:inherit;opacity:.7}
+.tab .x:hover{opacity:1;background:rgba(127,127,127,.25)}
+#add{position:relative}
+#add>button{width:30px;height:28px;padding:0;font-size:18px;line-height:1}
+#menu{position:absolute;left:0;top:32px;z-index:9;background:var(--card);border:1px solid var(--line);border-radius:9px;box-shadow:0 8px 24px rgba(0,0,0,.2);padding:4px;min-width:200px}
+#menu button{display:block;width:100%;text-align:left;padding:6px 10px}
+.grow{flex:1}
+#tools{display:flex;gap:2px;align-items:center;color:var(--muted)}
+#tools button{height:28px;min-width:30px}
+#fs{min-width:30px;text-align:center;font-variant-numeric:tabular-nums;font-size:12px}
+#main{flex:1;min-height:0;position:relative;background:var(--term)}
+.pane{position:absolute;inset:0;padding:6px 4px 4px 8px}
+.pane .xterm{height:100%}
+.note{position:absolute;left:12px;right:12px;bottom:10px;z-index:3;background:rgba(224,164,0,.15);border:1px solid rgba(224,164,0,.5);color:#f0c75a;border-radius:8px;padding:6px 10px;font-size:12px;display:flex;gap:8px;align-items:center}
+.note button{color:#f0c75a;margin-left:auto;flex:none}
+#msg{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;color:#c9ced6;font-size:14px;text-align:center;padding:24px;z-index:5;background:var(--term)}
+#msg .spin{width:22px;height:22px;border:2px solid #444;border-top-color:#9ab;border-radius:50%;animation:sp 1s linear infinite}
+@keyframes sp{to{transform:rotate(360deg)}}
+#msg button{border:1px solid #444;color:#e6e8eb}
+#toast{position:fixed;left:50%;bottom:22px;transform:translateX(-50%);background:rgba(20,22,26,.92);color:#fff;padding:7px 14px;border-radius:8px;font-size:12.5px;z-index:20;pointer-events:none}
+</style>
+</head>
+<body>
+<div id="bar">
+  <div id="tabs"></div>
+  <span id="add"><button id="add-btn" title="新标签页（⌘T / Ctrl+Shift+T）" disabled>＋</button><div id="menu" hidden></div></span>
+  <span class="grow"></span>
+  <span id="tools">
+    <button id="f-dec" title="缩小字体（⌘- / Ctrl+-）">A−</button><span id="fs"></span><button id="f-inc" title="放大字体（⌘= / Ctrl+=）">A+</button>
+    <button id="b-copy" title="复制选中的文字（⌘C / Ctrl+Shift+C）">复制</button>
+    <button id="b-paste" title="粘贴（⌘V / Ctrl+Shift+V）">粘贴</button>
+  </span>
+</div>
+<div id="main"><div id="msg"><div class="spin"></div><div id="msg-t">正在连接…</div></div></div>
+<div id="toast" hidden></div>
+<script src="vendor/xterm.js"></script>
+<script src="vendor/addon-fit.js"></script>
+<script>
+'use strict';
+const T = window.__SD_TERM || {};
+const invoke = (cmd, args) => window.__TAURI__.core.invoke(cmd, args);
+const $ = (s) => document.querySelector(s);
+const MAC = /Mac/.test(navigator.platform);
+const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
+let toastTimer = 0;
+function toast(t, ms = 2500) { const b = $('#toast'); b.textContent = t; b.hidden = false; clearTimeout(toastTimer); toastTimer = setTimeout(() => (b.hidden = true), ms); }
+document.title = '终端 · ' + (T.name || T.device || '');
+
+// ---------- 字体大小（记住） ----------
+let fontSize = 14;
+try { fontSize = Math.min(28, Math.max(9, parseInt(localStorage.getItem('sd_term_fs'), 10) || 14)); } catch {}
+function setFont(n) {
+  fontSize = Math.min(28, Math.max(9, n));
+  try { localStorage.setItem('sd_term_fs', String(fontSize)); } catch {}
+  $('#fs').textContent = fontSize;
+  for (const t of tabs.values()) { t.term.options.fontSize = fontSize; t.refit(); requestAnimationFrame(() => setTimeout(() => t.refit(), 30)); }
+}
+
+// ---------- 标签页 ----------
+let shells = [];        // [{id,name}]，第一项是默认
+let osName = '';
+let ready = false;
+let seq = 1;
+let cur = 0;
+const tabs = new Map(); // 编号 → { term, fit, pane, tab, state, title, cols, rows }
+
+function newTab(shell) {
+  if (!ready) return;
+  const id = seq++;
+  const pane = el('div', 'pane');
+  $('#main').append(pane);
+  const term = new Terminal({
+    fontFamily: MAC ? 'Menlo, "PingFang SC", monospace' : 'Consolas, "Cascadia Mono", "Microsoft YaHei", monospace',
+    fontSize, cursorBlink: true, scrollback: 10000, allowProposedApi: true, macOptionIsMeta: true,
+    theme: { background: '#0f1115', selectionBackground: '#3a4a6b' },
+  });
+  const fit = new FitAddon.FitAddon();
+  term.loadAddon(fit);
+  term.open(pane);
+  const tab = el('div', 'tab');
+  const dot = el('span', 'dot wait'); const name = el('span', 't', shellName(shell)); const x = el('button', 'x', '×');
+  x.title = '关闭这个标签页';
+  tab.append(dot, name, x);
+  tab.onclick = () => select(id);
+  x.onclick = (e) => { e.stopPropagation(); closeTab(id); };
+  $('#tabs').append(tab);
+  const t = { id, term, fit, pane, tab, dot, name, state: 'opening', cols: 0, rows: 0, note: null };
+  t.sync = () => {
+    if (t.state === 'open' && (term.cols !== t.cols || term.rows !== t.rows)) {
+      t.cols = term.cols; t.rows = term.rows;
+      invoke('term_send', { id: T.id, msg: { t: 'resize', id, cols: term.cols, rows: term.rows } }).catch(() => {});
+    }
+  };
+  t.refit = () => {
+    if (pane.hidden) return;
+    try { fit.fit(); } catch {}
+    t.sync();
+  };
+  // 字号变了以后 xterm 要过一会儿才重新量好字符大小，所以以它自己报的尺寸变化为准
+  term.onResize(() => t.sync());
+  tabs.set(id, t);
+  term.onData((d) => { if (t.state === 'open') invoke('term_input', { id: T.id, term: id, data: d }).catch((e) => toast(String(e))); });
+  term.attachCustomKeyEventHandler((e) => keyHandler(e, t));
+  select(id);
+  try { fit.fit(); } catch {}
+  term.write('\x1b[90m正在打开 ' + shellName(shell) + '…\x1b[0m\r\n');
+  invoke('term_send', { id: T.id, msg: { t: 'open', id, cols: term.cols, rows: term.rows, shell: shell || '' } }).catch((e) => fail(t, String(e)));
+  return id;
+}
+function shellName(id) { const s = shells.find((x) => x.id === id) || shells[0]; return s ? s.name.replace(/（.*）/, '') : '终端'; }
+function select(id) {
+  cur = id;
+  for (const t of tabs.values()) { const on = t.id === id; t.pane.hidden = !on; t.tab.classList.toggle('on', on); }
+  const t = tabs.get(id);
+  if (t) { t.refit(); t.term.focus(); t.tab.scrollIntoView({ block: 'nearest' }); }
+}
+function closeTab(id) {
+  const t = tabs.get(id);
+  if (!t) return;
+  if (t.state === 'open' || t.state === 'opening') invoke('term_send', { id: T.id, msg: { t: 'close', id } }).catch(() => {});
+  t.term.dispose(); t.pane.remove(); t.tab.remove(); tabs.delete(id);
+  if (cur === id) { const rest = [...tabs.keys()]; if (rest.length) select(rest[rest.length - 1]); }
+  if (!tabs.size && ready) newTab(shells[0] && shells[0].id);
+}
+function fail(t, why) {
+  t.state = 'dead'; t.dot.className = 'dot dead';
+  t.term.write('\r\n\x1b[31m' + why + '\x1b[0m\r\n');
+}
+function showNote(t, text) {
+  const n = el('div', 'note'); n.append(el('span', null, text));
+  const b = el('button', null, '知道了'); b.onclick = () => n.remove(); n.append(b);
+  t.pane.append(n);
+}
+
+// ---------- 被控端发来的消息 ----------
+function onMsg(m) {
+  if (m.t === 'hello') {
+    shells = m.shells || []; osName = m.os || '';
+    ready = true; $('#add-btn').disabled = false;
+    $('#msg').hidden = true;
+    if (!tabs.size) newTab(shells[0] && shells[0].id);
+    return;
+  }
+  const t = tabs.get(m.id);
+  if (!t) return;
+  if (m.t === 'pending') {
+    t.term.write('\x1b[33m正在等待对方电脑前的人同意打开终端（最长一分钟）…\x1b[0m\r\n');
+  } else if (m.t === 'opened') {
+    t.state = 'open'; t.dot.className = 'dot';
+    t.name.textContent = m.title || t.name.textContent;
+    t.pid = m.pid;
+    t.term.reset();
+    if (m.note) showNote(t, m.note);
+    t.cols = 0; t.refit();
+    if (T.test) testStep('opened', t);
+  } else if (m.t === 'error') {
+    fail(t, m.message || '打开失败');
+    if (T.test) testStep('error', t, m.message);
+  } else if (m.t === 'exit') {
+    t.state = 'dead'; t.dot.className = 'dot dead';
+    t.term.write('\r\n\x1b[90m[进程已退出，退出码 ' + m.code + '。按回车关闭这个标签页]\x1b[0m\r\n');
+  }
+}
+function b64(d) { const s = atob(d); const u = new Uint8Array(s.length); for (let i = 0; i < s.length; i++) u[i] = s.charCodeAt(i); return u; }
+function onState(state, message) {
+  if (state === 'ready') {
+    invoke('term_send', { id: T.id, msg: { t: 'hello' } }).catch((e) => onState('closed', String(e)));
+  } else if (state === 'closed') {
+    ready = false; $('#add-btn').disabled = true;
+    for (const t of tabs.values()) if (t.state !== 'dead') fail(t, '连接已断开：' + (message || ''));
+    if (!tabs.size) { $('#msg').hidden = false; $('#msg').replaceChildren(el('div', null, message || '连接已断开'), el('div', null, '关掉这个窗口后重新打开即可重连')); }
+    if (T.test) report({ ok: false, error: '连接断开：' + message });
+  }
+}
+window.__TAURI__.event.listen('term', (e) => {
+  const p = e.payload || {};
+  if (p.k === 'data') { const t = tabs.get(p.id); if (t) { t.term.write(b64(p.d)); if (T.test) testData(t); } }
+  else if (p.k === 'msg') onMsg(p.m || {});
+  else if (p.k === 'state') onState(p.state, p.message);
+});
+invoke('term_state', { id: T.id }).then((s) => { if (s.state !== 'connecting') onState(s.state, s.message); }).catch((e) => onState('closed', String(e)));
+
+// ---------- 新标签页菜单 ----------
+$('#add-btn').onclick = (e) => {
+  e.stopPropagation();
+  if (shells.length <= 1) return newTab(shells[0] && shells[0].id);
+  const m = $('#menu');
+  m.replaceChildren(...shells.map((s) => { const b = el('button', null, s.name); b.onclick = () => { m.hidden = true; newTab(s.id); }; return b; }));
+  m.hidden = !m.hidden;
+};
+document.addEventListener('click', () => ($('#menu').hidden = true));
+
+// ---------- 复制粘贴、快捷键 ----------
+async function copySel() {
+  const t = tabs.get(cur); const s = t && t.term.getSelection();
+  if (!s) return toast('先用鼠标选中要复制的文字');
+  try { await invoke('term_clip', { set: s }); toast('已复制'); } catch (e) { toast('复制失败：' + e); }
+}
+async function paste() {
+  const t = tabs.get(cur); if (!t || t.state !== 'open') return;
+  try { const s = await invoke('term_clip', { set: null }); if (s) t.term.paste(s); } catch (e) { toast('读取剪贴板失败：' + e); }
+}
+$('#b-copy').onclick = copySel;
+$('#b-paste').onclick = paste;
+$('#f-dec').onclick = () => setFont(fontSize - 1);
+$('#f-inc').onclick = () => setFont(fontSize + 1);
+function keyHandler(e, t) {
+  if (e.type !== 'keydown') return true;
+  const mod = MAC ? e.metaKey : (e.ctrlKey && e.shiftKey);
+  const zoom = MAC ? e.metaKey : e.ctrlKey;
+  const k = e.key.toLowerCase();
+  if (t.state === 'dead' && e.key === 'Enter') { closeTab(t.id); return false; }
+  if (mod && k === 'c') { if (t.term.hasSelection() || MAC) copySel(); return false; }
+  if (mod && k === 'v') { paste(); return false; }
+  if (mod && k === 't') { newTab(shells[0] && shells[0].id); return false; }
+  if (mod && k === 'w') { closeTab(t.id); return false; }
+  if (zoom && (k === '=' || k === '+')) { setFont(fontSize + 1); return false; }
+  if (zoom && k === '-') { setFont(fontSize - 1); return false; }
+  if (zoom && k === '0') { setFont(14); return false; }
+  if (MAC && e.metaKey && /^[1-9]$/.test(k)) { const ids = [...tabs.keys()]; if (ids[+k - 1]) select(ids[+k - 1]); return false; }
+  return true;
+}
+// 窗口大小变化：重新排版并告诉被控端
+new ResizeObserver(() => { const t = tabs.get(cur); if (t) t.refit(); }).observe($('#main'));
+$('#fs').textContent = fontSize;
+
+// ---------- 自测（SUPERDESK_TERM_TEST）：自动跑一遍 ls / 中文 / top / resize / 关闭后进程清理，结果交回本机程序 ----------
+const R = { checks: {} };
+let testPhase = 0, waitFor = null;
+function buf(t) { const b = t.term.buffer.active; const out = []; for (let i = 0; i < b.length; i++) { const l = b.getLine(i); if (l) out.push(l.translateToString(true)); } return out.join('\n'); }
+function testData(t) { if (waitFor && waitFor.re.test(buf(t))) { const w = waitFor; waitFor = null; w.ok(); } }
+function expect(t, re, ms) { return new Promise((ok) => { waitFor = { re, ok: () => ok(true) }; testData(t); setTimeout(() => { if (waitFor && waitFor.re === re) { waitFor = null; ok(false); } }, ms); }); }
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const send = (t, s) => invoke('term_input', { id: T.id, term: t.id, data: s });
+function report(r) { invoke('term_test_report', { text: JSON.stringify(r) }); }
+async function testStep(ev, t, why) {
+  if (ev === 'error') return report({ ok: false, error: why });
+  testPhase++;
+  if (testPhase === 1) {
+    R.pid = t.pid; R.mode = t.name.textContent;
+    await sleep(1500);
+    await send(t, 'sleep 4321 & echo BG=$!\r');
+    await send(t, 'echo "中文输出测试：你好，世界"; ls -d /Applications /Users\r');
+    R.checks.chinese = await expect(t, /中文输出测试：你好，世界/, 5000);
+    R.checks.ls = await expect(t, /\/Applications\s*\n?.*\/Users|\/Users/, 5000);
+    const m = buf(t).match(/BG=(\d+)/); R.bgPid = m ? m[1] : '';
+    await send(t, 'top\r');
+    R.checks.top = await expect(t, /Load Avg|PID\s+COMMAND/, 6000);
+    R.topAlt = t.term.buffer.active.type;     // 全屏程序应该切到 alternate 缓冲区
+    await send(t, 'q');
+    await sleep(800);
+    R.afterTopNormal = t.term.buffer.active.type;
+    setFont(fontSize + 4); await sleep(600);
+    await send(t, 'stty size\r');
+    const want = t.term.rows + ' ' + t.term.cols;
+    R.sizeWant = want;
+    R.checks.resize = await expect(t, new RegExp('^' + want + '$', 'm'), 4000);
+    if (!R.checks.resize) R.sttyGot = (buf(t).match(/^\d+ \d+$/mg) || []).join(',');
+    setFont(fontSize - 4);
+    closeTab(t.id);        // 关闭：被控端应该把 shell 和后台的 sleep 一起清理掉
+    await sleep(4500);
+  } else if (testPhase === 2) {
+    await sleep(1200);
+    await send(t, 'ps -o pid= -p ' + R.pid + ' ' + R.bgPid + ' | wc -l | sed "s/^ */LEFT=/"\r');
+    R.checks.cleanup = await expect(t, /^LEFT=0$/m, 5000);
+    R.ok = Object.values(R.checks).every(Boolean);
+    report(R);
+  }
+}
+</script>
+</body>
+</html>

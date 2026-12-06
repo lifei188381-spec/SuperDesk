@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>__TITLE__ - 远程桌面</title>
+<style>
+*{box-sizing:border-box}html,body{height:100%;margin:0;background:#0d1117;color:#e6edf3;font:14px/1.5 -apple-system,"Segoe UI","Microsoft YaHei",sans-serif;overflow:hidden;user-select:none;-webkit-user-select:none}
+#bar{position:fixed;left:50%;top:0;transform:translateX(-50%);z-index:5;display:flex;gap:6px;align-items:center;background:rgba(22,27,34,.92);border:1px solid #30363d;border-top:0;border-radius:0 0 10px 10px;padding:5px 10px;transition:transform .2s}
+#bar.hide{transform:translate(-50%,-88%)}
+#bar b{margin-right:6px;max-width:220px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#bar .st{font-size:12px;color:#8b949e;margin-right:6px}
+button{font:inherit;border:1px solid #30363d;background:#21262d;color:#e6edf3;border-radius:7px;padding:4px 10px;cursor:pointer}
+button:hover{border-color:#12b886}button.primary{background:#12b886;border-color:#12b886;color:#fff;font-weight:600}
+#wrap{position:fixed;inset:0;display:flex;align-items:center;justify-content:center}
+canvas{max-width:100%;max-height:100%;outline:none;cursor:none;image-rendering:auto;background:#000}
+canvas.local{cursor:default}
+#login{position:fixed;inset:0;z-index:6;display:flex;align-items:center;justify-content:center;background:radial-gradient(ellipse at center,#1c2430,#0d1117)}
+#card{width:340px;background:#161b22;border:1px solid #30363d;border-radius:14px;padding:22px;box-shadow:0 16px 48px rgba(0,0,0,.5)}
+#card h1{font-size:17px;margin:0 0 2px}#card p{margin:0 0 14px;color:#8b949e;font-size:12.5px}
+label{display:block;font-size:12.5px;color:#8b949e;margin-top:10px}
+input{width:100%;margin-top:4px;font:inherit;padding:8px 10px;border:1px solid #30363d;border-radius:8px;background:#0d1117;color:#e6edf3}
+input:focus{outline:2px solid #12b886;outline-offset:-1px}
+#err{color:#ff7b72;font-size:12.5px;min-height:18px;margin:10px 0 0;white-space:pre-wrap;user-select:text;-webkit-user-select:text}
+#card button{width:100%;margin-top:6px;padding:9px}
+</style></head><body>
+<div id="bar" class="hide"><b>__TITLE__</b><span class="st" id="st"></span>
+  <button id="b-cad" title="向远程电脑发送 Ctrl+Alt+Del">Ctrl+Alt+Del</button>
+  <button id="b-cur" title="同时显示本机的鼠标指针（远程指针有延迟时方便对准）">本机指针</button>
+  <button id="b-full">全屏</button><button id="b-bye">断开</button></div>
+<div id="wrap"><canvas id="cv" tabindex="0" width="1280" height="720"></canvas></div>
+<div id="login"><form id="card" autocomplete="off">
+  <h1>远程桌面 · __TITLE__</h1><p>输入对方 Windows 的账号和密码。账号密码只在本机使用，不经过 SuperDesk 服务器。</p>
+  <label>用户名<input id="u" autocapitalize="off" spellcheck="false" placeholder="例如 Administrator"></label>
+  <label>密码<input id="p" type="password"></label>
+  <label>域（一般留空）<input id="d" autocapitalize="off" spellcheck="false"></label>
+  <p id="err"></p><button class="primary" id="go" type="submit">连接</button>
+</form></div>
+<script>
+const $ = (id) => document.getElementById(id);
+const cv = $('cv'), ctx = cv.getContext('2d');
+const ws = new WebSocket(`ws://${location.host}/ws?t=__TOKEN__`); ws.binaryType = 'arraybuffer';
+let live = false;
+const send = (o) => ws.readyState === 1 && ws.send(JSON.stringify(o));
+// 上次用过的用户名记在本机（密码不记）
+$('u').value = localStorage.getItem('rdp_user_' + '__TITLE__') || ''; ($('u').value ? $('p') : $('u')).focus();
+$('card').onsubmit = (e) => {
+  e.preventDefault(); $('err').textContent = '';
+  if (!$('u').value.trim()) { $('err').textContent = '请输入用户名'; return; }
+  localStorage.setItem('rdp_user_' + '__TITLE__', $('u').value.trim());
+  $('go').disabled = true; $('go').textContent = '正在连接…';
+  // 远程桌面的分辨率取窗口当前大小
+  send({ t: 'connect', user: $('u').value.trim(), pass: $('p').value, domain: $('d').value.trim(), w: Math.round(innerWidth * devicePixelRatio > 2560 ? innerWidth : innerWidth), h: Math.round(innerHeight) });
+};
+ws.onmessage = (ev) => {
+  if (typeof ev.data === 'string') {
+    const m = JSON.parse(ev.data);
+    if (m.t !== 'state') return;
+    if (m.s === 'connected') {
+      cv.width = m.w; cv.height = m.h; live = true; $('p').value = '';
+      $('login').style.display = 'none'; $('bar').classList.remove('hide'); $('st').textContent = `${m.w}×${m.h}`; cv.focus();
+      setTimeout(() => $('bar').classList.add('hide'), 2500);
+    } else if (m.s === 'error') {
+      $('err').textContent = m.msg || '连接失败'; $('go').disabled = false; $('go').textContent = '连接'; $('p').select();
+    } else if (m.s === 'closed') {
+      live = false; $('login').style.display = 'flex'; $('go').disabled = true; $('go').textContent = '已断开';
+      $('err').textContent = m.msg || '已断开。关闭这个窗口，回到 SuperDesk 重新打开即可再次连接。';
+    }
+    return;
+  }
+  // 画面：前 8 字节是这一块的位置和大小，后面是像素
+  const v = new DataView(ev.data), x = v.getUint16(0, true), y = v.getUint16(2, true), w = v.getUint16(4, true), h = v.getUint16(6, true);
+  if (w && h) ctx.putImageData(new ImageData(new Uint8ClampedArray(ev.data, 8, w * h * 4), w, h), x, y);
+};
+ws.onclose = () => { if (live) { live = false; $('login').style.display = 'flex'; $('err').textContent = '连接已断开。'; $('go').disabled = true; $('go').textContent = '已断开'; } };
+
+// 鼠标：按画布实际显示的大小换算成远程桌面上的坐标
+const pos = (e) => { const r = cv.getBoundingClientRect(); return { x: Math.max(0, Math.min(cv.width - 1, Math.round((e.clientX - r.left) * cv.width / r.width))), y: Math.max(0, Math.min(cv.height - 1, Math.round((e.clientY - r.top) * cv.height / r.height))) }; };
+let lastMove = 0, pend = null;
+cv.addEventListener('mousemove', (e) => { if (!live) return; pend = pos(e); const now = performance.now(); if (now - lastMove > 12) { lastMove = now; send({ t: 'mouse', ...pend }); pend = null; } });
+setInterval(() => { if (pend && live) { send({ t: 'mouse', ...pend }); pend = null; } }, 16);
+cv.addEventListener('mousedown', (e) => { if (!live) return; e.preventDefault(); cv.focus(); send({ t: 'mouse', ...pos(e) }); send({ t: 'btn', b: e.button, down: true }); });
+window.addEventListener('mouseup', (e) => { if (live) send({ t: 'btn', b: e.button, down: false }); });
+cv.addEventListener('contextmenu', (e) => e.preventDefault());
+cv.addEventListener('wheel', (e) => { if (!live) return; e.preventDefault(); const k = e.deltaMode === 1 ? 40 : 1; if (e.deltaY) send({ t: 'wheel', d: Math.round(-e.deltaY * k * 1.2), v: true }); if (e.deltaX) send({ t: 'wheel', d: Math.round(e.deltaX * k * 1.2), v: false }); }, { passive: false });
+
+// 键盘：按物理键位（event.code）换成扫描码，[扫描码, 是否扩展键]
+const SC = { Escape: [1], Digit1: [2], Digit2: [3], Digit3: [4], Digit4: [5], Digit5: [6], Digit6: [7], Digit7: [8], Digit8: [9], Digit9: [10], Digit0: [11], Minus: [12], Equal: [13], Backspace: [14], Tab: [15],
+  KeyQ: [16], KeyW: [17], KeyE: [18], KeyR: [19], KeyT: [20], KeyY: [21], KeyU: [22], KeyI: [23], KeyO: [24], KeyP: [25], BracketLeft: [26], BracketRight: [27], Enter: [28], ControlLeft: [29],
+  KeyA: [30], KeyS: [31], KeyD: [32], KeyF: [33], KeyG: [34], KeyH: [35], KeyJ: [36], KeyK: [37], KeyL: [38], Semicolon: [39], Quote: [40], Backquote: [41], ShiftLeft: [42], Backslash: [43],
+  KeyZ: [44], KeyX: [45], KeyC: [46], KeyV: [47], KeyB: [48], KeyN: [49], KeyM: [50], Comma: [51], Period: [52], Slash: [53], ShiftRight: [54], NumpadMultiply: [55], AltLeft: [56], Space: [57], CapsLock: [58],
+  F1: [59], F2: [60], F3: [61], F4: [62], F5: [63], F6: [64], F7: [65], F8: [66], F9: [67], F10: [68], NumLock: [69], ScrollLock: [70],
+  Numpad7: [71], Numpad8: [72], Numpad9: [73], NumpadSubtract: [74], Numpad4: [75], Numpad5: [76], Numpad6: [77], NumpadAdd: [78], Numpad1: [79], Numpad2: [80], Numpad3: [81], Numpad0: [82], NumpadDecimal: [83],
+  IntlBackslash: [86], F11: [87], F12: [88],
+  NumpadEnter: [28, 1], ControlRight: [29, 1], NumpadDivide: [53, 1], PrintScreen: [55, 1], AltRight: [56, 1], Home: [71, 1], ArrowUp: [72, 1], PageUp: [73, 1], ArrowLeft: [75, 1], ArrowRight: [77, 1],
+  End: [79, 1], ArrowDown: [80, 1], PageDown: [81, 1], Insert: [82, 1], Delete: [83, 1], MetaLeft: [91, 1], MetaRight: [92, 1], ContextMenu: [93, 1] };
+// Mac 键盘控制 Windows：⌘ 当作 Ctrl 用（复制粘贴等快捷键顺手），Win 键用右 ⌘
+const MAC = /Mac/.test(navigator.userAgent);
+const key = (e, down) => {
+  if (!live || document.activeElement !== cv) return;
+  let s = SC[e.code]; if (!s) return;
+  if (MAC && e.code === 'MetaLeft') s = SC.ControlLeft;
+  e.preventDefault(); send({ t: 'key', code: s[0], ext: !!s[1], down });
+};
+window.addEventListener('keydown', (e) => key(e, true));
+window.addEventListener('keyup', (e) => key(e, false));
+// 窗口失去焦点时把按着的键都松开，免得远程那边卡键
+window.addEventListener('blur', () => live && send({ t: 'release' }));
+
+$('b-cad').onclick = () => { for (const [c, x] of [[29], [56], [83, 1]]) send({ t: 'key', code: c, ext: !!x, down: true }); for (const [c, x] of [[83, 1], [56], [29]]) send({ t: 'key', code: c, ext: !!x, down: false }); cv.focus(); };
+$('b-cur').onclick = () => { cv.classList.toggle('local'); cv.focus(); };
+$('b-full').onclick = () => { document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen().catch(() => {}); cv.focus(); };
+$('b-bye').onclick = () => { send({ t: 'bye' }); };
+// 工具栏：鼠标移到窗口最上沿时滑出来
+document.addEventListener('mousemove', (e) => { if (live) $('bar').classList.toggle('hide', e.clientY > 46); });
+</script></body></html>

@@ -1,0 +1,91 @@
+{
+  "name": "superdesk",
+  "version": "0.3.0",
+  "description": "SuperDesk 远程桌面（控制端 + 被控端一体）",
+  "private": true,
+  "main": "host/main.js",
+  "scripts": {
+    "server": "node server/index.js",
+    "host": "electron .",
+    "set-password": "node server/index.js --set-password",
+    "sdlog": "node server/sdlog.js",
+    "test": "node --test \"server/test/*.test.js\"",
+    "dist:win": "electron-builder --win nsis --x64",
+    "dist:mac": "electron-builder --mac"
+  },
+  "dependencies": {
+    "@nut-tree-fork/nut-js": "^4.2.6",
+    "@xterm/addon-fit": "^0.10.0",
+    "@xterm/xterm": "^5.5.0",
+    "node-turn": "^0.0.6",
+    "ssh2": "^1.16.0",
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "electron": "^33.2.0",
+    "electron-builder": "^26.18.0"
+  },
+  "author": "SuperDesk",
+  "build": {
+    "appId": "local.superdesk.host",
+    "productName": "SuperDesk",
+    "npmRebuild": false,
+    "directories": {
+      "output": "dist"
+    },
+    "files": [
+      "host/**",
+      "package.json",
+      "!node_modules/{ssh2,cpu-features,node-turn,ws,@xterm,nan,buildcheck}/**"
+    ],
+    "asarUnpack": [
+      "node_modules/@nut-tree-fork/libnut-*/**"
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "signAndEditExecutable": false,
+      "artifactName": "SuperDesk-Setup-${version}-win-x64.exe",
+      "files": [
+        "!node_modules/@nut-tree-fork/{libnut-darwin,libnut-linux,node-mac-permissions}/**"
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "shortcutName": "SuperDesk"
+    },
+    "toolsets": {
+      "nsis": "1.2.1"
+    },
+    "mac": {
+      "target": [
+        {
+          "target": "dmg",
+          "arch": [
+            "arm64",
+            "x64"
+          ]
+        }
+      ],
+      "category": "public.app-category.utilities",
+      "identity": null,
+      "artifactName": "SuperDesk-${version}-mac-${arch}.${ext}",
+      "files": [
+        "!node_modules/@nut-tree-fork/{libnut-win32,libnut-linux}/**"
+      ],
+      "extendInfo": {
+        "NSDesktopFolderUsageDescription": "远程传输文件时需要访问桌面文件夹",
+        "NSDocumentsFolderUsageDescription": "远程传输文件时需要访问文稿文件夹",
+        "NSDownloadsFolderUsageDescription": "远程传输文件时需要访问下载文件夹",
+        "NSAppleEventsUsageDescription": "远程控制时需要模拟键盘鼠标"
+      }
+    }
+  }
+}

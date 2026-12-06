@@ -1,0 +1,61 @@
+// 设备分组（同账号 / 各分组 / 最近连接 / 管理员可见）与按设备码查找，逻辑与旧页面一致
+import { computed } from 'vue';
+import { st, selfId, loggedIn, invoke } from './store';
+import { toast } from '@/common/theme';
+
+function deviceGroups(t, self) {
+  const book = t.book || {};
+  const byId = new Map(t.devices.map((d) => [d.id, d]));
+  const info = (id) => { const d = byId.get(id), b = book[id] || {}; return { id, name: (d && d.name) || b.name || id, platform: (d && d.platform) || b.platform || '', via: (d && d.via) || '', lan: (d && d.lan) || '', pub: (d && d.pub) || '', parent: (d && d.parent) || '', version: (d && d.version) || '', seen: (d && d.seen) || 0, online: !!(d && d.online !== false), mine: !!(d && d.mine), guestOk: !d || d.guestOk !== false, remark: b.remark || '', tag: b.tag || '', last: b.last || 0, pass: !!b.pass, admin: !!(d && d.admin), wp: (d && d.wp) || 0, wol: !!(d && d.wol) }; };
+  const sortFn = (a, b) => b.online - a.online || (a.remark || a.name).localeCompare(b.remark || b.name);
+  const mine = t.devices.filter((d) => d.mine).map((d) => info(d.id)).sort((a, b) => (b.id === self) - (a.id === self) || sortFn(a, b));
+  const others = Object.keys(book).filter((id) => !(byId.get(id) || {}).mine).map(info);
+  const tags = [...new Set(others.filter((d) => d.tag).map((d) => d.tag))].sort((a, b) => a.localeCompare(b));
+  const groups = [];
+  if (mine.length) groups.push({ title: '同账号的设备', list: mine });
+  tags.forEach((tag) => groups.push({ title: tag, list: others.filter((d) => d.tag === tag).sort(sortFn) }));
+  const hist = others.filter((d) => !d.tag && d.last).sort((a, b) => b.last - a.last).slice(0, 12);
+  if (hist.length) groups.push({ title: '最近连接', list: hist });
+  // 经某台设备桥接上线的子内网设备，跟着它的桥接点走：桥接点在哪个分组，它就挂在那个分组里桥接点的下面
+  const where = new Map(); groups.forEach((g) => g.list.forEach((d) => where.set(d.id, g)));
+  for (const d of t.devices) {
+    const pg = d.parent && where.get(d.parent);
+    if (!pg || d.id === self) continue;
+    const cg = where.get(d.id);
+    if (cg === pg) continue;
+    if (cg) cg.list = cg.list.filter((x) => x.id !== d.id);
+    pg.list.push(info(d.id)); where.set(d.id, pg);
+  }
+  for (let i = groups.length - 1; i >= 0; i--) if (!groups[i].list.length) groups.splice(i, 1);
+  // 管理员能看到其余所有登记过的设备：单独一组，不和“同账号”混在一起
+  const shown = new Set(groups.flatMap((g) => g.list.map((d) => d.id)));
+  const rest = t.devices.filter((d) => d.admin && !d.mine && !shown.has(d.id)).map((d) => info(d.id)).sort(sortFn);
+  const restKeep = [];
+  for (const d of rest) { const pg = d.parent && where.get(d.parent); if (pg) { pg.list.push(d); where.set(d.id, pg); } else restKeep.push(d); }
+  if (restKeep.length) groups.push({ title: '其他设备（管理员可见）', list: restKeep });
+  return { groups, tags };
+}
+
+export const grouped = computed(() => (st.t && loggedIn.value ? deviceGroups(st.t, selfId.value) : { groups: [], tags: [] }));
+export const devIndex = computed(() => new Map(grouped.value.groups.flatMap((g) => g.list.map((d) => [d.id, d]))));
+// 当前选中的设备：没选或选的已经不在了，默认第一台不是本机的在线设备
+export const cur = computed(() => {
+  const idx = devIndex.value;
+  if (st.selId && idx.has(st.selId)) return idx.get(st.selId);
+  const first = [...idx.values()].find((d) => d.id !== selfId.value && d.online) || [...idx.values()][0];
+  return first || null;
+});
+
+export function openDlg(dev, tip) { st.dlg = { dev, tags: grouped.value.tags, tip: tip || '' }; }
+
+// 文件传输：对方是 0.12.15 及以上就开独立的双栏文件传输窗口；更老的版本不支持
+export const newEnough = (v) => { const p = String(v || '').split('.').map((x) => parseInt(x, 10) || 0); return p[0] > 0 || p[1] > 12 || (p[1] === 12 && p[2] >= 15); };
+export async function openRemote(d, mode, view, files) {
+  if (!d.mine && !d.admin && !d.pass) { openDlg(d, '先填上这台设备的验证码或访问密码'); return false; }
+  await invoke('open_remote', { device: d.id, name: d.remark || d.name, mode, view, files, pass: null });
+  return true;
+}
+export async function openFiles(d) {
+  if (!newEnough(d.version)) return toast('对方的版本太旧（' + (d.version || '未知') + '），升级到 0.12.15 以上才能传文件');
+  await invoke('open_files', { device: d.id, name: d.remark || d.name });
+}

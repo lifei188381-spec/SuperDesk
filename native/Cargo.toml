@@ -1,0 +1,152 @@
+[package]
+name = "superdesk"
+version = "0.12.77"
+edition = "2021"
+description = "SuperDesk 远程桌面（被控端 + 界面一体）"
+
+[[bin]]
+name = "superdesk"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [], optional = true }
+
+[dependencies]
+anyhow = "1"
+# 隐私屏动态场景：用系统字体渲染文字（纯 Rust，支持 .ttc 字体集合）
+fontdue = "0.9"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "fs", "io-util", "net"] }
+tokio-tungstenite = "0.30"
+futures-util = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+webrtc = "0.21"
+rtc = "0.21"
+async-trait = "0.1"
+bytes = "1"
+openh264 = { version = "0.9", optional = true }
+enigo = "0.6"
+arboard = "3"
+# 剪贴板图片在两端之间按 PNG 传（Cargo.lock 里本来就有，经 tauri 引入）
+png = "0.18"
+rand = "0.9"
+base64 = "0.22"
+dirs = "6"
+hostname = "0.4"
+log = "0.4"
+env_logger = "0.11"
+tauri = { version = "2", features = ["tray-icon"], optional = true }
+tauri-plugin-single-instance = { version = "2", optional = true }
+ed25519-dalek = "2"
+sha2 = "0.10"
+# 桥接点上的精简中继（src/bridge_turn.rs）校验请求用
+hmac = "0.12"
+sha1 = "0.10"
+md-5 = "0.10"
+ureq = "2"
+if-addrs = "0.13"
+# 声音回传 / 麦克风（src/audio/）：libopus 转译成的纯 Rust 版，不需要 cmake / C 编译器，交叉编译 Windows 也直接过
+unsafe-libopus = "0.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+core-foundation = "0.10"
+screencapturekit = "12"
+# 远程开机取网卡 MAC（getifaddrs）、常用软件取图标（NSWorkspace）、远程终端的伪终端（openpty / setsid / ioctl，见 src/pty.rs）
+libc = "0.2"
+# 隐私屏 / 画笔的遮罩窗口（src/overlay_mac.rs）直接发 Objective-C 消息用；版本和 Tauri 已经引入的一致
+objc2 = "0.6"
+
+[target.'cfg(windows)'.dependencies]
+# 隐私屏保自定义图片（JPEG）在被控端解码（src/overlay_win.rs）
+zune-jpeg = "0.5"
+windows-service = "0.8"
+winreg = "0.55"
+# 手柄：经 ViGEmBus 驱动虚拟 Xbox 360 手柄（纯 Rust 直接发 IOCTL，不带 DLL；驱动需用户自行安装）
+vigem-client = "0.1"
+xcap = { version = "0.9", optional = true }
+windows = { version = "0.62", features = [
+  "Foundation",
+  "Graphics",
+  "Graphics_Capture",
+  "Graphics_DirectX",
+  "Graphics_DirectX_Direct3D11",
+  "Win32_Foundation",
+  "Win32_Graphics_Direct3D",
+  "Win32_Graphics_Direct3D11",
+  # 远控窗口的原生解码：画面经 DirectComposition 放在 WebView2 下面（src/ndec/）
+  "Win32_Graphics_DirectComposition",
+  "Win32_Graphics_Dxgi",
+  "Win32_Graphics_Dxgi_Common",
+  "Win32_Graphics_Gdi",
+  "Win32_Media",
+  "Win32_Media_Audio",
+  # 被控静音（src/localmute.rs）
+  "Win32_Media_Audio_Endpoints",
+  "Win32_System_Com_StructuredStorage",
+  "Win32_Devices_Display",
+  # 虚拟屏驱动（MttVDD）的安装、启停：src/vdisplay/win.rs
+  "Win32_Devices_DeviceAndDriverInstallation",
+  "Win32_Security_Cryptography",
+  "Win32_UI_HiDpi",
+  "Win32_UI_Input_KeyboardAndMouse",
+  "Win32_Media_MediaFoundation",
+  "Win32_System_Com",
+  "Win32_System_Ole",
+  "Win32_Security",
+  "Win32_System_RemoteDesktop",
+  "Win32_System_StationsAndDesktops",
+  "Win32_System_Threading",
+  "Win32_System_Variant",
+  "Win32_System_WinRT",
+  "Win32_System_WinRT_Direct3D11",
+  "Win32_System_WinRT_Graphics_Capture",
+  "Win32_UI_Shell",
+  "Win32_UI_Controls",
+  "Win32_UI_WindowsAndMessaging",
+  "Win32_System_Registry",
+  "Win32_System_LibraryLoader",
+  # 原生崩溃现场：未处理异常过滤器、顺着栈往回走（src/flight.rs 的 native_crash）
+  "Win32_System_Diagnostics_Debug",
+  "Win32_System_Kernel",
+  "Win32_System_IO",
+  "Win32_System_Shutdown",
+  "Win32_Storage_FileSystem",
+  # 本机浮窗显示连接开始的本地时间（src/overlay_win.rs）
+  "Win32_System_Time",
+  # 远程开机：取网卡 MAC（GetAdaptersAddresses）
+  "Win32_NetworkManagement_IpHelper",
+  "Win32_NetworkManagement_Ndis",
+  "Win32_Networking_WinSock",
+  # 远程终端（src/pty.rs）：管道、用户环境变量、作业对象
+  "Win32_System_Pipes",
+  "Win32_System_Environment",
+  "Win32_System_JobObjects",
+] }
+
+# webrtc 库的本地副本，带一处补丁（见 vendor/webrtc/src/peer_connection/transport/mod.rs 里的
+# “SuperDesk 本地补丁”）：Windows 上 UDP 套接字收到 ICMP 错误回报时不再被关掉。升级 webrtc 版本时要重新打
+[patch.crates-io]
+webrtc = { path = "vendor/webrtc" }
+# quinn-udp 的本地副本，带补丁（见 vendor/quinn-udp/src/windows.rs 里的“SuperDesk 本地补丁”）：
+# 老版本 Windows 不支持的几个套接字选项不再当成致命错误，否则 Windows 7 上一个 UDP 套接字都建不起来、远控必然连不上
+quinn-udp = { path = "vendor/quinn-udp" }
+
+[features]
+default = ["ui"]
+# 界面（Tauri + 系统 WebView）。Windows 7 兼容版不带界面，只做被控端
+ui = ["dep:tauri", "dep:tauri-plugin-single-instance", "dep:tauri-build"]
+# Windows 7 兼容版：配合 x86_64-win7-windows-gnu / i686-win7-windows-gnu 目标、--no-default-features 使用。
+# 去掉 Windows 8 以上才有的接口（否则程序在 Windows 7 上根本启动不了），采集走传统截屏，编码走系统自带编码器
+win7 = ["soft-h264"]
+# 内置 OpenH264 软件编码器，系统没有可用的 H.264 编码器时用（没装“桌面体验”的 Windows Server、N 版和精简版系统）。
+# 注意：从源码编译的 OpenH264 不在思科的专利授权范围内，2026-12-02 用户决定在 Windows 7 兼容版里带上（内部使用）
+soft-h264 = ["dep:openh264"]
+# 旧的软件兜底流水线（采集转 I420 + OpenH264）。默认不编译：
+# 从源码编译的 OpenH264 不在思科专利授权范围内，正式分发的版本不能带
+software-fallback = ["soft-h264", "dep:xcap"]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+strip = true

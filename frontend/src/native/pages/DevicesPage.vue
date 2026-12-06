@@ -1,0 +1,102 @@
+<script setup>
+// 我的设备：左边设备树，右边这台设备的全部操作（预览卡片 + 端口隧道）
+import { computed, ref } from 'vue';
+import { NButton, NScrollbar } from 'naive-ui';
+import { st, loggedIn, selfId, select, toggleFold } from '../store';
+import { grouped, cur } from '../devices';
+import { fmtCode, ago } from '@/common/fmt';
+import DevicePane from '../components/DevicePane.vue';
+
+const tnCount = (id) => (st.t ? st.t.tunnels.filter((x) => x.device === id).length : 0);
+// 经另一台设备桥接上线的子内网设备，折叠到它的桥接点下面
+const rows = computed(() => {
+  void Math.floor(Date.now() / 60000);
+  const out = [];
+  for (const g of grouped.value.groups) {
+    const gk = 'g:' + g.title, closed = st.folded.has(gk);
+    out.push({ head: true, key: gk, title: `${g.title}（${g.list.length}）`, closed });
+    if (closed) continue;
+    const ids = new Set(g.list.map((d) => d.id));
+    for (const d of g.list) {
+      if (d.parent && ids.has(d.parent)) continue;
+      const kids = g.list.filter((x) => x.parent === d.id);
+      out.push({ d, kids: kids.length, key: gk + d.id });
+      if (kids.length && !st.folded.has('d:' + d.id)) kids.forEach((k) => out.push({ d: k, kids: 0, child: true, key: gk + k.id }));
+    }
+  }
+  return out;
+});
+const tip = (d) => `${d.name}\n设备码 ${fmtCode(d.id)}${d.lan ? '\n内网地址 ' + d.lan : ''}${d.via ? '\n经 ' + d.via + ' 桥接上线' : ''}${d.last ? '\n上次连接 ' + new Date(d.last).toLocaleString() : ''}`;
+// 窄窗口一次只放得下一栏：点了设备才换到右边那栏，“‹ 设备列表”回来（宽窗口两栏都在，这个量不起作用）
+const paneOpen = ref(false);
+const open = (id) => { select(id); paneOpen.value = true; };
+const when = (d) => (d.last ? ago(d.last) : !d.online && d.seen ? '离线' : '');
+</script>
+
+<template>
+  <section class="devs" :class="{ 'pane-open': paneOpen && cur }">
+    <div v-if="st.t && !loggedIn" class="empty grow">登录后这里会列出你的设备。<br><br><n-button type="primary" @click="st.loginOpen = true">登录 / 注册</n-button></div>
+    <template v-else-if="loggedIn">
+      <div class="treebox"><n-scrollbar class="tree">
+        <div class="tin">
+          <div v-if="!rows.length" class="empty">还没有设备</div>
+          <template v-for="r in rows" :key="r.key">
+            <div v-if="r.head" class="tg" @click="toggleFold(r.key)"><i>{{ r.closed ? '▸' : '▾' }}</i><span>{{ r.title }}</span></div>
+            <div v-else class="tr" :class="{ off: !r.d.online, on: cur && r.d.id === cur.id, child: r.child }" :title="tip(r.d)" @click="open(r.d.id)">
+              <i class="fold" @click.stop="r.kids && toggleFold('d:' + r.d.id)">{{ r.kids ? (st.folded.has('d:' + r.d.id) ? '▸' : '▾') : '' }}</i>
+              <span class="dot" :class="{ on: r.d.online }" :title="r.d.online ? '在线' : '离线'"></span>
+              <div class="body">
+                <div class="l1">
+                  <span class="tn1">{{ (r.d.remark || r.d.name) + (r.d.id === selfId ? '（本机）' : '') }}</span>
+                  <span v-if="r.kids" class="muted" :title="r.kids + ' 台子内网设备'">+{{ r.kids }}</span>
+                  <span v-if="tnCount(r.d.id)" class="cnt" title="隧道数">{{ tnCount(r.d.id) }}</span>
+                  <span v-if="when(r.d)" class="muted w" :title="r.d.last ? '上次连接' : ''">{{ when(r.d) }}</span>
+                </div>
+                <div class="tn2">{{ [fmtCode(r.d.id), r.d.lan].filter(Boolean).join(' · ') }}</div>
+              </div>
+            </div>
+          </template>
+        </div>
+      </n-scrollbar></div>
+      <div class="panebox"><a class="back" @click="paneOpen = false">‹ 设备列表</a><n-scrollbar class="pane">
+        <div v-if="!cur" class="empty">在左边选一台设备。<br><br>在另一台电脑上装好 SuperDesk 并登录同一个账号，它就会出现在左边；也可以在“首页”输入设备码直接连接。</div>
+        <device-pane v-else :key="cur.id" :d="cur" />
+      </n-scrollbar></div>
+    </template>
+  </section>
+</template>
+
+<style scoped>
+.devs{flex:1;min-width:0;display:flex;gap:14px;height:100%}
+/* 设备列表：随窗口变宽但最多 340px，再宽的部分都给右边的设备详情 */
+.treebox{flex:0 1 340px;min-width:240px;max-width:340px;height:100%}
+.tree{height:100%;background:var(--card);border:1px solid var(--line);border-radius:12px}
+.panebox{flex:1 1 0;min-width:0;height:100%}
+.tin{padding:8px}
+.tg{display:flex;align-items:center;gap:6px;padding:8px 8px 4px;font-size:12px;font-weight:600;color:var(--muted);cursor:pointer}
+.tg i,.fold{font-style:normal;width:12px;display:inline-block;text-align:center;font-size:10px;color:var(--muted);flex:none}
+.tr{display:flex;align-items:flex-start;gap:7px;padding:7px 8px;border-radius:8px;cursor:pointer;transition:background .12s}
+.tr:hover{background:var(--hover)}
+.tr.on{background:rgba(163,41,49,.16)}
+.tr.child{margin-left:18px}
+.dot{width:9px;height:9px;border-radius:50%;background:#5c6570;flex:none;margin-top:6px}
+.dot.on{background:var(--ok);box-shadow:0 0 6px rgba(47,179,68,.6)}
+.body{min-width:0;flex:1}
+.l1{display:flex;align-items:baseline;gap:6px}
+.tn1{flex:1;font-weight:600;font-size:13.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.tr.off .tn1{color:var(--muted)}
+.tn2{font:11.5px var(--mono);color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.w{font-size:11.5px;flex:none}
+.cnt{display:inline-block;min-width:16px;padding:0 4px;border-radius:8px;background:var(--brand);color:#fff;font-size:11px;line-height:16px;text-align:center}
+.pane{height:100%}
+.back{display:none}
+@media(max-width:720px){
+  .treebox{flex:1 1 auto;min-width:0;max-width:none}
+  .panebox{display:none;flex-direction:column}
+  .pane{flex:1;min-height:0;height:auto}
+  .devs.pane-open .treebox{display:none}
+  .devs.pane-open .panebox{display:flex}
+  .back{display:block;flex:none;padding:2px 2px 10px;font-size:13.5px;color:var(--muted);cursor:pointer}
+  .back:hover{color:var(--fg)}
+}
+</style>

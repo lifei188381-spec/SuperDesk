@@ -1,0 +1,308 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<script>
+// 不支持 CSS 变量的老浏览器（Windows 7 自带的 IE 等）排不出这个页面：送去给老系统准备的下载页。
+// 支持的浏览器给根元素加 js 类，“滚动显现”的初始隐藏只在有脚本时生效。
+(function () {
+  var ok = false;
+  try { ok = !!(window.CSS && CSS.supports && CSS.supports('color', 'var(--x)')); } catch (e) {}
+  if (!ok) { location.replace('get.html'); return; }
+  document.documentElement.className += ' js';
+})();
+</script>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#0e1116">
+<meta name="description" content="下载 SuperDesk 客户端：macOS（Apple 芯片）与 Windows。安装包已内置服务器地址，装好就上线，之后自动升级；手机和平板用浏览器即可，不用安装。">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="SuperDesk">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
+<link rel="icon" href="icon.svg">
+<title>下载 SuperDesk 客户端</title>
+<link rel="stylesheet" href="site.css">
+<!-- 飞行记录仪（由服务器提供，缺了也不影响页面） -->
+<script src="telemetry.js" data-src="site" defer></script>
+<script src="site.js" defer onerror="document.documentElement.className=document.documentElement.className.replace(' js','')"></script>
+</head>
+<body data-page="download">
+<a class="skip" href="#main">跳到正文</a>
+
+<header class="nav" id="nav">
+  <div class="wrap nav-in">
+    <!-- 回主页一律带 ?home：已登录的人打开 / 会被直接送进控制台 -->
+    <a class="brand" href="./?home" aria-label="SuperDesk 首页"><img src="icon.svg" width="28" height="28" alt=""><span>SuperDesk</span></a>
+    <nav class="nav-links" id="nav-links" aria-label="页面导航">
+      <a href="./?home#features">功能</a>
+      <a href="./?home#how">工作原理</a>
+      <a href="./?home#security">安全</a>
+      <a href="download" aria-current="page">下载</a>
+    </nav>
+    <div class="nav-cta">
+      <a class="btn btn-ghost btn-sm" href="console/">登录控制台</a>
+      <button class="nav-toggle" id="nav-toggle" type="button" aria-expanded="false" aria-controls="nav-links" aria-label="打开菜单">
+        <svg class="ic ic-m" aria-hidden="true"><use href="site/icons.svg#i-menu"/></svg>
+        <svg class="ic ic-x" aria-hidden="true"><use href="site/icons.svg#i-close"/></svg>
+      </button>
+    </div>
+  </div>
+</header>
+
+<main id="main">
+
+<!-- ========== 推荐版本与全部安装包 ========== -->
+<section class="page-hero" id="top">
+  <div class="hero-bg" aria-hidden="true"></div>
+  <div class="wrap">
+    <div class="ph-top">
+      <div class="ph-text">
+      <span class="pill rise"><i></i><span>客户端下载</span></span>
+      <h1 class="rise" style="--d:.06s">装到要被控制的<br>那台电脑上。</h1>
+      <p class="lead rise" style="--d:.12s">安装包从这台服务器直接下载，已内置服务器地址和接入密钥：装好就上线，开机自动待命，之后自动升级。</p>
+      <div class="ver-line rise" style="--d:.16s" id="ver-line" aria-live="polite"><span>macOS（Apple 芯片）与 Windows</span></div>
+      </div>
+      <!-- 右边：装好之后会发生什么（窄屏不显示，下面“怎么安装”一节有完整步骤） -->
+      <ol class="ph-flow rise" style="--d:.2s" aria-label="装好之后">
+        <li><i><svg class="ic" aria-hidden="true"><use href="site/icons.svg#i-download"/></svg></i><b>下载安装包</b><span>里面已经带好这台服务器的地址和接入密钥</span></li>
+        <li><i><svg class="ic" aria-hidden="true"><use href="site/icons.svg#i-power"/></svg></i><b>装好就上线</b><span>不用再填任何配置，开机自动待命</span></li>
+        <li><i><svg class="ic" aria-hidden="true"><use href="site/icons.svg#i-monitor"/></svg></i><b>在控制台里连它</b><span>用手机、平板或另一台电脑的浏览器登录，点这台设备</span></li>
+      </ol>
+    </div>
+
+    <div class="rec rise" style="--d:.22s">
+      <!-- 默认内容是没有脚本时的样子；site.js 读到 releases/latest.json 后替换 -->
+      <div class="rec-main" id="rec-main" aria-live="polite">
+        <span class="rec-for">安装包清单</span>
+        <div class="rec-os"><svg class="ic" aria-hidden="true"><use href="site/icons.svg#i-info"/></svg><span>这个页面需要脚本来读取安装包清单</span></div>
+        <p class="rec-desc">浏览器没有运行脚本时，请改用给老系统准备的下载页，那里列着全部安装包。</p>
+        <div class="rec-act"><a class="btn btn-primary btn-lg" href="get.html">前往老系统下载页<svg class="ic arrow" aria-hidden="true"><use href="site/icons.svg#i-arrow"/></svg></a></div>
+      </div>
+      <aside class="rec-side" aria-label="全部安装包">
+        <h2>全部安装包<span>版本 <span class="mono" data-ver>—</span></span></h2>
+        <div id="pkg-list"><p class="pkg-empty">清单读到之后，全部安装包会列在这里。</p></div>
+        <p class="pkg-gap" id="pkg-gap"><svg class="ic" aria-hidden="true"><use href="site/icons.svg#i-info"/></svg><span><strong>Intel 芯片的 Mac 暂不提供客户端</strong>，也没有 ARM 版 Windows 和 Linux 的安装包。这些电脑仍然可以用<a class="plain" href="console/">网页控制台</a>去控制别的设备。</span></p>
+      </aside>
+    </div>
+  </div>
+</section>
+
+<!-- ========== 安装步骤 ========== -->
+<section class="sec sec-sm sec-band" id="install">
+  <div class="wrap">
+    <header class="sec-head reveal">
+      <span class="eyebrow"><i></i>安装步骤</span>
+      <h2>下载之后，两三分钟装好。</h2>
+      <p>安装包目前没有商业代码签名，首次运行时系统会拦一下——下面写了每一步点哪里。</p>
+    </header>
+
+    <div class="tabs reveal" role="tablist" aria-label="按系统看安装步骤">
+      <button class="tab" role="tab" type="button" id="tab-mac" data-tab="mac" aria-controls="install-mac" aria-selected="true"><svg class="ic" aria-hidden="true"><use href="site/icons.svg#i-apple"/></svg>macOS</button>
+      <button class="tab" role="tab" type="button" id="tab-win" data-tab="win" aria-controls="install-win" aria-selected="false" tabindex="-1"><svg class="ic" aria-hidden="true"><use href="site/icons.svg#i-windows"/></svg>Windows</button>
+      <button class="tab" role="tab" type="button" id="tab-cmd" data-tab="cmd" aria-controls="install-cmd" aria-selected="false" tabindex="-1"><svg class="ic" aria-hidden="true"><use href="site/icons.svg#i-terminal"/></svg>命令行安装</button>
+    </div>
+
+    <div class="tabpanel" role="tabpanel" id="install-mac" aria-labelledby="tab-mac" tabindex="0">
+      <h3>macOS</h3>
+      <div class="cols">
+        <ol class="howto">
+          <li><b>打开下载的 dmg，把 SuperDesk 拖进“应用程序”</b><p>目前只有 Apple 芯片（M 系列）版，Intel 芯片的 Mac 暂不提供。</p></li>
+          <li><b>第一次打开：右键点图标，选“打开”</b><p>安装包用的是自签名证书，直接双击会被系统拦住。右键 →<em>“打开”</em>，或者到<em>“系统设置 → 隐私与安全性”</em>底部点<em>“仍要打开”</em>。只有第一次需要。</p></li>
+          <li><b>点“安装到这台电脑”</b><p>它会装成登录自启项：登录桌面后自动在后台待命，意外退出也会自己重新拉起。</p></li>
+          <li><b>授予“屏幕录制”和“辅助功能”权限</b><p>界面上会显示权限状态和<em>“去授权”</em>入口。在<em>“隐私与安全性”</em>里打开 <em>SuperDesk</em> 这一项就行：一个用来采集画面，一个用来操作键鼠。</p></li>
+          <li><b>看到设备码，就上线了</b><p>服务器地址已经内置，不用填任何东西。回到控制台，这台 Mac 会出现在设备列表里。</p></li>
+        </ol>
+        <div>
+          <div class="tip">
+            <h4><svg class="ic" aria-hidden="true"><use href="site/icons.svg#i-info"/></svg>授权只需要做一次</h4>
+            <p>以后自动升级会替换整个应用，但包标识和签名证书不变，系统授权会保留，不用重新勾选。</p>
+          </div>
+          <div class="tip">
+            <h4><svg class="ic" aria-hidden="true"><use href="site/icons.svg#i-lock"/></svg>锁屏和登录窗口不在支持范围</h4>
+            <p>macOS 被控端跑在你登录后的桌面会话里。电脑要保持登录状态才能被远程控制。</p>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="tabpanel" role="tabpanel" id="install-win" aria-labelledby="tab-win" tabindex="0">
+      <h3>Windows</h3>
+      <div class="cols">
+        <ol class="howto">
+          <li><b>双击下载的 exe</b><p>这个 exe 本身就是安装包，单个文件，不依赖别的安装器。</p></li>
+          <li><b>SmartScreen 拦住时：点“更多信息”→“仍要运行”</b><p>exe 没有代码签名，Windows 会提示<em>“未知发布者”</em>。这是预期中的提示。</p></li>
+          <li><b>点“安装到这台电脑”，UAC 弹窗选“是”</b><p>它会把自己复制到 <code>C:\Program Files\SuperDesk</code>，注册成系统服务，并加上开始菜单快捷方式和卸载项。</p></li>
+          <li><b>看到设备码，就上线了</b><p>Windows 上以系统服务运行，不需要再授予任何权限，开机即待命。回到控制台，这台电脑会出现在设备列表里。</p></li>
+        </ol>
+        <div>
+          <div class="tip">
+            <h4><svg class="ic" aria-hidden="true"><use href="site/icons.svg#i-shield"/></svg>UAC 弹窗和锁屏界面也能远程操作</h4>
+            <p>因为是系统服务，远控时能看到并操作 UAC 弹窗、锁屏和登录界面。</p>
+          </div>
+          <div class="tip">
+            <h4><svg class="ic" aria-hidden="true"><use href="site/icons.svg#i-terminal"/></svg>批量部署：静默安装</h4>
+            <p>在管理员命令行里运行 <code>SuperDesk-x.y.z-win-x64.exe --setup --silent</code>，不弹任何界面。</p>
+          </div>
+          <div class="tip">
+            <h4><svg class="ic" aria-hidden="true"><use href="site/icons.svg#i-info"/></svg>卸载</h4>
+            <p>走系统的“应用和功能”。卸载会删除服务、程序、配置和设备码。</p>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="tabpanel" role="tabpanel" id="install-cmd" aria-labelledby="tab-cmd" tabindex="0">
+      <h3>Windows 命令行一键安装</h3>
+      <div class="cols">
+        <div>
+          <div class="cmd">
+            <div class="cmd-bar"><span><svg class="ic" aria-hidden="true"><use href="site/icons.svg#i-terminal"/></svg>命令提示符 / PowerShell</span><button class="copy" type="button" data-copy="cmd"><svg class="ic" aria-hidden="true"><use href="site/icons.svg#i-copy"/></svg><span>复制命令</span></button></div>
+            <pre id="cmd" tabindex="0" aria-label="一键安装命令">（需要脚本来生成带本站地址的命令）</pre>
+          </div>
+          <ol class="howto howto-gap">
+            <li><b>按 Win + R，输入 cmd 回车</b><p>打开“命令提示符”。在 PowerShell 窗口里粘贴也可以。</p></li>
+            <li><b>把上面整行粘贴进去，回车</b><p>它会自己判断系统版本和位数，下载对应的安装包，核对 SHA-256 无误后安装。</p></li>
+            <li><b>系统弹“是否允许”时选“是”</b><p>中途只弹这一次。装完自动上线。</p></li>
+          </ol>
+        </div>
+        <div>
+          <div class="tip">
+            <h4><svg class="ic" aria-hidden="true"><use href="site/icons.svg#i-info"/></svg>什么时候用这个</h4>
+            <p>远程桌面里、没有浏览器的服务器上，或者 Windows 7 自带的旧浏览器打不开下载页的时候：一行命令，不用自己挑安装包。</p>
+            <p>兼容 Windows 7 自带的 PowerShell 2.0。</p>
+          </div>
+          <div class="tip">
+            <h4><svg class="ic" aria-hidden="true"><use href="site/icons.svg#i-shield"/></svg>这行命令做了什么</h4>
+            <p>从 <code data-origin>本站</code> 取 <code>install.ps1</code> 并运行。脚本只认本站 <code>releases/</code> 目录里文件名形如 <code>SuperDesk-….exe</code> 的安装包，哈希对不上就中止。</p>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ========== 手机和平板 ========== -->
+<section class="sec sec-sm" id="mobile">
+  <div class="wrap">
+    <header class="sec-head reveal">
+      <span class="eyebrow"><i></i>手机和平板</span>
+      <h2>手机和平板不用装。</h2>
+      <p>控制端就是一个网页。用浏览器打开本站、登录，就能远控；再“添加到主屏幕”，它就像应用一样全屏运行，下次点图标直接进控制台。</p>
+    </header>
+    <div class="minis reveal">
+      <div class="mini">
+        <h3><svg class="ic" aria-hidden="true"><use href="site/icons.svg#i-apple"/></svg>iPhone / iPad · Safari</h3>
+        <ol class="mini-steps">
+          <li>用 Safari 打开 <code data-origin>本站地址</code>，登录控制台</li>
+          <li>点工具栏上的“分享”按钮 <svg class="ic" aria-hidden="true"><use href="site/icons.svg#i-share"/></svg></li>
+          <li>在菜单里选“添加到主屏幕” <svg class="ic" aria-hidden="true"><use href="site/icons.svg#i-addhome"/></svg>，再点“添加”</li>
+        </ol>
+      </div>
+      <div class="mini">
+        <h3><svg class="ic" aria-hidden="true"><use href="site/icons.svg#i-phone"/></svg>安卓 · Chrome</h3>
+        <ol class="mini-steps">
+          <li>用 Chrome 打开 <code data-origin>本站地址</code>，登录控制台</li>
+          <li>点右上角的菜单 <svg class="ic" aria-hidden="true"><use href="site/icons.svg#i-dots"/></svg></li>
+          <li>选“添加到主屏幕”（有的版本写作“安装应用”），确认</li>
+        </ol>
+      </div>
+    </div>
+    <div class="sec-actions reveal">
+      <a class="btn btn-primary" href="console/">打开网页控制台<svg class="ic arrow" aria-hidden="true"><use href="site/icons.svg#i-arrow"/></svg></a>
+      <span class="hint">服务器启用了 HTTPS，浏览器才开放“添加到主屏幕”的安装方式和剪贴板读写。</span>
+    </div>
+  </div>
+</section>
+
+<!-- ========== 老系统与没有外网的电脑 ========== -->
+<section class="sec sec-sm sec-band" id="legacy">
+  <div class="wrap">
+    <header class="sec-head reveal">
+      <span class="eyebrow"><i></i>特殊情况</span>
+      <h2><span class="nb">老系统，</span><span class="nb">和没有外网的电脑。</span></h2>
+      <p>机房里的老机器、只通内网的工控机，也能装上被控端。</p>
+    </header>
+    <div class="minis reveal">
+      <div class="mini">
+        <h3><svg class="ic" aria-hidden="true"><use href="site/icons.svg#i-windows"/></svg>Windows 7 / 8 与 IE</h3>
+        <p>老系统有单独的兼容版（64 位和 32 位），<em>只能被控</em>，不带控制别的设备的界面。</p>
+        <p>这个页面在 Windows 7 自带的 IE 里排不出来，所以另有一个写法最朴素的下载页，老浏览器也能打开；上面的命令行一键安装同样适用。</p>
+        <div class="mini-act"><a class="tlink" href="get.html">打开老系统下载页<svg class="ic arrow" aria-hidden="true"><use href="site/icons.svg#i-arrow"/></svg></a></div>
+      </div>
+      <div class="mini">
+        <h3><svg class="ic" aria-hidden="true"><use href="site/icons.svg#i-bridge"/></svg>没有外网的电脑</h3>
+        <p>只要同一个内网里有一台装了 SuperDesk、又能连上服务器的电脑，就可以借它下载：在没有外网的那台上用浏览器打开</p>
+        <p><code>http://那台电脑的内网IP:8766/get.html</code></p>
+        <p>装好之后也会自动借它上线（内网桥接），无需配置。借道的设备没有公网出口，远控画面走服务器中继。</p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ========== 自动升级 ========== -->
+<section class="sec sec-sm" id="update">
+  <div class="wrap">
+    <header class="sec-head reveal">
+      <span class="eyebrow"><i></i>自动升级</span>
+      <h2>装一次，之后不用再管。</h2>
+      <p>新版本放到你的服务器上，装好的客户端会自己升级。升级包从哪里来、能不能装，都由你的服务器和签名说了算。</p>
+    </header>
+    <ol class="steps">
+      <li class="step reveal">
+        <span class="step-n">定时检查</span>
+        <h3>每小时到你的服务器查一次</h3>
+        <p>被控端启动 1 分钟后查第一次，之后每小时一次，读的就是这个页面用的那份清单。</p>
+      </li>
+      <li class="step reveal" style="--d:.08s">
+        <span class="step-n">签名校验</span>
+        <h3>签名或哈希对不上，拒绝安装</h3>
+        <p>每个平台的升级包带 Ed25519 签名，签的是“版本 + 平台 + 文件 SHA-256”，公钥编在程序里。</p>
+      </li>
+      <li class="step reveal" style="--d:.16s">
+        <span class="step-n">无感替换</span>
+        <h3>升级后设备码和授权都还在</h3>
+        <p>Windows 由系统服务替换程序并重启自己；macOS 替换整个应用后由登录自启项重新拉起，系统授权保留。</p>
+      </li>
+    </ol>
+  </div>
+</section>
+
+</main>
+
+<footer class="foot">
+  <div class="wrap">
+    <div class="foot-in">
+      <div>
+        <a class="brand" href="./?home"><img src="icon.svg" width="28" height="28" alt=""><span>SuperDesk</span></a>
+        <p class="foot-tag">弱中心化开放式万物互联终端。设备的身份和密钥存在设备本机，服务器只负责牵线和转发，可以接入任意服务器。</p>
+      </div>
+      <nav aria-label="产品">
+        <h5>产品</h5>
+        <ul>
+          <li><a href="./?home#features">功能</a></li>
+          <li><a href="./?home#how">工作原理</a></li>
+          <li><a href="./?home#security">安全与自主</a></li>
+        </ul>
+      </nav>
+      <nav aria-label="使用">
+        <h5>使用</h5>
+        <ul>
+          <li><a href="console/">网页控制台</a></li>
+          <li><a href="download">下载客户端</a></li>
+          <li><a href="get.html">老系统下载（Windows 7 / 8）</a></li>
+        </ul>
+      </nav>
+    </div>
+    <div class="foot-bottom">
+      <span>SuperDesk<span data-ver-foot></span></span>
+      <span data-host-line></span>
+    </div>
+  </div>
+</footer>
+
+<noscript><style>.reveal, .rise { opacity: 1 !important; transform: none !important; animation: none !important; }</style></noscript>
+</body>
+</html>

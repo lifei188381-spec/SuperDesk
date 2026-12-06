@@ -1,0 +1,143 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="X-UA-Compatible" content="IE=edge">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SuperDesk 下载</title>
+<!-- 这个页面要在很老的浏览器（Windows 7 自带的 IE）里也能用：不用新语法、不引外部文件 -->
+<style>
+  body { margin: 0; padding: 32px 16px; background: #f4f5f7; color: #1f2328; font: 15px/1.6 "Microsoft YaHei", "PingFang SC", "Segoe UI", sans-serif; }
+  .wrap { max-width: 680px; margin: 0 auto; }
+  h1 { margin: 0 0 4px; font-size: 24px; }
+  .sub { margin: 0 0 24px; color: #656d76; }
+  .card { background: #fff; border: 1px solid #d8dde3; border-radius: 8px; padding: 16px 18px; margin-bottom: 14px; }
+  .card h2 { margin: 0 0 10px; font-size: 16px; }
+  .row { padding: 10px 0; border-top: 1px solid #eceef1; overflow: hidden; }
+  .row.first { border-top: 0; padding-top: 0; }
+  .row .name { float: left; }
+  .row .meta { color: #656d76; font-size: 13px; }
+  .btn { float: right; display: inline-block; padding: 6px 16px; border-radius: 6px; background: #2463eb; color: #fff; text-decoration: none; }
+  .btn:hover { background: #1d4fc0; }
+  .tag { display: inline-block; margin-left: 6px; padding: 0 7px; border-radius: 10px; background: #e7f0ff; color: #1d4fc0; font-size: 12px; }
+  textarea { width: 100%; height: 86px; box-sizing: border-box; padding: 8px; border: 1px solid #d8dde3; border-radius: 6px; background: #f6f8fa; font: 12px/1.5 Consolas, Menlo, monospace; resize: none; word-break: break-all; }
+  .hint { margin: 8px 0 0; color: #656d76; font-size: 13px; }
+  .err { color: #c0392b; }
+  .rec { text-align: center; padding: 22px 18px; }
+  .rec .for { color: #656d76; font-size: 14px; }
+  .rec .os { font-size: 20px; font-weight: bold; margin: 4px 0 2px; }
+  .rec .meta { color: #656d76; font-size: 13px; margin-bottom: 14px; }
+  .rec .big { float: none; display: inline-block; padding: 10px 40px; font-size: 17px; border-radius: 8px; }
+  .more { display: inline-block; margin-top: 4px; color: #2463eb; cursor: pointer; font-size: 14px; text-decoration: none; }
+  .more:hover { text-decoration: underline; }
+  button { margin-top: 8px; padding: 5px 14px; border: 1px solid #c5ccd3; border-radius: 6px; background: #fff; cursor: pointer; font-size: 13px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>SuperDesk 下载</h1>
+  <p class="sub" id="ver">正在读取版本信息…</p>
+
+  <div class="card rec" id="rec" style="display:none"></div>
+
+  <p id="more-row" style="display:none"><a class="more" id="more-btn" href="javascript:void(0)" onclick="toggleMore()">其他系统的安装包 ▸</a></p>
+
+  <div class="card" id="all" style="display:none">
+    <h2>全部安装包</h2>
+    <div id="list"></div>
+  </div>
+
+  <div class="card" id="cmd-card" style="display:none">
+    <h2>Windows 命令行一键安装</h2>
+    <textarea id="cmd" readonly onclick="this.select()"></textarea>
+    <button type="button" onclick="copyCmd()">复制命令</button> <span id="copied" class="hint"></span>
+    <p class="hint">按 Win + R，输入 cmd 回车，把上面整行粘贴进去再回车。它会自己判断系统版本和位数、下载对应的安装包、核对无误后安装；中途系统会弹一次“是否允许”，选“是”。</p>
+  </div>
+
+  <p class="hint">没有外网的电脑：只要同一个内网里有一台装了 SuperDesk 且能上外网的电脑，用它的地址打开本页（http://那台电脑的内网IP:8766/get.html）就能下载，装好后也会自动借它上线。</p>
+</div>
+<script>
+var ORDER = ['windows-x86_64', 'windows7-x86_64', 'windows7-x86', 'macos-aarch64', 'macos-x86_64'];
+var NAMES = {
+  'windows-x86_64': 'Windows 10 / 11（64 位）',
+  'windows7-x86_64': 'Windows 7 / 8（64 位，兼容版，只能被控）',
+  'windows7-x86': 'Windows 7 / 8（32 位，兼容版，只能被控）',
+  'macos-aarch64': 'macOS（Apple 芯片）',
+  'macos-x86_64': 'macOS（Intel 芯片）'
+};
+function base() { return location.protocol + '//' + location.host; }
+function guess() {
+  var ua = navigator.userAgent;
+  if (/Mac OS X/.test(ua)) return 'macos-aarch64';
+  var m = /Windows NT (\d+)\.(\d+)/.exec(ua);
+  if (!m) return '';
+  var x64 = /Win64|x64|WOW64/.test(ua);
+  if (+m[1] >= 10) return 'windows-x86_64';
+  return x64 ? 'windows7-x86_64' : 'windows7-x86';
+}
+function esc(s) { return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/"/g, '&quot;'); }
+function $(id) { return document.getElementById(id); }
+function show(id, on) { $(id).style.display = on ? '' : 'none'; }
+var moreOpen = false;
+// 其他系统的安装包、Windows 命令行安装：默认收起，点“其他系统的安装包”才展开（只显示一个推荐的，看的人不用自己判断选哪个）
+function toggleMore() {
+  moreOpen = !moreOpen;
+  show('all', moreOpen);
+  show('cmd-card', moreOpen);
+  $('more-btn').innerHTML = moreOpen ? '收起其他系统的安装包 ▾' : '其他系统的安装包 ▸';
+}
+function render(m) {
+  $('ver').innerHTML = '最新版本 ' + esc(m.version) + (m.date ? '（' + esc(m.date) + '）' : '');
+  var mine = guess(), html = '', n = 0, files = m.files || {}, rec = null;
+  for (var i = 0; i < ORDER.length; i++) {
+    var k = ORDER[i], f = files[k];
+    if (!f || !f.install) continue;
+    var file = String(f.install).split('/').pop();
+    var size = (f.size / 1048576).toFixed(1) + ' MB';
+    if (k === mine) rec = { name: NAMES[k] || f.label || k, file: file, size: size };
+    html += '<div class="row' + (n++ ? '' : ' first') + '">' +
+      '<a class="btn" href="/releases/' + encodeURIComponent(file) + '">下载</a>' +
+      '<div class="name">' + esc(NAMES[k] || f.label || k) +
+      '<div class="meta">' + esc(file) + ' · ' + size + '</div></div></div>';
+  }
+  $('list').innerHTML = html || '<span class="err">服务器上还没有安装包。</span>';
+  if (rec) {
+    // 认出了这台电脑：只给一个大大的下载按钮，其他的收在“其他系统的安装包”里
+    $('rec').innerHTML = '<div class="for">适合你这台电脑的版本</div><div class="os">' + esc(rec.name) + '</div>' +
+      '<div class="meta">' + esc(rec.file) + ' · ' + rec.size + '</div>' +
+      '<a class="btn big" href="/releases/' + encodeURIComponent(rec.file) + '">立即下载</a>';
+    show('rec', true);
+    show('more-row', true);
+  } else {
+    // 认不出（手机、Linux 等）：直接列出全部，让人自己挑
+    show('all', true);
+    show('cmd-card', true);
+  }
+}
+function load() {
+  document.getElementById('cmd').value =
+    'powershell -NoProfile -ExecutionPolicy Bypass -Command "$b=\'' + base() + '\';$w=New-Object Net.WebClient;$w.Encoding=[Text.Encoding]::UTF8;iex $w.DownloadString($b+\'/install.ps1\')"';
+  var x = new XMLHttpRequest();
+  x.onreadystatechange = function () {
+    if (x.readyState !== 4) return;
+    try {
+      if (x.status !== 200) throw 0;
+      render(window.JSON ? JSON.parse(x.responseText) : eval('(' + x.responseText + ')'));
+    } catch (e) {
+      document.getElementById('ver').innerHTML = '<span class="err">读取版本信息失败，请刷新重试。</span>';
+    }
+  };
+  x.open('GET', '/releases/latest.json?t=' + new Date().getTime(), true);
+  x.send(null);
+}
+function copyCmd() {
+  var t = document.getElementById('cmd');
+  t.focus(); t.select();
+  var ok = false;
+  try { ok = document.execCommand('copy'); } catch (e) {}
+  document.getElementById('copied').innerHTML = ok ? '已复制' : '已选中，请按 Ctrl + C';
+}
+load();
+</script>
+</body>
+</html>
