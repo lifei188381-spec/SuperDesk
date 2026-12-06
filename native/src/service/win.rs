@@ -146,11 +146,31 @@ fn run() -> Result<()> {
 
     let mut worker: Option<(HANDLE, u32)> = None;
     let mut last_spawn = Instant::now() - Duration::from_secs(60);
+    // 活动会话看起来换了的时刻：要持续 3 秒以上才换工作进程。切换期间（锁屏、显卡驱动重置、远程桌面连上断开的一瞬间）
+    // 查到的活动会话会短暂变成别的或者“没有”（0xFFFFFFFF），立刻换会把正在远控的工作进程杀掉、会话断开重连
+    let mut changed_at: Option<(u32, Instant)> = None;
     while !stop.load(Ordering::Relaxed) {
         let session = active_session();
         // 工作进程退出了，或者活动会话换了（注销、切换用户、远程桌面登录）：换一个
         let stale = match worker {
-            Some((h, sid)) => sid != session || unsafe { WaitForSingleObject(h, 0) } == WAIT_OBJECT_0,
+            Some((h, sid)) => {
+                let exited = unsafe { WaitForSingleObject(h, 0) } == WAIT_OBJECT_0;
+                let moved = if sid == session {
+                    if let Some((to, at)) = changed_at.take() {
+                        log::info!("活动会话短暂变成 {to:#x} 又回到 {sid}（{} 毫秒），工作进程不动", at.elapsed().as_millis());
+                    }
+                    false
+                } else {
+                    match changed_at {
+                        Some((to, at)) if to == session => session != u32::MAX && at.elapsed() >= Duration::from_secs(3),
+                        _ => {
+                            changed_at = Some((session, Instant::now()));
+                            false
+                        }
+                    }
+                };
+                exited || moved
+            }
             None => true,
         };
         if stale {
@@ -162,11 +182,14 @@ fn run() -> Result<()> {
                     log::warn!("会话 {sid} 的工作进程自己退出了，退出码 {code:#x}");
                     crate::flight::note_worker_exit(code);
                 } else {
-                    // 活动会话换了，是我们主动停它：不算非正常退出
+                    // 活动会话换了，是我们主动停它：不算非正常退出。原因记下来，新的工作进程启动后报给服务器
                     crate::flight::clear_run_marker();
-                    log::info!("会话 {sid} 的工作进程已结束");
+                    let why = format!("活动会话从 {sid} 换成了 {session}（控制台会话 {:#x}）", unsafe { WTSGetActiveConsoleSessionId() });
+                    crate::flight::note_worker_stop(&why);
+                    log::info!("会话 {sid} 的工作进程已结束：{why}");
                 }
                 kill(h);
+                changed_at = None;
             }
             // 工作进程反复秒退时别空转：两次拉起至少间隔 3 秒
             if session != u32::MAX && last_spawn.elapsed() > Duration::from_secs(3) {
@@ -189,6 +212,7 @@ fn run() -> Result<()> {
     if let Some((h, _)) = worker.take() {
         // 服务停止（升级、重启、关机）：主动停工作进程，不算它非正常退出
         crate::flight::clear_run_marker();
+        crate::flight::note_worker_stop("服务停止（升级、重启、关机或被手动停止）");
         kill(h);
     }
     handle.set_service_status(status(ServiceState::Stopped, ServiceControlAccept::empty()))?;

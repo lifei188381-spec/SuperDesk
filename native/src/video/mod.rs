@@ -77,12 +77,17 @@ pub trait Pipeline {
     }
 }
 
-/// 本机能编哪几种 4:4:4 真彩：(H.264, H.265)；不能时 None（目前只有 Windows 上的 NVIDIA 显卡）
-pub fn c444_caps() -> Option<(bool, bool)> {
+/// 本机能编哪几种 4:4:4 真彩：(H.264, H.265)，至少一种能；不能时是原因（给控制端显示）。目前只有 Windows 上的 NVIDIA 显卡
+pub fn c444_caps() -> Result<(bool, bool), String> {
     #[cfg(all(windows, not(feature = "win7")))]
-    return win_mf::win_nv::caps();
+    return match win_mf::win_nv::caps()? {
+        (false, false) => Err("对方的 NVIDIA 显卡编不了 4:4:4（较老的显卡没有这个功能）".into()),
+        c => Ok(c),
+    };
+    #[cfg(all(windows, feature = "win7"))]
+    return Err("对方是 Windows 7 版被控端，不支持真彩".into());
     #[allow(unreachable_code)]
-    None
+    Err("真彩目前只支持装了 NVIDIA 显卡的 Windows 被控端".into())
 }
 
 /// 软件编码时的分辨率上限：再高 OpenH264 跟不上
@@ -90,15 +95,16 @@ pub fn c444_caps() -> Option<(bool, bool)> {
 pub const SOFTWARE_MAX_HEIGHT: u32 = 1440;
 
 /// 打开主显示器的视频流水线；`max_height` 为 0 表示原生分辨率
-/// c444：真彩会话（码流装在外壳里，要 4:4:4；编码格式可以中途换）
+/// c444：真彩会话（码流装在外壳里，要 4:4:4）
 pub fn open(max_height: u32, fps: u32, kbps: u32, codec: Codec, c444: bool) -> anyhow::Result<Box<dyn Pipeline>> {
     let native = capture::native_size();
     // NVIDIA 显卡：画面不离开显卡直接编码（能编 4:4:4）；不行再走下面的 Media Foundation
     #[cfg(all(windows, not(feature = "win7")))]
     {
         let (w, h) = capture::target_size(native, max_height);
-        if let Some(p) = win_mf::win_nv::open(w, h, fps, kbps, codec, c444, c444) {
-            return Ok(Box::new(p));
+        // 支持显卡直编的机器只走这条路：建不起来是要修的问题，报错让会话重试，不悄悄换成 Media Foundation
+        if let Some(p) = win_mf::win_nv::open(w, h, fps, kbps, codec, c444) {
+            return Ok(Box::new(p?));
         }
     }
     let _ = c444;

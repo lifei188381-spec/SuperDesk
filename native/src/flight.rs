@@ -1062,6 +1062,13 @@ pub fn note_worker_exit(code: u32) {
     let _ = std::fs::write(dir().join("worker-exit.json"), json!({ "code": format!("{code:#x}"), "t": now_ms() }).to_string());
 }
 
+/// Windows 服务主动停掉工作进程（活动会话换了、服务停止）：记下原因，新的工作进程启动时报上来。
+/// 远控会话中途断开、被控端“正常退出”时，靠它分清是谁停的
+#[cfg(windows)]
+pub fn note_worker_stop(why: &str) {
+    let _ = std::fs::write(dir().join("worker-stop.json"), json!({ "why": why, "t": now_ms() }).to_string());
+}
+
 /// 系统是什么时候开机的（毫秒时间戳）。取不到给 None
 fn boot_time_ms() -> Option<u64> {
     #[cfg(target_os = "macos")]
@@ -1112,6 +1119,11 @@ pub fn agent_started() {
                     "tail": redact(&read_tail(&log_path_of("agent.log"), 16 * 1024)) })
         });
     }
+    if let Some(v) = read(d.join("worker-stop.json")) {
+        let ago = now_ms().saturating_sub(v["t"].as_u64().unwrap_or(0)) / 1000;
+        log::warn!("上一个工作进程是服务主动停掉的（{} 秒前）：{}", ago, v["why"].as_str().unwrap_or("?"));
+    }
+    let _ = std::fs::remove_file(d.join("worker-stop.json"));
     let _ = std::fs::remove_file(d.join("worker-exit.json"));
     let _ = std::fs::remove_file(d.join(NATIVE_CRASH));
     #[cfg(windows)]

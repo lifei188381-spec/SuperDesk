@@ -430,6 +430,53 @@ html:not(.mobile) .bar:has(#r-tabs:not([hidden])) { border-bottom: 2px solid var
   .bar #r-set.q-flash::after { display: none; }
   .q-gem { background-position: 50% 0; }
 }
+/* ===== 色彩：标准 / 真彩（4:4:4）两段单选，图标 + 文字 ===== */
+.c444-seg span { display: inline-flex; align-items: center; gap: 5px; }
+.c444-seg .c4-i { width: 13px; height: 13px; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+/* 选中“真彩”：图标和字用七彩渐变 */
+.c444-seg #r-c444:checked + span {
+  color: transparent; -webkit-text-fill-color: transparent;
+  background-image: linear-gradient(90deg, #ff6b6b, #ffb347, #ffe66d, #6ee7a8, #5ec8ff, #8b8cff, #e879f9);
+  background-clip: text; -webkit-background-clip: text; background-color: #2c333e;
+}
+.c444-seg #r-c444:checked + span .c4-i { stroke: #ffb347; -webkit-text-fill-color: initial; }
+/* 用不了：置灰、点不了 */
+.c444-seg label.off { cursor: not-allowed; }
+.c444-seg label.off span, .c444-seg label.off:hover input:not(:checked) + span { color: #5b6370; opacity: .55; }
+/* ⓘ：悬停 / 获得焦点 / 手机上点开（.show）时显示原因 */
+.bar .c4-tip { position: relative; flex: none; display: inline-grid; place-items: center; width: 22px; height: 22px; border-radius: 50%; color: var(--gold); cursor: help; outline: none; }
+.bar .c4-tip[hidden] { display: none; }
+.bar .c4-tip > svg { width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; }
+.bar .c4-tip:hover, .bar .c4-tip:focus-visible, .bar .c4-tip.show { background: rgba(201,164,106,.14); }
+.bar .c4-why { position: absolute; right: -6px; bottom: calc(100% + 6px); z-index: 9; width: 230px; padding: 8px 10px; border-radius: 8px;
+  background: #11151b; border: 1px solid var(--line); box-shadow: 0 8px 24px rgba(0,0,0,.45);
+  color: var(--text); font-size: 12px; line-height: 1.55; white-space: normal; text-align: left;
+  opacity: 0; transform: translateY(3px); pointer-events: none; transition: opacity .12s, transform .12s; }
+.bar .c4-tip:hover .c4-why, .bar .c4-tip:focus-visible .c4-why, .bar .c4-tip.show .c4-why { opacity: 1; transform: none; }
+/* 真彩开着：“画质”按钮的金色流光边升级成七彩流光边，档位文字也换成七彩 */
+@property --ca { syntax: '<angle>'; inherits: false; initial-value: 0deg; }
+.bar #r-set.c444 {
+  position: relative; overflow: hidden; border-color: transparent;
+  background:
+    linear-gradient(#1c1f26, #1c1f26) padding-box,
+    conic-gradient(from var(--ca), #ff6b6b, #ffb347, #ffe66d, #6ee7a8, #5ec8ff, #8b8cff, #e879f9, #ff6b6b) border-box;
+  animation: c4-orbit 4s linear infinite, c4-glow 4s ease-in-out infinite;
+}
+.bar #r-set.c444:hover { background: linear-gradient(#232731, #232731) padding-box, conic-gradient(from var(--ca), #ff6b6b, #ffb347, #ffe66d, #6ee7a8, #5ec8ff, #8b8cff, #e879f9, #ff6b6b) border-box; }
+.bar #r-set.c444 .q-gem, .c4-gem {
+  font-weight: 600; letter-spacing: .2px;
+  background: linear-gradient(100deg, #ff8a8a, #ffc27a, #fff09a, #8ff0bd, #8ad6ff, #a9aaff, #f0a7ff, #ff8a8a);
+  background-size: 300% 100%; -webkit-background-clip: text; background-clip: text; color: transparent;
+  animation: c4-flow 6s linear infinite;
+}
+.bar #r-set.c444 .q-gem::before, .c4-gem::before { content: '✦'; display: inline-block; margin-right: 3px; font-size: 9px; vertical-align: 1px; color: #ffe66d; -webkit-text-fill-color: #ffe66d; animation: c4-star 4s linear infinite; }
+@keyframes c4-orbit { to { --ca: 360deg; } }
+@keyframes c4-glow { 0%, 100% { box-shadow: 0 0 6px 0 rgba(255,107,107,.18); } 33% { box-shadow: 0 0 9px 0 rgba(110,231,168,.24); } 66% { box-shadow: 0 0 9px 0 rgba(139,140,255,.26); } }
+@keyframes c4-flow { to { background-position: 300% 0; } }
+@keyframes c4-star { 0%, 100% { color: #ffe66d; -webkit-text-fill-color: #ffe66d; } 33% { color: #6ee7a8; -webkit-text-fill-color: #6ee7a8; } 66% { color: #e879f9; -webkit-text-fill-color: #e879f9; } }
+@media (prefers-reduced-motion: reduce) {
+  .bar #r-set.c444, .bar #r-set.c444 .q-gem, .c4-gem, .bar #r-set.c444 .q-gem::before, .c4-gem::before { animation: none; }
+}
 /* ===== 工具栏分组下拉（画质 / 输入 / 剪贴板 / 更多）：小标题、一行几个按钮、菜单项 ===== */
 .bar .tb-cap { padding: 1px 4px 0; font-size: 11px; color: var(--muted); letter-spacing: .5px; }
 .bar .tb-line { display: flex; align-items: center; gap: 10px; font-size: 12.5px; color: var(--muted); }

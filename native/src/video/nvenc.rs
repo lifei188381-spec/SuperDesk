@@ -283,9 +283,30 @@ struct Api {
     last_error: Option<FnLastError>,
 }
 
+/// “这台机器不支持”（不是 NVIDIA 显卡、驱动太旧、显卡编不了这种格式 / 这么大的画面）：和程序出错分开。
+/// 不支持就不走显卡直编；支持却出错是要查、要修的问题，不悄悄换路
+#[derive(Debug)]
+pub struct Unsupported(pub String);
+impl std::fmt::Display for Unsupported {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for Unsupported {}
+
+/// 这个错误是不是“不支持”
+pub fn is_unsupported(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| c.downcast_ref::<Unsupported>().is_some())
+}
+
+macro_rules! unsupported {
+    ($($t:tt)*) => { return Err(anyhow::Error::new(Unsupported(format!($($t)*)))) };
+}
+
 fn api() -> Result<&'static Api> {
+    // 编码组件加载不起来（没有 NVIDIA 驱动、驱动太旧或残缺）都算这台机器不支持
     static API: std::sync::OnceLock<std::result::Result<Api, String>> = std::sync::OnceLock::new();
-    API.get_or_init(|| unsafe { load().map_err(|e| format!("{e:#}")) }).as_ref().map_err(|e| anyhow!("{e}"))
+    API.get_or_init(|| unsafe { load().map_err(|e| format!("{e:#}")) }).as_ref().map_err(|e| anyhow::Error::new(Unsupported(e.clone())))
 }
 
 unsafe fn load() -> Result<Api> {
@@ -362,7 +383,11 @@ fn open_session(api: &Api, device: &ID3D11Device) -> Result<*mut c_void> {
     let st = unsafe { (api.open_session_ex)(p.as_mut_ptr(), &mut enc) };
     if st != NV_ENC_SUCCESS || enc.is_null() {
         // 1 = 没有编码设备、2 = 不支持的设备：多半不是 NVIDIA 显卡（或者是核显在输出）
-        bail!("打不开 NVIDIA 编码会话（{st}{}）", if st == 1 || st == 2 { "，这块显卡不是 NVIDIA 的" } else { "" });
+        // 1 = 没有编码设备、2 = 不支持的设备：这块显卡不是 NVIDIA 的（或者是核显在输出）
+        if st == 1 || st == 2 {
+            unsupported!("这块显卡不是 NVIDIA 的（{st}）");
+        }
+        bail!("打不开 NVIDIA 编码会话（{st}）");
     }
     Ok(enc)
 }
@@ -438,13 +463,13 @@ impl NvEncoder {
         unsafe {
             let (mw, mh) = (query_cap(api, self.enc, codec_guid, CAPS_WIDTH_MAX), query_cap(api, self.enc, codec_guid, CAPS_HEIGHT_MAX));
             if mw <= 0 {
-                bail!("这块 NVIDIA 显卡不能编 {}", if self.codec == NvCodec::H265 { "H.265" } else { "H.264" });
+                unsupported!("这块 NVIDIA 显卡不能编 {}", if self.codec == NvCodec::H265 { "H.265" } else { "H.264" });
             }
             if self.width as i32 > mw || self.height as i32 > mh {
-                bail!("画面 {}x{} 超过显卡编码上限 {mw}x{mh}", self.width, self.height);
+                unsupported!("画面 {}x{} 超过显卡编码上限 {mw}x{mh}", self.width, self.height);
             }
             if self.chroma444 && query_cap(api, self.enc, codec_guid, CAPS_SUPPORT_YUV444_ENCODE) <= 0 {
-                bail!("这块 NVIDIA 显卡不能编 4:4:4");
+                unsupported!("这块 NVIDIA 显卡不能编 4:4:4");
             }
             // 从“低延迟”预设拿一份默认设置，再改我们关心的几项
             let mut preset = Blob::<{ off::PC_SIZE }>::new(PRESET_CONFIG_VER);
@@ -651,78 +676,6 @@ impl Drop for NvEncoder {
                 (self.api.destroy_bitstream)(self.enc, self.bitstream);
             }
             (self.api.destroy_encoder)(self.enc);
-        }
-    }
-}
-
-// ---------------- 崩溃保险 ----------------
-//
-// 直连显卡驱动是新路子，驱动若有问题可能把整个被控端带崩。记一个“正在用显卡直编”的标记文件：
-// 进程在用着它的时候异常退出（崩溃、被杀），下次启动就能看到标记还在，记一次；
-// 同一个版本累计 2 次，就不再走这条路（退回原来的 Media Foundation），换了新版本重新给机会。
-
-pub mod guard {
-    use serde_json::{json, Value};
-    use std::sync::atomic::{AtomicU32, Ordering};
-
-    static LIVE: AtomicU32 = AtomicU32::new(0);
-
-    fn path() -> std::path::PathBuf {
-        crate::flight::log_path_of("gpu-encode.json")
-    }
-    fn save(v: &Value) {
-        let _ = std::fs::write(path(), v.to_string());
-    }
-    fn state() -> &'static std::sync::Mutex<Value> {
-        static S: std::sync::OnceLock<std::sync::Mutex<Value>> = std::sync::OnceLock::new();
-        S.get_or_init(|| {
-            let ver = crate::update::VERSION;
-            let mut v: Value = std::fs::read_to_string(path()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(json!({}));
-            if v["ver"] != ver {
-                v = json!({ "ver": ver, "strikes": 0 });
-            }
-            if v["live"] == true {
-                let n = v["strikes"].as_u64().unwrap_or(0) + 1;
-                log::warn!("上次进程在用显卡直接编码时异常退出（本版本累计 {n} 次）");
-                v["strikes"] = json!(n);
-            }
-            v["live"] = json!(false);
-            save(&v);
-            std::sync::Mutex::new(v)
-        })
-    }
-
-    /// 能不能走显卡直编。不能时给出原因
-    pub fn allowed() -> Result<(), String> {
-        if std::env::var("SUPERDESK_GPU").is_ok_and(|v| v == "0") {
-            return Err("已用环境变量 SUPERDESK_GPU=0 关闭".into());
-        }
-        let n = state().lock().unwrap()["strikes"].as_u64().unwrap_or(0);
-        if n >= 2 {
-            return Err(format!("这个版本里用显卡直编时异常退出过 {n} 次，已停用"));
-        }
-        Ok(())
-    }
-
-    /// 一个正在用显卡直编的流水线持有一个；第一个出现时写标记，最后一个结束时撤标记
-    pub struct Live(());
-    impl Live {
-        pub fn new() -> Self {
-            if LIVE.fetch_add(1, Ordering::SeqCst) == 0 {
-                let mut v = state().lock().unwrap();
-                v["live"] = json!(true);
-                save(&v);
-            }
-            Live(())
-        }
-    }
-    impl Drop for Live {
-        fn drop(&mut self) {
-            if LIVE.fetch_sub(1, Ordering::SeqCst) == 1 {
-                let mut v = state().lock().unwrap();
-                v["live"] = json!(false);
-                save(&v);
-            }
         }
     }
 }

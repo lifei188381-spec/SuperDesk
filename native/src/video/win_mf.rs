@@ -639,7 +639,21 @@ impl DdaCapture {
         let regen = (crate::cursor::generation() != self.cursor_gen || want.regen) && !self.bgra.is_empty();
         let had = !self.bgra.is_empty();
         let t2;
-        match unsafe { dupl.AcquireNextFrame(if regen { 0 } else { timeout.as_millis() as u32 }, &mut info, &mut res) } {
+        // 显卡直编在用时不能长时间等：AcquireNextFrame 等待期间一直占着 D3D 设备的锁（同一设备开了多线程保护），
+        // 编码线程的拷贝 / 缩放 / NVENC 提交全被挡住，实测帧率掉到个位数（OBS 也是传 0 不等）。改成不等、没有就睡 2 毫秒再问
+        let wait = if regen { Duration::ZERO } else { timeout };
+        let poll = want.gpu && self.gpu_ok && !wait.is_zero();
+        let deadline = Instant::now() + wait;
+        let got = loop {
+            let r = unsafe { dupl.AcquireNextFrame(if poll { 0 } else { wait.as_millis() as u32 }, &mut info, &mut res) };
+            match &r {
+                Err(e) if poll && e.code() == DXGI_ERROR_WAIT_TIMEOUT && Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                _ => break r,
+            }
+        };
+        match got {
             Err(e) => {
                 if e.code() != DXGI_ERROR_WAIT_TIMEOUT {
                     if self.burst.hit(e.to_string()) {

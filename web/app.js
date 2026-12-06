@@ -679,8 +679,10 @@ const remote = (() => {
   const msg = $('#remote-msg');
   let idDev = ''; // 当前会话的设备码（校验设备身份签名用）
   let pc = null, dc = null, sid = null, mode = 'office', statTimer = null, last = null, hstat = null;
+  // 被控端连上时说清的属性（"host"）和之后真变了才发的状态（"state"），见数据通道消息处理；hstat 只有会变的线路数据
+  let hostInfo = null;
   // 通路选择：点对点直连丢包严重时，改成只走服务器中继（那条路往往是好的）。按设备记住，下次直接走中继
-  let lastDecoded = null, statTick = 0, hudNote = '', lastExit = '', lastRemote = '';
+  let lastDecoded = null, statTick = 0, hudNote = '', lastExit = '', lastRemote = '', decSeen = '';
   let lastDev = null, forceRelay = false, curRelay = false, lossStreak = 0, lossSum = 0, pendingReconnect = null;
   // 自动改走中继之后回头比一比：{ n, sum, why }。中继并不比直连好（比如丢包出在对方本地网络，或中继那一段更差），
   // 就改回直连，并在 24 小时内不再自动改走中继——以前切过去就一直走中继，哪怕中继更糟
@@ -731,11 +733,44 @@ const remote = (() => {
   const canC444 = (id) => {
     try { return !!c444Ok && c444On() && !ndec && !PREVIEW && !EXTEND && !sessionStorage.getItem('sd_noc444_' + id); } catch { return false; }
   };
+  // 被控端报来的真彩情况（连上时的 "host" 消息、之后变了才发的 "state" 里的 c444 = {can 能不能编, on 画面是不是 4:4:4, why 用不了的原因}）；
+  // null = 还没收到，'old' = 被控端版本太旧不报
+  let hostC444 = null;
+  // 用不了真彩的原因（空 = 能用）：先看本机，再看对方
+  const c444Why = () => {
+    if (PREVIEW) return '页内预览不用真彩';
+    if (EXTEND) return '无线副屏不用真彩';
+    if (ndec) return '客户端现在用自带的解码器显示画面，暂不支持真彩';
+    if (!window.SDWC || !SDWC.probe444) return '本机浏览器不支持 WebCodecs，解不了真彩画面';
+    if (c444Ok === null) return '正在检测本机能不能解真彩画面…';
+    if (!c444Ok) return '本机浏览器解不了 4:4:4 画面（需要较新版本的 Chrome / Edge，Safari 暂不支持）';
+    try { if (lastDev && sessionStorage.getItem('sd_noc444_' + lastDev.id)) return '真彩画面在这台设备上解码出过问题，这次已停用；关掉远控窗口重新打开可以再试'; } catch {}
+    if (hostC444 === 'old') return '对方的被控端版本太旧，升级后才能用真彩';
+    if (hostC444 && !hostC444.can) return hostC444.why || '对方电脑不支持真彩';
+    return '';
+  };
+  // 真彩正在用（或者正在请求、对方还没回话）：“画质”按钮描七彩边
+  const c444Active = () => c444On() && !c444Why() && !(hostC444 && hostC444.on === false && sid);
+  // 按当前情况刷新“色彩”开关：用不了时“真彩”置灰、ⓘ 显示原因；能用但这一路没开成（画面太大等）时也给 ⓘ 说明
+  function c444UI() {
+    const c4 = $('#r-c444'), std = $('#r-c444-std'), lab = $('#r-c444-lab'), tip = $('#r-c444-tip'), why = $('#r-c444-why');
+    if (!c4) return;
+    const no = c444Why();
+    const note = no || (c444On() && hostC444 && hostC444.on === false && sid && hostC444.why) || '';
+    c4.disabled = !!no;
+    c4.checked = !no && c444On();
+    std.checked = !c4.checked;
+    lab.classList.toggle('off', !!no);
+    tip.hidden = !note;
+    why.textContent = note;
+    if (!note) tip.classList.remove('show');
+    const btn = $('#r-set');
+    if (btn) btn.classList.toggle('c444', c444Active());
+  }
   if (window.SDWC && SDWC.probe444) SDWC.probe444().then((v) => {
     c444Ok = v;
     tele('log', 'c444.probe', SDWC.c444detail || {});
-    const row = $('#r-c444-row');
-    if (row) row.hidden = !v || !!ndec || PREVIEW || EXTEND;
+    c444UI();
   });
   const canWc = (id) => {
     try {
@@ -834,6 +869,10 @@ const remote = (() => {
     wcWant = canWc(device.id);
     c444Want = canC444(device.id);
     c444Told = false;
+    hostC444 = null;
+    hostInfo = null;
+    decSeen = '';
+    c444UI();
     sigSend({ type: 'connect', device: device.id, opts: { ...cfg(), clip2: true, h265: canH265(device.id), h265wc: wcWant, c444: c444Want ? c444Ok : undefined, view: !!(PREVIEW || VIEW), extend: EXTEND }, pass: device.pass || (EMBED && EMBED.device === device.id && EMBED.pass) || (LAUNCH && LAUNCH.device === device.id && LAUNCH.pass) || '' });
   }
   // 页内预览：只看不操作
@@ -1236,9 +1275,16 @@ const remote = (() => {
       remoteCursor.on(m);
     } else if (m.t === 'cpos' && EXTEND && typeof m.x === 'number') {
       drawExtPtr(m.x, m.y);
+    } else if (m.t === 'host' || m.t === 'state') {
+      // 被控端的属性和状态：连上时 "host" 一次说清（版本、编码格式、硬件编码、刷新率、真彩），之后真变了才发 "state"
+      hostInfo = { ...(m.t === 'host' ? {} : hostInfo), ...m };
+      delete hostInfo.t;
+      if (m.c444 && typeof m.c444 === 'object') { hostC444 = m.c444; c444UI(); }
     } else if (m.t === 'hstat') {
       // 被控端自己报的发送情况：比浏览器这边的统计可靠（有的内核取不到），也能看出问题出在哪一头
       hstat = { ...m, at: Date.now() };
+      // 收到线路统计了还没收到 "host"：被控端版本太旧（0.12.86 以前），不报真彩情况；版本、编码格式等也还在线路统计里
+      if (!hostInfo && hostC444 === null) { hostC444 = 'old'; c444UI(); }
       // 刚改走中继：跳过头 3 份（刚连上数字不稳），再攒 15 份（约 30 秒）和直连时比
       if (relayEval && lastDev && ++relayEval.n > 3) {
         relayEval.sum += Number(m.loss) || 0;
@@ -1405,8 +1451,9 @@ const remote = (() => {
     if (c444Want && !c444Told && connectedAt && Date.now() - connectedAt > 8000 && decoded) {
       c444Told = true;
       if (!extra.c444) {
-        tele('log', 'c444.unavail', { wc: extra.wc || 0, codec: extra.codec || '' });
-        toast('对方电脑暂不支持真彩（需要 NVIDIA 显卡和新版被控端），已用普通画质', 5000);
+        const why = c444Why() || (hostC444 && hostC444.why) || '';
+        tele('log', 'c444.unavail', { wc: extra.wc || 0, codec: extra.codec || '', why });
+        toast(`这次用不了真彩${why ? '：' + why : ''}，已用普通画质`, 6000);
       }
     }
     // 用 H.265 收了不少数据却一帧都解不出来（个别显卡驱动 / 浏览器声明能解其实不行）：本次打开期间对这台设备改用 H.264 重连
@@ -1421,9 +1468,18 @@ const remote = (() => {
       if (lastDecoded != null) fps = decoded - lastDecoded;
       lastDecoded = decoded;
     }
+    // 本端怎么解的（编码格式、是不是 4:4:4、谁在解）：只在变了的时候记一笔、告诉被控端一次，不放进每 2 秒的统计里
+    const decNow = { codec: extra.codec || '', c444: extra.c444 || 0, wc: extra.wc || 0 };
+    const decKey = JSON.stringify(decNow);
+    if (decoded && decKey !== decSeen) {
+      decSeen = decKey;
+      tele('log', 'dec.state', decNow);
+      if (hostInfo) send({ t: 'cstate', ...decNow });
+    }
+    const { codec: _c, c444: _x, wc: _w, ...extraLive } = extra;
     // 把这边实际解出的情况回报给被控端（写进它的日志，排查“有数据但画面不动”用）
     statTick = (statTick + 1) % 2;
-    if (statTick === 0) send({ t: 'cstat', fps, w, h, ...extra });
+    if (statTick === 0) send({ t: 'cstat', fps, w, h, ...(hostInfo ? extraLive : extra) });
     // 连上 3 秒后交第一张缩略图，之后每 20 秒一张
     if (decoded && (++thumbTick === 3 || thumbTick % 20 === 0)) sendThumb();
     // 每 2 秒一条线路数据：没开诊断时只进本机的环形缓冲（不带逐条通路的明细），开了诊断照旧带明细实时上报
@@ -1437,9 +1493,9 @@ const remote = (() => {
           st: r.state, nom: !!r.nominated, tx: r.requestsSent, rx: r.responsesReceived, reqIn: r.requestsReceived, resOut: r.responsesSent, rtt: r.currentRoundTripTime == null ? null : Math.round(r.currentRoundTripTime * 1000), out: r.bytesSent, in: r.bytesReceived,
         });
       });
-      const h2 = hstat && Date.now() - hstat.at < 6000 ? hstat : null;
+      const h2 = hstat && Date.now() - hstat.at < 6000 ? { ...hostInfo, ...hstat } : null;
       diag('stat', {
-        conn: pc.connectionState, ice: pc.iceConnectionState, relay, forceRelay, fps, w, h, bytes, rtt: rtt == null ? null : Math.round(rtt * 1000), ...extra,
+        conn: pc.connectionState, ice: pc.iceConnectionState, relay, forceRelay, fps, w, h, bytes, rtt: rtt == null ? null : Math.round(rtt * 1000), ...extraLive,
         host: h2 && { fps: h2.fps, kbps: h2.kbps, target: h2.target, loss: h2.loss, rtt: h2.rtt, encMs: h2.encMs, err: h2.err || undefined },
         pairs: diagging() ? pairs.slice(0, 24) : undefined,
       });
@@ -1447,7 +1503,7 @@ const remote = (() => {
     const mbps = last ? ((bytes - last) * 8) / 1e6 : 0;
     last = bytes;
     const path = relay ? '中继' : '直连';
-    const hs = hstat && Date.now() - hstat.at < 6000 ? hstat : null;
+    const hs = hstat && Date.now() - hstat.at < 6000 ? { ...hostInfo, ...hstat } : null;
     // 连接信息面板：顶上一行网络延时，下面分三段（画面 / 连接 / 编码），只列看得懂、用得上的。
     // 被控端上报的数据优先（发送码率、丢包、往返、编码耗时），浏览器这边补收到的帧率、解码方式、通道
     const r = hs && hs.rtt ? hs.rtt : rtt == null ? null : Math.round(rtt * 1000);
@@ -1872,9 +1928,12 @@ const remote = (() => {
   let barPtr = true;   // 最近一次操作工具栏用的是不是鼠标 / 触摸
   bar.addEventListener('pointerdown', () => { barPtr = true; }, true);
   bar.addEventListener('keydown', () => { barPtr = false; }, true);
+  // 下拉框（select）只在选完（change）时放：点击时就放的话，浏览器刚弹出的选项列表会立刻被收掉，下拉打不开
   const dropFocus = (e) => {
     if (!barPtr) return;
-    const t = e.target.closest && e.target.closest('button, select, input[type=checkbox], input[type=radio], input[type=range]');
+    const sel = e.type === 'change' ? 'button, select, input[type=checkbox], input[type=radio], input[type=range]'
+      : 'button, input[type=checkbox], input[type=radio], input[type=range]';
+    const t = e.target.closest && e.target.closest(sel);
     if (t && document.activeElement === t) t.blur();
   };
   bar.addEventListener('click', dropFocus, true);   // 捕获阶段：有的下拉自己拦了冒泡
@@ -2056,16 +2115,24 @@ const remote = (() => {
       };
     }
     // 真彩开关：要换编码方式，得重连一次
-    const c4 = $('#r-c444');
+    // 色彩：标准 / 真彩两段单选（#r-c444 是“真彩”那一段）
+    const c4 = $('#r-c444'), c4std = $('#r-c444-std'), c4tip = $('#r-c444-tip');
     if (c4) {
-      c4.checked = c444On();
-      c4.onchange = () => {
-        try { localStorage.setItem('sd_c444', c4.checked ? '1' : '0'); } catch {}
-        try { if (lastDev) sessionStorage.removeItem('sd_noc444_' + lastDev.id); } catch {}
-        tele('log', 'c444.toggle', { on: c4.checked });
-        c4.blur();
-        if (pc && sid && lastDev) reconnect(c4.checked ? '正在切换到真彩画质…' : '正在切换到普通画质…', undefined, 'manual');
+      c444UI();
+      const pick = () => {
+        const on = c4.checked;
+        if (on === c444On()) return;
+        try { localStorage.setItem('sd_c444', on ? '1' : '0'); } catch {}
+        tele('log', 'c444.toggle', { on });
+        c444UI();
+        if (pc && sid && lastDev) reconnect(on ? '正在切换到真彩画质…' : '正在切换到普通画质…', undefined, 'manual');
       };
+      c4.onchange = pick;
+      c4std.onchange = pick;
+      // ⓘ：鼠标悬停就显示原因；手机上没有悬停，点一下开 / 关
+      c4tip.onclick = (e) => { e.preventDefault(); c4tip.classList.toggle('show'); };
+      c4tip.onkeydown = (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); c4tip.classList.toggle('show'); } };
+      new MutationObserver(() => { if ($('#r-set-pop').hidden) c4tip.classList.remove('show'); }).observe($('#r-set-pop'), { attributes: true, attributeFilter: ['hidden'] });
     }
     if (sv) {
       const show = () => { if (sl) sl.textContent = lockSens.toFixed(2) + '×'; };

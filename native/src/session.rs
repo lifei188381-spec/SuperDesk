@@ -343,8 +343,13 @@ async fn run_inner(
     // 本机显卡又能编（目前是 NVIDIA）时启用。码流一律装进 H.264 外壳（浏览器的 WebRTC 解码器都只出 4:2:0），
     // 里面优先放 H.265 4:4:4（控制端能硬解），否则 H.264 4:4:4（Chromium 软解，也保留全部色度）
     let c444_want = opts["c444"].is_object() && opts["noVideo"] != true;
-    let c444_caps = if c444_want { tokio::task::spawn_blocking(video::c444_caps).await.ok().flatten() } else { None };
-    let c444_codec = c444_caps.and_then(|(h264, h265)| {
+    // 本机能不能编真彩每次都查（结果缓存）：控制端没开真彩时也告诉它，开关能提前置灰并说明原因
+    let c444_caps = if opts["noVideo"] != true {
+        tokio::task::spawn_blocking(video::c444_caps).await.unwrap_or_else(|e| Err(format!("查询显卡出错：{e}")))
+    } else {
+        Err("这次连接不传画面".into())
+    };
+    let c444_codec = c444_caps.as_ref().ok().filter(|_| c444_want).and_then(|&(h264, h265)| {
         if opts["c444"]["h265"] == true && h265 {
             Some(video::Codec::H265)
         } else if opts["c444"]["h264"] == true && h264 {
@@ -353,18 +358,26 @@ async fn run_inner(
             None
         }
     });
+    // 不能用真彩的原因（控制端开关上显示）：本机编不了，或者本机能编的格式控制端都解不了
+    let c444_why = match (&c444_caps, c444_codec) {
+        (Err(why), _) => why.clone(),
+        (Ok(_), Some(_)) => String::new(),
+        (Ok((h264, h265)), None) if c444_want => format!(
+            "对方显卡只能编{}的 4:4:4，本机浏览器解不了",
+            match (h264, h265) { (true, true) => "H.264 / H.265", (true, false) => "H.264", _ => "H.265" }
+        ),
+        (Ok(_), None) => String::new(),
+    };
     if c444_want {
-        log::info!("控制端要真彩：本机{}，{}", match c444_caps {
-            Some((a, b)) => format!("能编 H.264 4:4:4 {a} / H.265 4:4:4 {b}"),
-            None => "显卡编不了 4:4:4".into(),
-        }, match c444_codec {
-            Some(video::Codec::H265) => "用 H.265 4:4:4",
-            Some(video::Codec::H264) => "用 H.264 4:4:4",
-            None => "不启用",
+        log::info!("控制端要真彩：{}", match c444_codec {
+            Some(video::Codec::H265) => "用 H.265 4:4:4".to_string(),
+            Some(video::Codec::H264) => "用 H.264 4:4:4".to_string(),
+            None => format!("不启用（{c444_why}）"),
         });
         diag.always("c444", "sess.c444", "info", json!({
-            "ctrl": opts["c444"], "caps": c444_caps.map(|(a, b)| json!({"h264": a, "h265": b})),
+            "ctrl": opts["c444"], "caps": c444_caps.as_ref().ok().map(|(a, b)| json!({"h264": a, "h265": b})),
             "use": c444_codec.map(|c| if c == video::Codec::H265 { "h265" } else { "h264" }),
+            "why": c444_why,
         }));
     }
     let hevc = hevc && c444_codec.is_none();
@@ -487,7 +500,16 @@ async fn run_inner(
 
     let (cfg_tx, cfg_rx) = watch::channel(VideoCfg::from_json(&opts));
     // 自动码率：起步保守一点（不超过 2.5M），线路干净再逐步加到用户选的上限
-    let live = Arc::new(Live { codec: video_codec, wrap, c444: c444_codec.is_some(), fec, ..Default::default() });
+    let live = Arc::new(Live {
+        codec: video_codec,
+        wrap,
+        c444: c444_codec.is_some(),
+        c444_can: c444_caps.is_ok(),
+        c444_on: AtomicBool::new(c444_codec.is_some()),
+        c444_why: std::sync::Mutex::new(c444_why),
+        fec,
+        ..Default::default()
+    });
     live.target.store(cfg_rx.borrow().kbps.min(2500), Ordering::Relaxed);
     let key_req = Arc::new(AtomicBool::new(true));
     let stop = Arc::new(AtomicBool::new(false));
@@ -503,12 +525,12 @@ async fn run_inner(
     let (grant_tx, grant_rx) = watch::channel::<Option<Scope>>(None);
     {
         let who = Who { guest: opts["_guest"] == true, from: opts["_from"].as_str().unwrap_or("未知").to_string(), out: out.clone(), view: view_only, ext: opts["extend"] == true, scope: Scope::ALL };
-        let (input, key_req, diag, audio_on, sid, sel, rx) = (input.clone(), key_req.clone(), diag.clone(), audio_on.clone(), sid.to_string(), sel.clone(), grant_rx.clone());
+        let (input, key_req, diag, audio_on, sid, sel, rx, live) = (input.clone(), key_req.clone(), diag.clone(), audio_on.clone(), sid.to_string(), sel.clone(), grant_rx.clone(), live.clone());
         tokio::spawn(async move {
             let Some(scope) = granted(rx).await else { return };
             // 范围里没有“键鼠控制”：和只观看的会话一样，凡是改动这台电脑的操作都不执行
             let who = Who { view: who.view || !scope.has(Scope::CONTROL), scope, ..who };
-            input_loop(input_dc, input, cfg_tx, key_req, diag, cursor_share, audio_on, sid, sel, who).await
+            input_loop(input_dc, input, cfg_tx, key_req, diag, cursor_share, audio_on, sid, sel, who, live).await
         });
     }
     tokio::spawn(diag_loop(pc.clone(), diag.clone(), stop.clone()));
@@ -699,6 +721,10 @@ struct Live {
     wrap: bool,
     /// 真彩会话：外壳里装 4:4:4（编码格式随流水线实际情况，每帧在外壳标志里标明）
     c444: bool,
+    /// 本机能不能编真彩；画面实际是不是 4:4:4；不能用真彩的原因（都发给控制端，开关上显示）
+    c444_can: bool,
+    c444_on: AtomicBool,
+    c444_why: std::sync::Mutex<String>,
     /// 前向纠错的保护比例（自动码率按丢包率调）
     fec: Arc<crate::netq::FecCtl>,
     /// 最近的往返时间（毫秒）、平滑后的丢包率（千分比），视频线程据此限制关键帧频率、决定帧率
@@ -727,6 +753,9 @@ impl Default for Live {
             codec: video::Codec::H264,
             wrap: false,
             c444: false,
+            c444_can: false,
+            c444_on: AtomicBool::new(false),
+            c444_why: Default::default(),
             fec: Default::default(),
             rtt_ms: AtomicU32::new(0),
             loss_permille: AtomicU32::new(0),
@@ -769,10 +798,23 @@ async fn rate_control(
     let (mut sent_at, mut sent_bytes, mut sent_win) = (Instant::now(), 0u64, std::collections::VecDeque::<f64>::new());
     let (mut loss_pct, mut rtt_ms, mut raw_pct) = (0.0f64, 0.0f64, 0.0f64);
     let (mut seen_err, mut seen_pipe) = (String::new(), String::new());
+    // 上次告诉控制端的状态（连上时 "host" 里已经带了一份；这里第一次比对可能重复发一次，无妨）
+    let mut seen_state = Value::Null;
     let mut tick = 0u32;
     while !stop.load(Ordering::Relaxed) {
         tokio::time::sleep(Duration::from_secs(1)).await;
         tick += 1;
+        let st = host_state(&live);
+        if st != seen_state {
+            let mut m = st.clone();
+            m["t"] = json!("state");
+            if dc.send_text(&m.to_string()).await.is_ok() {
+                if st["c444"] != seen_state["c444"] && live.c444 {
+                    diag.always("c444", "sess.c444", "info", json!({ "state": st["c444"] }));
+                }
+                seen_state = st;
+            }
+        }
         let max = cfg_rx.borrow().kbps;
         let mut cur = live.target.load(Ordering::Relaxed).clamp(FLOOR.min(max), max);
         {
@@ -848,30 +890,27 @@ async fn rate_control(
                 "rawLoss": (raw_pct * 10.0).round() / 10.0,
                 "rtt": rtt_ms.round(),
                 "encMs": if frames > 0 { ((us - last_us) as f64 / frames as f64 / 100.0).round() / 10.0 } else { 0.0 },
-                "hw": live.hardware.load(Ordering::Relaxed),
                 "reports": last_reports,
-                "codec": if live.codec == video::Codec::H265 { "H.265" } else { "H.264" },
                 "fec": live.fec.pct.load(Ordering::Relaxed),
                 "fecPkts": live.fec.sent.load(Ordering::Relaxed),
                 "fpsCap": live.fps_cap.load(Ordering::Relaxed),
-                "hz": live.screen_hz.load(Ordering::Relaxed),
                 "err": *live.error.lock().unwrap(),
                 "pipe": *live.pipeline.lock().unwrap(),
-                "ver": crate::update::VERSION,
             });
             (last_frames, last_bytes, last_us) = (f, b, us);
             log::debug!("线路：{msg}");
             // 采集 / 编码的报错、流水线说明：只在变了的时候常开报一条（每 2 秒一条的 hstat 仍只在开着诊断时发）
             let (err, pipe) = (msg["err"].as_str().unwrap_or_default(), msg["pipe"].as_str().unwrap_or_default());
+            let codec_name = if live.codec == video::Codec::H265 { "H.265" } else { "H.264" };
             if err != seen_err {
                 seen_err = err.to_string();
                 if !err.is_empty() {
-                    diag.always("err", "sess.err", "warn", json!({ "err": err, "pipe": pipe, "codec": msg["codec"], "hw": msg["hw"] }));
+                    diag.always("err", "sess.err", "warn", json!({ "err": err, "pipe": pipe, "codec": codec_name, "hw": live.hardware.load(Ordering::Relaxed) }));
                 }
             }
             if pipe != seen_pipe {
                 seen_pipe = pipe.to_string();
-                diag.always("pipe", "sess.pipe", "info", json!({ "pipe": pipe, "codec": msg["codec"], "hw": msg["hw"] }));
+                diag.always("pipe", "sess.pipe", "info", json!({ "pipe": pipe, "codec": codec_name, "hw": live.hardware.load(Ordering::Relaxed) }));
             }
             diag.say("hstat", msg.clone());
             if let Err(e) = dc.send_text(&msg.to_string()).await {
@@ -879,6 +918,16 @@ async fn rate_control(
             }
         }
     }
+}
+
+/// 被控端的状态：只在流水线重建、换屏时才会变（硬件 / 软件编码、屏幕刷新率、真彩），
+/// 连上时随 "host" 发一次，之后变了才发 "state"
+fn host_state(live: &Live) -> Value {
+    json!({
+        "hw": live.hardware.load(Ordering::Relaxed),
+        "hz": live.screen_hz.load(Ordering::Relaxed),
+        "c444": { "can": live.c444_can, "on": live.c444_on.load(Ordering::Relaxed), "why": *live.c444_why.lock().unwrap() },
+    })
 }
 
 /// 刚把窗口铺到手机的虚拟屏上：窗口比屏幕大（应用有最小尺寸）时只告诉控制端“放不下”，由用户自己决定要不要把字调小一档。
@@ -906,6 +955,7 @@ async fn input_loop(
     sid: String,
     sel: crate::displays::Selection,
     who: Who,
+    live: Arc<Live>,
 ) {
     // 指针形状是在另一个线程里取的，经这个通道转到这里发给控制端
     let (cur_tx, mut cur_rx) = mpsc::unbounded_channel::<String>();
@@ -967,6 +1017,14 @@ async fn input_loop(
     while let Some(ev) = dc.poll().await {
         match ev {
             DataChannelEvent::OnOpen => {
+                // 一连上就把这一场不会变的事（版本、编码格式）和当前状态（硬件编码、刷新率、真彩）一次说清；
+                // 状态之后真变了才由 rate_control 发 "state"，不在每 2 秒的线路统计里反复带
+                let mut hello = host_state(&live);
+                hello["t"] = json!("host");
+                hello["ver"] = json!(crate::update::VERSION);
+                hello["codec"] = json!(if live.codec == video::Codec::H265 { "H.265" } else { "H.264" });
+                hello["wrap"] = json!(live.wrap);
+                let _ = dc.send_text(&hello.to_string()).await;
                 let _ = dc.send_text(&display_info(&sel, &sid, None).to_string()).await;
                 // 告诉控制端它在这台设备上的权限范围（协议第 3.5 节），界面据此收起用不了的功能；老控制端不认识会忽略
                 let _ = dc.send_text(&json!({ "t": "scope", "scope": who.scope.to_json() }).to_string()).await;
@@ -1168,6 +1226,11 @@ async fn input_loop(
                     "cstat" => {
                         log::debug!("对端解码：{m}");
                         diag.say("cstat", m.clone());
+                    }
+                    // 控制端怎么解的（编码格式、是不是 4:4:4、谁在解）：变了才发来一次，常开记一笔
+                    "cstate" => {
+                        log::info!("对端解码方式：{m}");
+                        diag.always("cdec", "sess.cdec", "info", m.clone());
                     }
                     "getclip" => {
                         let (tx, rx) = tokio::sync::oneshot::channel();
@@ -1401,6 +1464,12 @@ fn video_thread(
         );
         key_req.store(true, Ordering::Relaxed);
         live.hardware.store(pipe.hardware(), Ordering::Relaxed);
+        live.c444_on.store(live.c444 && pipe.chroma444(), Ordering::Relaxed);
+        if live.c444 && !pipe.chroma444() {
+            *live.c444_why.lock().unwrap() = format!("对方显卡编不了 {w}x{h} 这么大画面的 4:4:4，这一路用普通画质（调低画面分辨率可以用真彩）");
+        } else if live.c444 {
+            live.c444_why.lock().unwrap().clear();
+        }
         *live.pipeline.lock().unwrap() = format!("{w}x{h} {}", if pipe.hardware() { "硬件编码" } else { "软件编码" });
         // 屏幕刷新率：控制端要的帧率比它高时，多出来的部分采不到（控制端据此提示“屏幕 60Hz”，而不是笼统的“限 60 帧”）
         let hz = crate::displays::refresh_hz(&crate::displays::capture_target());
