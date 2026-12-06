@@ -10,7 +10,7 @@
 //!   0xE0                片头前缀：first_mb_in_slice=0、slice_type=0、pic_parameter_set_id=0。
 //!                       浏览器收包时会解析片头里的 PPS 编号，对不上就丢帧并要关键帧，所以必须是合法的 0 号
 //!   "SDH5"              魔数
-//!   版本 1、标志（bit0 关键帧）、序号（u16 大端，每帧加一，对端据此发现丢帧）、长度（u32 大端）
+//!   版本 1、标志（bit0 关键帧；bit1 里面装的是 H.264 而不是 H.265；bit2 4:4:4 真彩）、序号（u16 大端，每帧加一，对端据此发现丢帧）、长度（u32 大端）
 //!   H.265 数据（Annex-B）
 //!   0x80                收尾字节：NAL 不能以 0 结尾，否则末尾的 0 会被当成下一个起始码的一部分
 //! 整段按 H.264 的规矩插防竞争字节（00 00 后面跟 00～03 时插一个 03）：发送端的打包器按起始码切 NAL，
@@ -39,14 +39,32 @@ pub fn is_irap(au: &[u8]) -> bool {
     false
 }
 
-/// 把一帧 H.265（Annex-B）包成一帧 H.264（Annex-B），交给 H.264 的打包器发出去
-pub fn wrap(au: &[u8], seq: u16) -> Vec<u8> {
-    let key = is_irap(au);
+/// 这一帧 H.264 是不是关键帧（IDR：NAL 类型 5）
+pub fn is_idr_h264(au: &[u8]) -> bool {
+    let mut i = 0;
+    while i + 3 < au.len() {
+        if au[i] == 0 && au[i + 1] == 0 && au[i + 2] == 1 {
+            if au[i + 3] & 0x1f == 5 {
+                return true;
+            }
+            i += 3;
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
+/// 把一帧 H.265（Annex-B）包成一帧 H.264（Annex-B），交给 H.264 的打包器发出去。
+/// 也可以装 H.264（真彩会话里显卡编不了 H.265 4:4:4 时用 H.264 4:4:4），并标明是不是 4:4:4。
+/// 真彩会话的页面按每个关键帧的标志重新配置解码器，所以中途换格式（显卡直编退回普通编码器）也接得上
+pub fn wrap_ex(au: &[u8], seq: u16, inner_h264: bool, c444: bool) -> Vec<u8> {
+    let key = if inner_h264 { is_idr_h264(au) } else { is_irap(au) };
     let mut raw = Vec::with_capacity(au.len() + 16);
     raw.push(0xE0);
     raw.extend_from_slice(&MAGIC);
     raw.push(1);
-    raw.push(key as u8);
+    raw.push(key as u8 | (inner_h264 as u8) << 1 | (c444 as u8) << 2);
     raw.extend_from_slice(&seq.to_be_bytes());
     raw.extend_from_slice(&(au.len() as u32).to_be_bytes());
     raw.extend_from_slice(au);

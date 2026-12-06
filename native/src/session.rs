@@ -329,7 +329,7 @@ async fn run_inner(
         "ice": ice.iter().flat_map(|s| s.urls.clone()).collect::<Vec<_>>(),
         "server": crate::signaling::effective_server(),
         "mode": opts["mode"], "fps": opts["fps"], "kbps": opts["kbps"], "res": opts["res"],
-        "h265": opts["h265"], "h265wc": opts["h265wc"], "view": opts["view"], "guest": opts["_guest"],
+        "h265": opts["h265"], "h265wc": opts["h265wc"], "c444": opts["c444"], "view": opts["view"], "guest": opts["_guest"],
     }));
     let fb = |typ: &str, parameter: &str| RTCPFeedback { typ: typ.into(), parameter: parameter.into() };
     // 编码格式：控制端声明能解 H.265（opts.h265）、本机又能硬件编时用 H.265，否则 H.264。
@@ -338,7 +338,40 @@ async fn run_inner(
     // 控制端的 WebRTC 不认 H.265、但能用 WebCodecs 硬解（Windows 上的 Edge 内核，见 video/hevcwrap.rs）：
     // 编 H.265，装进 H.264 外壳发送，视频轨照常按 H.264 协商
     let wrap = !hevc && opts["h265wc"] == true && opts["noVideo"] != true && tokio::task::spawn_blocking(video::hevc_available).await.unwrap_or(false);
-    let video_codec = if hevc || wrap { video::Codec::H265 } else { video::Codec::H264 };
+    let mut video_codec = if hevc || wrap { video::Codec::H265 } else { video::Codec::H264 };
+    // 真彩（4:4:4）：控制端打开了“真彩”、并实测过自己能用 WebCodecs 解哪几种 4:4:4（opts.c444 = {h265, h264}），
+    // 本机显卡又能编（目前是 NVIDIA）时启用。码流一律装进 H.264 外壳（浏览器的 WebRTC 解码器都只出 4:2:0），
+    // 里面优先放 H.265 4:4:4（控制端能硬解），否则 H.264 4:4:4（Chromium 软解，也保留全部色度）
+    let c444_want = opts["c444"].is_object() && opts["noVideo"] != true;
+    let c444_caps = if c444_want { tokio::task::spawn_blocking(video::c444_caps).await.ok().flatten() } else { None };
+    let c444_codec = c444_caps.and_then(|(h264, h265)| {
+        if opts["c444"]["h265"] == true && h265 {
+            Some(video::Codec::H265)
+        } else if opts["c444"]["h264"] == true && h264 {
+            Some(video::Codec::H264)
+        } else {
+            None
+        }
+    });
+    if c444_want {
+        log::info!("控制端要真彩：本机{}，{}", match c444_caps {
+            Some((a, b)) => format!("能编 H.264 4:4:4 {a} / H.265 4:4:4 {b}"),
+            None => "显卡编不了 4:4:4".into(),
+        }, match c444_codec {
+            Some(video::Codec::H265) => "用 H.265 4:4:4",
+            Some(video::Codec::H264) => "用 H.264 4:4:4",
+            None => "不启用",
+        });
+        diag.always("c444", "sess.c444", "info", json!({
+            "ctrl": opts["c444"], "caps": c444_caps.map(|(a, b)| json!({"h264": a, "h265": b})),
+            "use": c444_codec.map(|c| if c == video::Codec::H265 { "h265" } else { "h264" }),
+        }));
+    }
+    let hevc = hevc && c444_codec.is_none();
+    let wrap = wrap || c444_codec.is_some();
+    if let Some(c) = c444_codec {
+        video_codec = c;
+    }
     let codec = RTCRtpCodecParameters {
         rtp_codec: RTCRtpCodec {
             mime_type: if hevc { MIME_TYPE_HEVC } else { MIME_TYPE_H264 }.to_owned(),
@@ -454,7 +487,7 @@ async fn run_inner(
 
     let (cfg_tx, cfg_rx) = watch::channel(VideoCfg::from_json(&opts));
     // 自动码率：起步保守一点（不超过 2.5M），线路干净再逐步加到用户选的上限
-    let live = Arc::new(Live { codec: video_codec, wrap, fec, ..Default::default() });
+    let live = Arc::new(Live { codec: video_codec, wrap, c444: c444_codec.is_some(), fec, ..Default::default() });
     live.target.store(cfg_rx.borrow().kbps.min(2500), Ordering::Relaxed);
     let key_req = Arc::new(AtomicBool::new(true));
     let stop = Arc::new(AtomicBool::new(false));
@@ -664,6 +697,8 @@ struct Live {
     /// H.265 装进 H.264 外壳发送（见 video/hevcwrap.rs）。这时浏览器的 H.264 解码器一帧都拿不到，
     /// 会不停地发关键帧请求（RTCP PLI），要忽略；关键帧改由页面经数据通道要（"kf"）
     wrap: bool,
+    /// 真彩会话：外壳里装 4:4:4（编码格式随流水线实际情况，每帧在外壳标志里标明）
+    c444: bool,
     /// 前向纠错的保护比例（自动码率按丢包率调）
     fec: Arc<crate::netq::FecCtl>,
     /// 最近的往返时间（毫秒）、平滑后的丢包率（千分比），视频线程据此限制关键帧频率、决定帧率
@@ -691,6 +726,7 @@ impl Default for Live {
         Self {
             codec: video::Codec::H264,
             wrap: false,
+            c444: false,
             fec: Default::default(),
             rtt_ms: AtomicU32::new(0),
             loss_permille: AtomicU32::new(0),
@@ -1332,7 +1368,7 @@ fn video_thread(
         crate::displays::set_capture_target(&sel.id());
         let mut cfg = cfg_rx.borrow_and_update().clone();
         let mut applied = live.target.load(Ordering::Relaxed).clamp(1, cfg.kbps);
-        let mut pipe = match video::open(cfg.res, cfg.fps, applied, live.codec) {
+        let mut pipe = match video::open(cfg.res, cfg.fps, applied, live.codec, live.c444) {
             Ok(p) => p,
             Err(e) => {
                 log::error!("无法启动视频：{e:#}");
@@ -1478,7 +1514,8 @@ fn video_thread(
             // H.265 装进 H.264 外壳（序号每帧加一，对端据此发现丢帧）
             let data = if live.wrap {
                 wrap_seq = wrap_seq.wrapping_add(1);
-                video::hevcwrap::wrap(&enc.data, wrap_seq)
+                let inner = pipe.out_codec().unwrap_or(live.codec);
+                video::hevcwrap::wrap_ex(&enc.data, wrap_seq, inner == video::Codec::H264, pipe.chroma444())
             } else {
                 enc.data
             };
@@ -1496,7 +1533,9 @@ fn display_info(sel: &crate::displays::Selection, sid_key: &str, error: Option<S
     let modes: Vec<[u32; 2]> = crate::vdisplay::modes().into_iter().map(|(w, h)| [w, h]).collect();
     let mut d = crate::displays::info_json(sel);
     // 标出哪块是这个会话的虚拟屏（协议字段沿用 dedi）
-    if let (Some(dedi), Some(list)) = (crate::vdisplay::dedicated_display_for(sid_key), d["displays"].as_array_mut()) {
+    // 按会话找不到时（被控端重启过、不是这个会话开的）也按“现在开着的虚拟屏”标，免得它显示成普通显示器、旁边再多一个“虚拟屏 ×”
+    let dedi = crate::vdisplay::dedicated_display_for(sid_key).or_else(crate::vdisplay::active_virtual_display);
+    if let (Some(dedi), Some(list)) = (dedi, d["displays"].as_array_mut()) {
         for x in list.iter_mut() {
             if x["id"].as_str() == Some(dedi.as_str()) || x["id"].as_u64().map(|n| n.to_string()) == Some(dedi.clone()) {
                 x["dedi"] = json!(true);

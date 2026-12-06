@@ -153,19 +153,15 @@
     </span>
     <!-- 空白处：把后面的工具按钮全部推到右边；macOS 客户端上按住这里拖动窗口 -->
     <span class="tb-drag"></span>
-    <!-- 模式：办公 / 游戏，两段的单选开关。下拉框 #r-mode 留着不显示，脚本照旧读写它，开关跟着它走 -->
-    <span id="r-mode-seg" class="tb-seg" role="radiogroup" aria-label="模式" title="模式">
-      <label><input type="radio" name="r-mode-seg" value="office" checked><span>办公</span></label>
-      <label><input type="radio" name="r-mode-seg" value="game"><span>游戏</span></label>
-      <select id="r-mode" title="模式" hidden>
-        <option value="office">办公</option>
-        <option value="game">游戏</option>
-      </select>
-    </span>
-    <!-- 画质：码率、帧率、分辨率收在一个下拉里，按钮上显示当前的选择 -->
+    <!-- 工具按钮按用途收成四个下拉，标题栏上只留入口（同一时间只开一个，Esc 收起，见 app.js 的“工具栏分组下拉”）：
+         画质 ▾（码率、帧率、分辨率、本机显示）· 输入 ▾（办公 / 游戏、组合键、锁鼠、屏幕键盘、键位互换、智能鼠标、灵敏度、手柄）
+         · 剪贴板 ▾（剪贴板、文件传输）· 更多 ▾（远端应用、终端；协助与安全；连接）。
+         元素 id 都没改（mobile.js 和客户端自测脚本按 id 找），只是挪了位置 -->
+    <!-- 画质：按钮上显示当前的选择 -->
     <span class="tb-more">
-      <button id="r-set" title="画质：码率、帧率、分辨率"><span id="r-set-sum">画质</span> ▾</button>
-      <div id="r-set-pop" class="tb-pop set" hidden>
+      <button id="r-set" data-pop="r-set-pop" aria-haspopup="true" aria-expanded="false" title="画质：码率、帧率、分辨率、本机显示方式"><span id="r-set-sum">画质</span> ▾</button>
+      <div id="r-set-pop" class="tb-pop set right" hidden>
+        <div class="tb-cap">画质</div>
         <label><span>码率</span>
         <select id="r-quality" title="码率">
           <option value="4000">流畅 4M</option>
@@ -190,42 +186,60 @@
           <option value="720">最高 720p</option>
         </select>
         </label>
+        <!-- 真彩：4:4:4 编码，小字、红字、细线边缘不发虚（被控端要有 NVIDIA 显卡）。本端解不了时整行不显示 -->
+        <label id="r-c444-row" hidden title="4:4:4 真彩：文字、表格、细线的颜色边缘不发虚，适合办公和设计；码率略高。需要对方电脑有 NVIDIA 显卡，切换时会重连一次。本机记住"><span>真彩 4:4:4</span><input type="checkbox" id="r-c444"></label>
+        <!-- 画面在本机怎么摆：适应窗口（等比缩放铺满，对方分辨率低时放大）/ 原始大小（一个像素对一个像素，放不下才缩小）。只改本机显示，不动对方 -->
+        <label id="r-scale-row"><span>本机显示</span>
+          <button id="r-scale" type="button" title="适应窗口"><svg class="i-fit" viewBox="0 0 16 16"><path d="M9.5 2.5h4v4M13.5 2.5l-4.5 4.5M6.5 13.5h-4v-4M2.5 13.5 7 9"/></svg><b class="i-one">1:1</b><span class="t-fit">适应窗口</span><span class="t-one">原始大小</span></button>
+        </label>
+      </div>
+    </span>
+    <!-- 输入：键盘鼠标相关的都在这里。按钮上显示当前模式（办公 / 游戏），游戏模式时描金边 -->
+    <span class="tb-more">
+      <button id="r-in" data-pop="r-in-pop" aria-haspopup="true" aria-expanded="false" title="输入：办公 / 游戏模式、组合键、锁鼠、屏幕键盘、键位互换"><svg class="tb-i" viewBox="0 0 24 24"><rect x="2.5" y="6" width="19" height="12" rx="2"/><path d="M6 10h.01M9.5 10h.01M13 10h.01M16.5 10h.01M8 14h8"/></svg><span id="r-in-sum">办公</span> ▾</button>
+      <div id="r-in-pop" class="tb-pop set right" hidden>
+        <div class="tb-cap">输入</div>
+        <!-- 模式：办公 / 游戏，两段的单选开关。下拉框 #r-mode 留着不显示，脚本照旧读写它，开关跟着它走 -->
+        <div class="tb-line"><span>模式</span>
+          <span id="r-mode-seg" class="tb-seg" role="radiogroup" aria-label="模式" title="办公：键位照本机习惯；游戏：按键一律发远端、鼠标可锁定">
+            <label><input type="radio" name="r-mode-seg" value="office" checked><span>办公</span></label>
+            <label><input type="radio" name="r-mode-seg" value="game"><span>游戏</span></label>
+            <select id="r-mode" title="模式" hidden>
+              <option value="office">办公</option>
+              <option value="game">游戏</option>
+            </select>
+          </span>
+        </div>
+        <label><span>发送组合键</span>
+        <select id="r-keys" title="发送组合键">
+          <option value="">选一个发送…</option>
+          <option value="control,alt,delete">Ctrl+Alt+Del</option>
+          <option value="meta,l">锁屏（Win+L）</option>
+          <option value="alt,tab">Alt+Tab</option>
+          <option value="alt,f4">Alt+F4</option>
+          <option value="meta">Win / ⌘</option>
+          <option value="meta,d">Win+D</option>
+          <option value="meta,space">⌘+空格</option>
+          <option value="control,shift,escape">任务管理器</option>
+          <option value="escape">Esc</option>
+          <option value="printscreen">PrtSc</option>
+        </select>
+        </label>
+        <div class="tb-btns">
+          <button id="r-lock" type="button" data-shut title="锁定鼠标（游戏视角用），Esc 退出">锁鼠</button>
+          <button id="r-kb" type="button" data-shut title="屏幕键盘">屏幕键盘</button>
+          <button id="r-swap" type="button" title="把本机 ⌘ 当作远端 Ctrl 发送（默认关闭；打开后本机记住，游戏模式下不换）">⌘⇄Ctrl</button>
+        </div>
         <label title="游戏模式下，远端把鼠标指针藏起来时（射击游戏、3D 视角转镜头），点一下画面自动锁鼠、发相对移动；指针重新出现就自动解锁。本机记住"><span>智能鼠标</span><input type="checkbox" id="r-smart" checked></label>
         <label title="锁鼠（游戏视角）时鼠标移动的倍数，本机记住"><span>锁鼠灵敏度</span><input type="range" id="r-sens" min="0.25" max="3" step="0.05" value="1"><b id="r-sens-v" class="sens-v">1.00×</b></label>
+        <!-- 手柄状态（#r-pad）由 gamepad.js 加在最后 -->
       </div>
     </span>
-    <!-- 画面在本机怎么摆：适应窗口（等比缩放铺满，对方分辨率低时放大）/ 原始大小（一个像素对一个像素，放不下才缩小）。只改本机显示，不动对方 -->
-    <button id="r-scale" class="ico" type="button" title="适应窗口"><svg class="i-fit" viewBox="0 0 16 16"><path d="M9.5 2.5h4v4M13.5 2.5l-4.5 4.5M6.5 13.5h-4v-4M2.5 13.5 7 9"/></svg><b class="i-one">1:1</b></button>
-    <select id="r-keys" title="发送组合键">
-      <option value="">组合键</option>
-      <option value="control,alt,delete">Ctrl+Alt+Del</option>
-      <option value="meta,l">锁屏（Win+L）</option>
-      <option value="alt,tab">Alt+Tab</option>
-      <option value="alt,f4">Alt+F4</option>
-      <option value="meta">Win / ⌘</option>
-      <option value="meta,d">Win+D</option>
-      <option value="meta,space">⌘+空格</option>
-      <option value="control,shift,escape">任务管理器</option>
-      <option value="escape">Esc</option>
-      <option value="printscreen">PrtSc</option>
-    </select>
-    <!-- 不常用的开关收进“更多”，标题栏只留最常用的几样 -->
+    <!-- 剪贴板：发送 / 取回，以及最近传过的内容（点一条可以再发一次）；客户端里还有文件传输 -->
     <span class="tb-more">
-      <button id="r-more" title="锁鼠、屏幕键盘、固定走中继等">更多 ▾</button>
-      <div id="r-pop" class="tb-pop" hidden>
-      <button id="r-lock" title="锁定鼠标（游戏视角用），Esc 退出">锁鼠</button>
-      <button id="r-kb" title="屏幕键盘">键盘</button>
-      <button id="r-swap" title="把本机 ⌘ 当作远端 Ctrl 发送（默认关闭；打开后本机记住，游戏模式下不换）">⌘⇄Ctrl</button>
-      <button id="r-relay" title="固定走服务器中继（点对点线路丢包时更稳）；再点一次恢复自动选择">中继</button>
-      <button id="r-hud" class="on" title="显示或隐藏右上角的连接质量图标" hidden>监测</button>
-      <button id="r-term" title="远程终端：在对方电脑上开命令行（PowerShell / CMD / zsh），需要完全控制权限">终端</button>
-      <button id="r-report" title="遇到问题时点一下：把这次连接最近的运行记录（不含画面、按键和剪贴板内容）上报到你自己的服务器，方便排查">报告问题</button>
-      </div>
-    </span>
-    <!-- 剪贴板：发送 / 取回，以及最近传过的内容（点一条可以再发一次） -->
-    <span class="tb-more">
-      <button id="r-clip" class="ico" title="剪贴板"><svg viewBox="0 0 24 24"><rect x="6" y="4.5" width="12" height="16" rx="2"/><path d="M9.5 4.5V4a1.5 1.5 0 0 1 1.5-1.5h2A1.5 1.5 0 0 1 14.5 4v.5M9 10h6M9 13.5h6M9 17h3.5"/></svg></button>
+      <button id="r-clip" class="ico" data-pop="r-clip-pop" aria-haspopup="true" aria-expanded="false" title="剪贴板、文件传输"><svg viewBox="0 0 24 24"><rect x="6" y="4.5" width="12" height="16" rx="2"/><path d="M9.5 4.5V4a1.5 1.5 0 0 1 1.5-1.5h2A1.5 1.5 0 0 1 14.5 4v.5M9 10h6M9 13.5h6M9 17h3.5"/></svg></button>
       <div id="r-clip-pop" class="tb-pop right" hidden>
+        <button id="r-ft" type="button" data-shut title="文件传输（本机和远端各一栏，可传文件和文件夹）" hidden><svg class="mi" viewBox="0 0 24 24"><path d="M3 7.5a2 2 0 0 1 2-2h4l2 2.2h8a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><path d="M12 16v-5M9.8 13l2.2-2.2 2.2 2.2"/></svg>文件传输…</button>
         <button id="r-paste" title="把本机剪贴板里的内容（文字、图片、文件）放进远端的剪贴板，然后在远端粘贴">本机剪贴板 → 远端</button>
         <button id="r-copy" title="把远端剪贴板里的内容取回到本机的剪贴板">远端剪贴板 → 本机</button>
         <label class="clip-auto" id="r-clip-auto-row" hidden title="两边一复制就同步到对方的剪贴板（本机复制的 200 MB 以内的文件也直接传过去）；同时开着几个远控窗口时只提示，点一下发到当前窗口的设备。关掉后本机复制了只提示、不自动发"><input type="checkbox" id="r-clip-auto"> 复制后自动同步</label>
@@ -234,15 +248,28 @@
         <div id="r-clip-list"><div class="clip-empty">还没有传过内容</div></div>
       </div>
     </span>
-    <!-- 常用软件：列出远端可以启动的应用，点一下在远端打开 -->
+    <!-- 更多：不常用的收在这里，分三段。“安全状态”由 security.js、“画笔 / 隐私屏”由 annotate.js 加进“协助与安全”一段；
+         远端应用、安全状态的面板也挂在这一组下面（从菜单里点开，位置对齐“更多”按钮） -->
     <span class="tb-more">
-      <button id="r-apps" class="ico" title="在远端打开应用"><svg viewBox="0 0 24 24"><rect x="4" y="4" width="6.5" height="6.5" rx="1.6"/><rect x="13.5" y="4" width="6.5" height="6.5" rx="1.6"/><rect x="4" y="13.5" width="6.5" height="6.5" rx="1.6"/><rect x="13.5" y="13.5" width="6.5" height="6.5" rx="1.6"/></svg></button>
+      <button id="r-more" data-pop="r-pop" aria-haspopup="true" aria-expanded="false" title="远端应用、终端、隐私屏、安全状态、中继、报告问题">更多 ▾</button>
+      <div id="r-pop" class="tb-pop right menu" hidden>
+        <div class="tb-sec"><div class="tb-cap">远端</div>
+          <button id="r-apps" type="button" data-pop="r-apps-pop" title="在远端打开应用"><svg class="mi" viewBox="0 0 24 24"><rect x="4" y="4" width="6.5" height="6.5" rx="1.6"/><rect x="13.5" y="4" width="6.5" height="6.5" rx="1.6"/><rect x="4" y="13.5" width="6.5" height="6.5" rx="1.6"/><rect x="13.5" y="13.5" width="6.5" height="6.5" rx="1.6"/></svg>打开应用…</button>
+          <button id="r-term" type="button" data-shut title="远程终端：在对方电脑上开命令行（PowerShell / CMD / zsh），需要完全控制权限"><svg class="mi" viewBox="0 0 24 24"><rect x="3" y="4.5" width="18" height="15" rx="2"/><path d="M7 9.5l3 2.5-3 2.5M12.5 15H17"/></svg>终端</button>
+        </div>
+        <div class="tb-sec" id="r-sec-safe"><div class="tb-cap">协助与安全</div></div>
+        <div class="tb-sec"><div class="tb-cap">连接</div>
+          <button id="r-relay" type="button" title="固定走服务器中继（点对点线路丢包时更稳）；再点一次恢复自动选择"><svg class="mi" viewBox="0 0 24 24"><circle cx="5" cy="12" r="2"/><circle cx="19" cy="12" r="2"/><circle cx="12" cy="5" r="2"/><path d="M6.5 10.5l4-4M13.5 6.5l4 4"/></svg>固定走中继</button>
+          <button id="r-hud" class="on" title="显示或隐藏右上角的连接质量图标" hidden>监测</button>
+          <button id="r-report" type="button" data-shut title="遇到问题时点一下：把这次连接最近的运行记录（不含画面、按键和剪贴板内容）上报到你自己的服务器，方便排查"><svg class="mi" viewBox="0 0 24 24"><path d="M12 3.5l9 16H3z"/><path d="M12 10v4.5M12 17.2h.01"/></svg>报告问题…</button>
+        </div>
+      </div>
+      <!-- 常用软件：列出远端可以启动的应用，点一下在远端打开（从“更多 → 打开应用”进来） -->
       <div id="r-apps-pop" class="tb-pop right apps-pop" hidden>
         <div class="apps-top"><input id="r-apps-q" placeholder="搜索应用" autocomplete="off" spellcheck="false"><button id="r-apps-refresh" class="ico" title="重新扫描远端的应用"><svg viewBox="0 0 24 24"><path d="M20 11a8 8 0 1 0-2.3 5.7M20 5v6h-6"/></svg></button></div>
         <div id="r-apps-grid" class="apps-grid"><div class="clip-empty">正在读取远端的应用…</div></div>
       </div>
     </span>
-    <button id="r-ft" class="ico" title="文件传输（本机和远端各一栏，可传文件和文件夹）" hidden><svg viewBox="0 0 24 24"><path d="M3 7.5a2 2 0 0 1 2-2h4l2 2.2h8a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><path d="M12 16v-5M9.8 13l2.2-2.2 2.2 2.2"/></svg></button>
     <!-- 声音：远端系统声音的开关、本机麦克风（图标由 audio.js 画） -->
     <button id="r-spk" class="ico" hidden></button>
     <button id="r-mic" class="ico" hidden></button>

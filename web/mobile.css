@@ -14,7 +14,7 @@
 .mobile #v-remote .bar .tb-drag { display: none; }
 .mobile #v-remote .bar .tb-more { position: static; }
 .mobile #v-remote .bar .tb-pop, .mobile #v-remote .bar .tb-pop.right { left: 8px; right: 8px; top: calc(100% + 6px); min-width: 0; max-width: none; max-height: 60vh; overflow-y: auto; }
-.mobile #v-remote .bar .tb-pop.set label span { width: 88px; }
+.mobile #v-remote .bar .tb-pop.set label > span:first-child, .mobile #v-remote .bar .tb-pop.set .tb-line > span:first-child { width: 88px; }
 /* 画面在 transform 下缩放，不要过渡动画（跟手） */
 .mobile #screen { transition: none; will-change: transform; }
 
@@ -136,3 +136,8 @@ html.rot #v-remote .bar .tb-pop, html.rot #v-remote .bar .tb-pop.right { max-hei
 #m-zfx .map b { position: absolute; box-sizing: border-box; background: rgba(255,255,255,.3); border: 1.5px solid #fff; border-radius: 2px; }
 #m-zfx .pill { position: absolute; left: 50%; top: calc(14px + env(safe-area-inset-top)); transform: translateX(-50%); padding: 6px 14px; border-radius: 16px; background: rgba(0,0,0,.72); color: #fff; font-size: 13px; white-space: nowrap; opacity: 0; transition: opacity .4s; }
 #m-zfx .pill.show { opacity: 1; transition: opacity .12s; }
+
+/* 手机横屏：标题栏下的分组下拉不拉满整个宽度（控件被拉得太长），靠右放一块 */
+@media (orientation: landscape) {
+  .mobile #v-remote .bar .tb-pop, .mobile #v-remote .bar .tb-pop.right { left: auto; width: min(420px, calc(100% - 16px)); box-sizing: border-box; }
+}

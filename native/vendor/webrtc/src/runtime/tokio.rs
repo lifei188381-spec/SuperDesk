@@ -153,15 +153,16 @@ impl Runtime for TokioRuntime {
             log::error!("UDP 套接字初始化失败：{e}");
             e
         })?;
-        // SuperDesk 本地补丁：发送 / 接收缓冲区加到 4MB。Windows 默认只有几十 KB，2K/4K 画面一个关键帧就是几百 KB、
+        // SuperDesk 本地补丁：发送缓冲加到 2MB、接收缓冲 4MB。Windows 默认只有几十 KB，2K/4K 画面一个关键帧就是几百 KB、
         // 一口气写进去，码率一跳（实测 15M 时）就报 10055“系统缓冲区空间不足”，包在本机就丢了，对端只能要重传，画面一卡一卡。
-        // 设不上（系统上限更低）不影响使用
+        // 发送缓冲不再往上加：上行慢（手机热点、弱 Wi-Fi）时包会在本机排队，缓冲越大排得越久（10M 上行时 2MB 约 1.6 秒），
+        // 2MB 装一个 4K 关键帧也够了。设不上（系统上限更低）不影响使用
         for (what, r) in [
-            ("发送", batch.set_send_buffer_size(::quinn_udp::UdpSockRef::from(&io), 4 << 20)),
+            ("发送", batch.set_send_buffer_size(::quinn_udp::UdpSockRef::from(&io), 2 << 20)),
             ("接收", batch.set_recv_buffer_size(::quinn_udp::UdpSockRef::from(&io), 4 << 20)),
         ] {
             if let Err(e) = r {
-                log::debug!("UDP {what}缓冲区设不到 4MB：{e}");
+                log::debug!("UDP {what}缓冲区设不上：{e}");
             }
         }
         Ok(Arc::new(UdpSocket {

@@ -723,6 +723,20 @@ const remote = (() => {
   // 这条路只要编码帧变换、不要 WebCodecs
   const ndec = EMBED && EMBED.ndec && window.SDWC && SDWC.canTransform && SDWC.canTransform() ? EMBED.ndec : null;
   if (window.SDWC && SDWC.probe) SDWC.probe().then((v) => { wcOk = v; });
+  // 真彩（4:4:4）：本端实测能解哪几种 4:4:4（见 h265wc.js 的 probe444），用户在“画质”里打开（sd_c444=1，本机记住）时请被控端编 4:4:4。
+  // 被控端要有能编 4:4:4 的显卡（目前是 NVIDIA）才会真的启用；码流装在 H.264 外壳里，由 WebCodecs 解。
+  // 原生解码（客户端）、页内预览、无线副屏不用；某台设备解出问题时本次打开期间对它不再用（sd_noc444_<设备>）
+  let c444Ok = null, c444Want = false, c444Told = false;
+  const c444On = () => { try { return localStorage.getItem('sd_c444') === '1'; } catch { return false; } };
+  const canC444 = (id) => {
+    try { return !!c444Ok && c444On() && !ndec && !PREVIEW && !EXTEND && !sessionStorage.getItem('sd_noc444_' + id); } catch { return false; }
+  };
+  if (window.SDWC && SDWC.probe444) SDWC.probe444().then((v) => {
+    c444Ok = v;
+    tele('log', 'c444.probe', SDWC.c444detail || {});
+    const row = $('#r-c444-row');
+    if (row) row.hidden = !v || !!ndec || PREVIEW || EXTEND;
+  });
   const canWc = (id) => {
     try {
       if ((!wcOk && !ndec) || canH265(id)) return false;
@@ -747,7 +761,7 @@ const remote = (() => {
     if (resume) return tryResume();
     if (pc && sid && (pc.connectionState === 'disconnected' || pc.connectionState === 'failed')) reconnect('正在恢复连接…', undefined, 'visible');
   }
-  // kind：为什么重连（只用于记录；retry / relay / peer / h265 / relay-revert 这几种算异常，会整包上报）
+  // kind：为什么重连（只用于记录；retry / relay / peer / h265 / c444 / relay-revert 这几种算异常，会整包上报）
   function reconnect(text, delay, kind) {
     if (!lastDev || !sid) return;
     pendingReconnect = { d: lastDev, m: mode, text, delay, kind: kind || 'manual' };
@@ -818,7 +832,9 @@ const remote = (() => {
     syncModeSeg();
     if (window.__sdGkSync) window.__sdGkSync();
     wcWant = canWc(device.id);
-    sigSend({ type: 'connect', device: device.id, opts: { ...cfg(), clip2: true, h265: canH265(device.id), h265wc: wcWant, view: !!(PREVIEW || VIEW), extend: EXTEND }, pass: device.pass || (EMBED && EMBED.device === device.id && EMBED.pass) || (LAUNCH && LAUNCH.device === device.id && LAUNCH.pass) || '' });
+    c444Want = canC444(device.id);
+    c444Told = false;
+    sigSend({ type: 'connect', device: device.id, opts: { ...cfg(), clip2: true, h265: canH265(device.id), h265wc: wcWant, c444: c444Want ? c444Ok : undefined, view: !!(PREVIEW || VIEW), extend: EXTEND }, pass: device.pass || (EMBED && EMBED.device === device.id && EMBED.pass) || (LAUNCH && LAUNCH.device === device.id && LAUNCH.pass) || '' });
   }
   // 页内预览：只看不操作
   const PREVIEW = !!(EMBED && EMBED.preview);
@@ -883,7 +899,7 @@ const remote = (() => {
     show('remote');
     // 无线副屏只走内网：不给打洞 / 中继服务器，本机就只会收集内网地址
     // H.265 外壳模式要用编码帧变换：浏览器只有老接口时得在建连接时声明（见 h265wc.js）
-    const wcLegacy = wcWant && SDWC.legacy();
+    const wcLegacy = (wcWant || c444Want) && SDWC.legacy();
     pc = new RTCPeerConnection({ iceServers: LAN_ONLY ? [] : ice, iceTransportPolicy: forceRelay ? 'relay' : 'all', ...(wcLegacy ? { encodedInsertableStreams: true } : {}) });
     audio.begin(pc);
     connectedAt = 0;
@@ -927,8 +943,8 @@ const remote = (() => {
       try { e.receiver.jitterBufferTarget = 0; } catch {}
       try { e.receiver.playoutDelayHint = 0; } catch {}
       audio.track(e);
-      if (wcWant && e.track.kind === 'video' && !wcRx) {
-        const dev = lastDev;
+      if ((wcWant || c444Want) && e.track.kind === 'video' && !wcRx) {
+        const dev = lastDev, c444 = c444Want;
         try {
           wcRx = SDWC.attach(e.receiver, {
             video,
@@ -937,6 +953,12 @@ const remote = (() => {
             log: (ev, d) => { tele('log', ev, d); diag(ev, d); },
             // 外壳模式解不好：本次打开期间对这台设备改回普通 H.264
             fail: (why) => {
+              if (c444) {
+                tele('snap', '真彩解码退回普通画质：' + why);
+                try { if (dev) sessionStorage.setItem('sd_noc444_' + dev.id, '1'); } catch {}
+                if (lastDev) reconnect('真彩画面解码出了问题，改用普通画质重新连接…', undefined, 'c444');
+                return;
+              }
               tele('snap', 'H.265 硬解退回 H.264：' + why);
               try { if (dev) sessionStorage.setItem('sd_nowc_' + dev.id, '1'); } catch {}
               if (lastDev) reconnect('H.265 硬解出了问题，改用 H.264 重新连接…', undefined, 'h265');
@@ -1292,7 +1314,7 @@ const remote = (() => {
       const bg = !pendingReconnect && bgCaused() && !!connectedAt && !!lastDev && !kicked;
       const why = pendingReconnect ? pendingReconnect.kind : !reason ? 'user' : kicked ? 'kicked' : bg ? 'bg' : kind || (onlySid ? 'peer-end' : 'closed');
       tele('log', 'sess.end', { why, reason: reason || '', byPeer: !!onlySid, reconnect: !!pendingReconnect, connected: !!connectedAt, dur: beganAt ? Math.round((Date.now() - beganAt) / 1000) : 0, relay: curRelay, state: pc && pc.connectionState, device: lastDev && lastDev.id });
-      if (['retry', 'relay', 'peer', 'h265', 'relay-revert', 'peer-end', 'sig-lost', 'failed', 'closed'].includes(why)) tele('incident', 'sess.' + why, { msg: reason || (pendingReconnect && pendingReconnect.text) || why, device: lastDev && lastDev.id });
+      if (['retry', 'relay', 'peer', 'h265', 'c444', 'relay-revert', 'peer-end', 'sig-lost', 'failed', 'closed'].includes(why)) tele('incident', 'sess.' + why, { msg: reason || (pendingReconnect && pendingReconnect.text) || why, device: lastDev && lastDev.id });
       tele('session', null);
     }
     // 缩略图是给设备卡片用的：马上要原地重连就不截。截图要从显卡读回画面，显卡解码卡死时（H.265 退回 H.264 那种）
@@ -1375,8 +1397,17 @@ const remote = (() => {
       const s = wcRx.stats();
       decoded = s.decoded;
       w = s.w; h = s.h;
-      hwDec = true;
-      extra = { ...extra, codec: 'H265', wc: s.native ? 2 : 1, ndMs: s.decMs, keys: s.keys, wcGaps: s.gaps, wcErr: s.errors, wcDrop: s.dropped };
+      // H.264 4:4:4（真彩）显卡解不了，是浏览器软解的
+      hwDec = s.codec !== 'H264';
+      extra = { ...extra, codec: s.codec || 'H265', c444: s.c444 ? 1 : 0, wc: s.native ? 2 : 1, ndMs: s.decMs, keys: s.keys, wcGaps: s.gaps, wcErr: s.errors, wcDrop: s.dropped };
+    }
+    // 要了真彩、连上 8 秒还没收到 4:4:4 画面：对方电脑编不了（没有 NVIDIA 显卡、版本太老），提示一次
+    if (c444Want && !c444Told && connectedAt && Date.now() - connectedAt > 8000 && decoded) {
+      c444Told = true;
+      if (!extra.c444) {
+        tele('log', 'c444.unavail', { wc: extra.wc || 0, codec: extra.codec || '' });
+        toast('对方电脑暂不支持真彩（需要 NVIDIA 显卡和新版被控端），已用普通画质', 5000);
+      }
     }
     // 用 H.265 收了不少数据却一帧都解不出来（个别显卡驱动 / 浏览器声明能解其实不行）：本次打开期间对这台设备改用 H.264 重连
     if (extra.codec === 'H265' && !extra.wc && !decoded && bytes > 1000000 && ++h265Stuck >= 10 && lastDev) {
@@ -1451,7 +1482,8 @@ const remote = (() => {
         // 老版本被控端最高只给 60 帧（也不报 hz）
         else if (hs.hz === undefined && cap === 60 && want > 60) why = '（被控端版本最高 60 帧，升级后可到 120）';
         else if (cap && cap < want) why = `（码率还低，限 ${cap} 帧）`;
-        codec.push(['编码格式', hs.codec + why]);
+        const c444Tag = wcRx && wcRx.active && wcRx.stats().c444 ? ' · 4:4:4 真彩' : '';
+        codec.push(['编码格式', (c444Tag && wcRx.stats().codec === 'H264' ? 'H.264' : hs.codec) + c444Tag + why]);
       }
       if (hs.fec) codec.push(['纠错', `${hs.fec}%${extra.fecFix ? `，补回 ${extra.fecFix} 包` : ''}`]);
     } else if (extra.codec) codec.push(['编码格式', extra.codec.replace(/^H26/, 'H.26')]);
@@ -1569,6 +1601,8 @@ const remote = (() => {
     const enabled = () => on() && !PREVIEW && $('#r-mode').value === 'game' && !matchMedia('(pointer: coarse)').matches;
     document.addEventListener('pointerlockchange', () => {
       if (!locked() && auto) { auto = false; clearTimeout(showT); }
+      // 真锁上了才提示（锁不上的环境，比如不允许锁鼠的内嵌页面，不能说“已锁”）
+      if (locked() && auto && !told) { told = true; toast('远端藏起了鼠标指针，已自动锁鼠（指针重新出现会自动解锁，Esc 也能退出）', 4000); }
     });
     return {
       get auto() { return auto; },
@@ -1589,7 +1623,6 @@ const remote = (() => {
           if (r && r.catch) r.catch(() => { auto = false; });
         } catch { auto = false; return; }
         try { window.SDT && window.SDT.log('mouse.smart', { lock: 1 }); } catch {}
-        if (!told) { told = true; toast('远端藏起了鼠标指针，已自动锁鼠（指针重新出现会自动解锁，Esc 也能退出）', 4000); }
       },
       // 换成办公模式或在设置里关掉：自动锁上的立刻放开
       off() { armed = false; if (auto && locked()) document.exitPointerLock(); },
@@ -1791,7 +1824,7 @@ const remote = (() => {
     return false;
   };
   window.addEventListener('keydown', (e) => {
-    if (!active() || kbGrab(e) || inTerm(e)) return;
+    if (barKey(e, true) || !active() || kbGrab(e) || inTerm(e)) return;
     const raw = keyName(e.code);
     if (!raw) return;
     e.preventDefault();
@@ -1816,7 +1849,7 @@ const remote = (() => {
     send({ t: 'k', k, d: 1 });
   });
   window.addEventListener('keyup', (e) => {
-    if (!active() || kbGrab(e) || inTerm(e)) return;
+    if (barKey(e, false) || !active() || kbGrab(e) || inTerm(e)) return;
     const raw = keyName(e.code);
     if (!raw) return;
     const k = mapKey(raw);
@@ -1834,9 +1867,89 @@ const remote = (() => {
   $('#bar-handle').onclick = () => bar.classList.toggle('hide');   // 只在全屏时看得见
   // 工具栏的按钮、下拉框点完放掉焦点：留着的话，之后在画面上按空格 / 回车会再“点”它一次
   // （比如“键盘”按钮被再点一次，焦点进了屏幕键盘的输入框，远端就收不到按键了）。按钮自己把焦点挪走的不管
-  const dropFocus = (e) => { const t = e.target.closest && e.target.closest('button, select'); if (t && document.activeElement === t) t.blur(); };
-  bar.addEventListener('click', dropFocus);
+  // 只管鼠标 / 触摸点的：用键盘（Tab、回车）操作工具栏的人要的就是焦点留在原处。
+  // 勾选框、单选（模式开关）、滑块也算：焦点留在它们身上，游戏里按方向键会改它们而不是发给远端
+  let barPtr = true;   // 最近一次操作工具栏用的是不是鼠标 / 触摸
+  bar.addEventListener('pointerdown', () => { barPtr = true; }, true);
+  bar.addEventListener('keydown', () => { barPtr = false; }, true);
+  const dropFocus = (e) => {
+    if (!barPtr) return;
+    const t = e.target.closest && e.target.closest('button, select, input[type=checkbox], input[type=radio], input[type=range]');
+    if (t && document.activeElement === t) t.blur();
+  };
+  bar.addEventListener('click', dropFocus, true);   // 捕获阶段：有的下拉自己拦了冒泡
   bar.addEventListener('change', dropFocus);
+
+  // ---------- 工具栏分组下拉（画质 / 输入 / 剪贴板 / 更多，以及从“更多”里点开的应用、安全状态面板） ----------
+  // 按钮带 data-pop="下拉的 id"。同一时间只开一个；下拉里带 data-shut 的按钮点完就收起；
+  // 用键盘打开时焦点进第一项，↑↓ 换项，Esc 收起并回到按钮。开下拉、点里面的项都记一笔（只记 id，不记内容）
+  const barPops = () => [...bar.querySelectorAll('.tb-pop')];
+  const openPop = () => barPops().find((p) => !p.hidden) || null;
+  const closePops = (keep) => {
+    for (const p of barPops()) {
+      if (p === keep || p.hidden) continue;
+      if (p.contains(document.activeElement)) document.activeElement.blur();
+      p.hidden = true;
+    }
+  };
+  window.sdBar = { closePops };
+  const uiLog = (ev, d) => { try { window.SDT && window.SDT.log(ev, d); } catch {} };
+  bar.addEventListener('click', (e) => {
+    const t = e.target.closest && e.target.closest('[data-pop]');
+    if (t) closePops(document.getElementById(t.dataset.pop));   // 别的下拉先收起，自己的由按钮的处理函数去开关
+    const it = e.target.closest && e.target.closest('.tb-pop button[id]');
+    if (it && !t) uiLog('ui.tb', { id: it.id });
+    if (e.target.closest && e.target.closest('.tb-pop [data-shut]')) {
+      setTimeout(() => {
+        closePops();
+        // 手机上工具栏是盖在画面上的：点了“屏幕键盘”“终端”这类就把工具栏也收起来
+        if (document.documentElement.classList.contains('mobile')) document.documentElement.classList.remove('bar-open');
+      }, 0);
+    }
+  }, true);
+  bar.addEventListener('change', (e) => { const el = e.target; if (el.id && el.closest('.tb-pop')) uiLog('ui.tb', { id: el.id }); });
+  $('#r-in').onclick = (e) => { e.stopPropagation(); $('#r-in-pop').hidden = !$('#r-in-pop').hidden; };
+  $('#r-in-pop').onclick = (e) => e.stopPropagation();
+  document.addEventListener('click', () => { $('#r-in-pop').hidden = true; });
+  // 下拉开 / 关时：同步按钮的 aria-expanded，记一笔；键盘打开的把焦点放进第一项
+  // 单选组（模式开关）只算选中的那一个：组里左右键切换，上下键换到下一项
+  const focusables = (p) => [...p.querySelectorAll('button, select, input, [tabindex]')].filter((el) => !el.disabled && el.type !== 'hidden'
+    && (el.offsetParent !== null || el.type === 'radio') && !el.closest('[hidden]') && (el.type !== 'radio' || el.checked));
+  new MutationObserver((list) => {
+    for (const m of list) {
+      const p = m.target;
+      if (!p.classList || !p.classList.contains('tb-pop')) continue;
+      const open = !p.hidden;
+      for (const b of bar.querySelectorAll(`[data-pop="${p.id}"]`)) b.setAttribute('aria-expanded', String(open));
+      if (!open) continue;
+      uiLog('ui.pop', { p: p.id === 'r-pop' ? 'more' : p.id.replace(/^r-|-pop$/g, ''), kb: barPtr ? 0 : 1 });
+      if (!barPtr && !p.contains(document.activeElement)) { const f = focusables(p)[0]; if (f) f.focus(); }
+    }
+  }).observe(bar, { subtree: true, attributes: true, attributeFilter: ['hidden'] });
+  // 焦点在工具栏里时的按键（window 上的远控键盘监听最先问这里）：返回 true 表示这一下归工具栏，别发给远端。
+  // 没开下拉时一律照旧发给远端：鼠标点过、焦点意外留在工具栏上，也不能吞掉游戏里的按键
+  function barKey(e, down) {
+    const el = e.target;
+    if (!el || !el.closest || !el.closest('#bar')) return false;
+    const typing = el.matches('textarea, input:not([type=checkbox]):not([type=radio]):not([type=range])');
+    const pop = openPop();
+    if (!pop && !typing) return false;
+    if (!down || !pop) return true;
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      const t = bar.querySelector(`[data-pop="${pop.id}"]`);
+      closePops();
+      if (t && t.offsetParent !== null) t.focus();
+      return true;
+    }
+    if ((e.key === 'ArrowDown' || e.key === 'ArrowUp') && pop.contains(el) && !el.matches('select, textarea')) {
+      e.preventDefault();
+      const all = focusables(pop), i = all.indexOf(el);
+      const n = all[(i + (e.key === 'ArrowDown' ? 1 : all.length - 1)) % all.length];
+      if (n) n.focus();
+    }
+    return true;
+  }
   // 标题栏上“画面设置”按钮显示当前的选择（办公 · 高清 10M · 60 帧 · 最高 2K）
   // 画质整体拉满（码率、帧率、分辨率三项都在最高档：原画 + 最高帧率 + 原生分辨率）时，
   // 按钮上画质那一段换成暗金色并带流光（样式见 style.css 的 q-max）；刚拉满的那一下再划过一道光
@@ -1851,6 +1964,10 @@ const remote = (() => {
   function syncModeSeg() {
     const v = $('#r-mode').value;
     document.querySelectorAll('#r-mode-seg input').forEach((r) => { r.checked = r.value === v; });
+    // “输入”按钮上显示当前模式，游戏模式描金边（按键会全部发给远端）
+    const sum = $('#r-in-sum');
+    if (sum) sum.textContent = v === 'game' ? '游戏' : '办公';
+    $('#r-in').classList.toggle('game', v === 'game');
   }
   const setSummary = () => {
     const txt = (id) => { const e = $(id); return e.options[e.selectedIndex] ? e.options[e.selectedIndex].textContent : ''; };
@@ -1936,6 +2053,18 @@ const remote = (() => {
       sm.onchange = () => {
         try { localStorage.setItem('sd_smart', sm.checked ? '1' : '0'); } catch {}
         if (!sm.checked) smartMouse.off();
+      };
+    }
+    // 真彩开关：要换编码方式，得重连一次
+    const c4 = $('#r-c444');
+    if (c4) {
+      c4.checked = c444On();
+      c4.onchange = () => {
+        try { localStorage.setItem('sd_c444', c4.checked ? '1' : '0'); } catch {}
+        try { if (lastDev) sessionStorage.removeItem('sd_noc444_' + lastDev.id); } catch {}
+        tele('log', 'c444.toggle', { on: c4.checked });
+        c4.blur();
+        if (pc && sid && lastDev) reconnect(c4.checked ? '正在切换到真彩画质…' : '正在切换到普通画质…', undefined, 'manual');
       };
     }
     if (sv) {

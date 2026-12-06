@@ -9,6 +9,11 @@
   'use strict';
   // Main profile、level 5.1：4K60 以内都够；解码器基本不看 level
   var CODEC = 'hev1.1.6.L153.B0';
+  // 真彩会话（外壳标志 bit2）里外壳装的可能是：H.265 4:4:4（RExt）、H.264 High 4:4:4，显卡直编退回普通编码器时是 4:2:0 的 H.264 / H.265
+  function codecOf(r) {
+    if (r.h264) return r.c444 ? 'avc1.F40033' : 'avc1.640033';
+    return r.c444 ? 'hev1.4.10.L153.B0' : CODEC;
+  }
 
   // 去掉防竞争字节（00 00 03 → 00 00）
   function unescapeEpb(b, from) {
@@ -34,7 +39,7 @@
         if (raw.length < 14 || raw[5] !== 1) return null;
         len = ((raw[9] << 24) | (raw[10] << 16) | (raw[11] << 8) | raw[12]) >>> 0;
         if (13 + len > raw.length) return null;
-        return { key: !!(raw[6] & 1), seq: (raw[7] << 8) | raw[8], au: raw.subarray(13, 13 + len) };
+        return { key: !!(raw[6] & 1), h264: !!(raw[6] & 2), c444: !!(raw[6] & 4), seq: (raw[7] << 8) | raw[8], au: raw.subarray(13, 13 + len) };
       }
     }
     return null;
@@ -79,7 +84,52 @@
     } catch (e) { return null; }
   }
 
-  var api = { unwrap: unwrap, spsSize: spsSize, CODEC: CODEC };
+  // 同上，H.264 的 SPS（NAL 类型 7）
+  function spsSize264(au) {
+    var i, n = au.length - 4, sps = null;
+    for (i = 0; i < n; i++) {
+      if (au[i] === 0 && au[i + 1] === 0 && au[i + 2] === 1 && (au[i + 3] & 0x1f) === 7) {
+        var end = i + 3;
+        while (end < au.length - 2 && !(au[end] === 0 && au[end + 1] === 0 && (au[end + 2] === 1 || au[end + 2] === 0))) end++;
+        sps = unescapeEpb(au.subarray(0, end < au.length - 2 ? end : au.length), i + 4);
+        break;
+      }
+    }
+    if (!sps) return null;
+    var pos = 0;
+    function bit() { var v = (sps[pos >> 3] >> (7 - (pos & 7))) & 1; pos++; return v; }
+    function bits(k) { var v = 0; while (k--) v = v * 2 + bit(); return v; }
+    function ue() { var z = 0; while (pos < sps.length * 8 && !bit()) z++; return z > 31 ? -1 : bits(z) + Math.pow(2, z) - 1; }
+    function se() { var k = ue(); return k & 1 ? (k + 1) / 2 : -k / 2; }
+    try {
+      var prof = bits(8), chroma = 1, j;
+      bits(16); ue();
+      if ([100, 110, 122, 244, 44, 83, 86, 118, 128, 138, 139, 134, 135].indexOf(prof) >= 0) {
+        chroma = ue();
+        if (chroma === 3) bit();
+        ue(); ue(); bit();
+        if (bit()) return null; // 带缩放矩阵（显卡编码器不会发）：不细解了
+      }
+      ue();
+      var poc = ue();
+      if (poc === 0) ue();
+      else if (poc === 1) { bit(); se(); se(); var nc = ue(); for (j = 0; j < nc; j++) se(); }
+      ue(); bit();
+      var w = (ue() + 1) * 16, hm = ue() + 1, fmo = bit();
+      var h = hm * 16 * (2 - fmo);
+      if (!fmo) bit();
+      bit();
+      if (bit()) {
+        var cx = chroma === 1 || chroma === 2 ? 2 : 1, cy = (chroma === 1 ? 2 : 1) * (2 - fmo);
+        var l = ue(), r = ue(), t = ue(), b = ue();
+        w -= cx * (l + r); h -= cy * (t + b);
+      }
+      if (pos > sps.length * 8 || !(w > 0 && h > 0 && w <= 16384 && h <= 16384)) return null;
+      return { w: w, h: h };
+    } catch (e) { return null; }
+  }
+
+  var api = { unwrap: unwrap, spsSize: spsSize, spsSize264: spsSize264, codecOf: codecOf, CODEC: CODEC };
   G.SDWC = api;
   if (typeof document === 'undefined') return; // worker 里只要 unwrap
 
@@ -96,6 +146,65 @@
     } catch (e) {}
     return probed;
   };
+  // 真彩（4:4:4）：拿两段 64×64 的小码流（红蓝相间的 1 像素竖条，H.265 RExt 4:4:4 和 H.264 High 4:4:4）实际解一遍、读回像素。
+  // 只看“声称支持”不够：Mac 客户端（WKWebView）能解 H.265 4:4:4，却把输出转成 4:2:0，相邻两列被混成同一种紫色。
+  // 结果 { h265, h264 }（两样都不行时为 null），缓存
+  var P444 = {
+    h265: { codec: 'hev1.4.10.L153.B0', b64: 'AAAAAUABDAH//wQIAAADAJ4oAAADAAAeugJAAAAAAUIBAQQIAAADAJ4oAAADAAAekAQQILLdSSZXgLQEAAADAAQAAAMAZCAAAAABRAHBcoYMAiQAAAEoAa8FeI5EmMQlaXpt/gf/N0DioevO/5O7Gk65ow/gu3ukgX3uRHHnsKtX43Om2otNdfpEFdv/zf8PdefLM6Tftb8fUYHvgf6Y4PLuxWiUFOPhDMG1l+D7z12LEuvp/R/yESKtJfZ4Dv7PIV3BIxVAyl27wdL6M6IeAgTXQQWbevHo8nNKnU0ds9Qkptb0g/tkARYoKKSCx81Ms+b8ZoHqw1RZpp70ZbuKW/EPffvrod9j+7qjkfzS0pN22O1bHCvhE7NURDVOWL/GV7fd+bUMadUJkWyayOmn/OfPrILNQ63cYj5JLXdJXLJe6cA2U011Jnd0HJtmrc18sYKsuU2x4nf0Kb2nsMxFuPmp3USRWxPWuUrtBkFiNswiZwVRkxH8tGSQ9/jcfFciNXl+XQRjVVdX2J/wNiVX4gQ/bJ8SXP75QFi90Ix68wWFJaGrsJP8viNUGkjIVTkuR/u5qgrwHIovFSQ/' },
+    h264: { codec: 'avc1.F40033', b64: 'AAAAAWf0AAqRmyiE2AiAAAADAIAAABkHiRLLAAAAAWjr4EsRIRAAAAFliIQANf9/tCVET//+d3LCv3F9bxFBLVwYWI1mXknf/5lF22or/pitLPTPJbB71BxV9oK3kin/8ycpM6Jf0wrukVm02BjWMKf1VA9WBmO7lmgAw9Dh5nb9qjj0T4Rx6G7tQLThIZFaXbPc2rAYEHXNHpmdMDmNj+vWZVvMCjXsN8TWThFQs601olRBKx7FSJ6WPAqokiyUpSKW5G0BnCZNp2isqRy8hUcyTLtCQ2NXBJz1mLYMk3UwW9nwOwplfoeeB3ZkaWBqS7IxA3+1FlYbi/YwEN4zmi93caKocW1qZV2TVJfsYP0=' }
+  };
+  function test444(t) {
+    return new Promise(function (resolve) {
+      var done = false, dec = null, timer = setTimeout(function () { finish(false, 'timeout'); }, 3000);
+      function finish(v, why) {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        try { if (dec && dec.state !== 'closed') dec.close(); } catch (e) {}
+        resolve({ ok: v, why: why || '' });
+      }
+      try {
+        dec = new G.VideoDecoder({
+          output: function (f) {
+            var ok = false, why = '';
+            try {
+              var c = G.OffscreenCanvas ? new G.OffscreenCanvas(64, 64) : document.createElement('canvas');
+              c.width = 64; c.height = 64;
+              var x = c.getContext('2d', { willReadFrequently: true });
+              x.drawImage(f, 0, 0, 64, 64);
+              var p = x.getImageData(8, 10, 2, 1).data;
+              // 第 8 列红、第 9 列蓝；4:2:0 会把两列混成 R≈B 的紫色
+              ok = p[0] - p[2] > 120 && p[6] - p[4] > 120;
+              why = f.format + ' ' + [p[0], p[1], p[2], p[4], p[5], p[6]].join(',');
+            } catch (e) { why = 'read: ' + e; }
+            f.close();
+            finish(ok, why);
+          },
+          error: function (e) { finish(false, 'error: ' + ((e && e.message) || e)); }
+        });
+        dec.configure({ codec: t.codec, hardwareAcceleration: 'no-preference', optimizeForLatency: true, codedWidth: 64, codedHeight: 64 });
+        var bin = G.atob(t.b64), data = new Uint8Array(bin.length), i;
+        for (i = 0; i < bin.length; i++) data[i] = bin.charCodeAt(i);
+        dec.decode(new G.EncodedVideoChunk({ type: 'key', timestamp: 0, data: data }));
+        dec.flush().catch(function () {});
+      } catch (e) { finish(false, 'exc: ' + e); }
+    });
+  }
+  var probed444 = null;
+  api.probe444 = function () {
+    if (probed444) return probed444;
+    probed444 = Promise.resolve(null);
+    try {
+      if (!G.VideoDecoder || !G.MediaStreamTrackGenerator || !G.RTCRtpReceiver) return probed444;
+      if (!G.RTCRtpScriptTransform && !G.RTCRtpReceiver.prototype.createEncodedStreams) return probed444;
+      probed444 = Promise.all([test444(P444.h265), test444(P444.h264)]).then(function (r) {
+        var out = { h265: r[0].ok, h264: r[1].ok, why265: r[0].why, why264: r[1].why };
+        api.c444detail = out;
+        return out.h265 || out.h264 ? { h265: out.h265, h264: out.h264 } : null;
+      }, function () { return null; });
+    } catch (e) {}
+    return probed444;
+  };
   // 没有标准的编码帧变换、只有老接口时，建连接时就要声明（之后每个接收端都得接上变换，声音也一样）
   api.legacy = function () { return !G.RTCRtpScriptTransform && !!(G.RTCRtpReceiver && G.RTCRtpReceiver.prototype.createEncodedStreams); };
   // 老接口下的声音接收端：原样放行
@@ -107,7 +216,7 @@
   function hook(receiver, feed) {
     if (G.RTCRtpScriptTransform) {
       var worker = new G.Worker('h265wc-worker.js');
-      worker.onmessage = function (e) { var d = e.data; feed({ key: d.key, seq: d.seq, au: new Uint8Array(d.au) }); };
+      worker.onmessage = function (e) { var d = e.data; feed({ key: d.key, h264: d.h264, c444: d.c444, seq: d.seq, au: new Uint8Array(d.au) }); };
       receiver.transform = new G.RTCRtpScriptTransform(worker, {});
       return worker;
     }
@@ -129,7 +238,7 @@
   // o.ndec（{port, token}，客户端注入）：改由本机程序解码、显示（见 native/src/ndec/），这里只负责转交
   api.attach = function (receiver, o) {
     if (o.ndec) return attachNative(receiver, o);
-    var st = { active: false, decoded: 0, w: 0, h: 0, gaps: 0, errors: 0, dropped: 0, keys: 0 };
+    var st = { active: false, decoded: 0, w: 0, h: 0, gaps: 0, errors: 0, dropped: 0, keys: 0, codec: 'H265', c444: false };
     var dec = null, gen = null, writer = null, worker = null, closed = false;
     var lastSeq = null, needKey = true, lastKeyReq = 0, ts = 0, errAt = [], lastOut = 0, lastIn = 0, stallTimer = 0, cfgKey = '';
 
@@ -209,15 +318,18 @@
       if (!dec || dec.state === 'closed') newDecoder();
       if (r.key) {
         st.keys++;
-        // 宽高变了（换屏、开关虚拟屏）就按新尺寸重新配置
-        var sz = spsSize(r.au), key = sz ? sz.w + 'x' + sz.h : '?';
+        // 宽高变了（换屏、开关虚拟屏）或者编码格式变了（真彩会话里显卡直编退回普通编码器）就重新配置
+        var codec = codecOf(r), sz = r.h264 ? spsSize264(r.au) : spsSize(r.au), key = codec + ' ' + (sz ? sz.w + 'x' + sz.h : '?');
         if (dec.state === 'configured' && key !== cfgKey) { try { dec.reset(); } catch (e) {} }
         if (dec.state !== 'configured') {
-          var cfg = { codec: CODEC, hardwareAcceleration: 'prefer-hardware', optimizeForLatency: true };
+          // H.265 只有硬解；H.264 4:4:4 显卡解不了，交给浏览器自己挑（实际是软解，保留全部色度）
+          var cfg = { codec: codec, hardwareAcceleration: r.h264 || r.c444 ? 'no-preference' : 'prefer-hardware', optimizeForLatency: true };
           if (sz) { cfg.codedWidth = sz.w; cfg.codedHeight = sz.h; }
           dec.configure(cfg);
-          if (key !== cfgKey) o.log('wc.config', { w: sz ? sz.w : 0, h: sz ? sz.h : 0 });
+          if (key !== cfgKey) o.log('wc.config', { w: sz ? sz.w : 0, h: sz ? sz.h : 0, codec: codec });
           cfgKey = key;
+          st.codec = r.h264 ? 'H264' : 'H265';
+          st.c444 = !!r.c444;
         }
         needKey = false;
       } else if (dec.state !== 'configured') { needKey = true; reqKey(); return; }

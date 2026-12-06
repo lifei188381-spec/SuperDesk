@@ -16,6 +16,8 @@ pub mod hevcwrap;
 mod mac_vt;
 #[cfg(windows)]
 mod win_mf;
+#[cfg(all(windows, not(feature = "win7")))]
+mod nvenc;
 
 /// 视频编码格式。H.265 同画质下码率省三成左右，控制端能解、本机能硬件编时才用
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,6 +67,22 @@ pub trait Pipeline {
     fn throttles_itself(&self) -> bool {
         false
     }
+    /// 这一帧是不是 4:4:4（真彩）编码的（显卡直编退回普通编码器时会变）
+    fn chroma444(&self) -> bool {
+        false
+    }
+    /// 实际在编的格式（None：就是谈定的那种）。只有真彩会话（码流装在外壳里）的退路可能和谈定的不同
+    fn out_codec(&self) -> Option<Codec> {
+        None
+    }
+}
+
+/// 本机能编哪几种 4:4:4 真彩：(H.264, H.265)；不能时 None（目前只有 Windows 上的 NVIDIA 显卡）
+pub fn c444_caps() -> Option<(bool, bool)> {
+    #[cfg(all(windows, not(feature = "win7")))]
+    return win_mf::win_nv::caps();
+    #[allow(unreachable_code)]
+    None
 }
 
 /// 软件编码时的分辨率上限：再高 OpenH264 跟不上
@@ -72,8 +90,18 @@ pub trait Pipeline {
 pub const SOFTWARE_MAX_HEIGHT: u32 = 1440;
 
 /// 打开主显示器的视频流水线；`max_height` 为 0 表示原生分辨率
-pub fn open(max_height: u32, fps: u32, kbps: u32, codec: Codec) -> anyhow::Result<Box<dyn Pipeline>> {
+/// c444：真彩会话（码流装在外壳里，要 4:4:4；编码格式可以中途换）
+pub fn open(max_height: u32, fps: u32, kbps: u32, codec: Codec, c444: bool) -> anyhow::Result<Box<dyn Pipeline>> {
     let native = capture::native_size();
+    // NVIDIA 显卡：画面不离开显卡直接编码（能编 4:4:4）；不行再走下面的 Media Foundation
+    #[cfg(all(windows, not(feature = "win7")))]
+    {
+        let (w, h) = capture::target_size(native, max_height);
+        if let Some(p) = win_mf::win_nv::open(w, h, fps, kbps, codec, c444, c444) {
+            return Ok(Box::new(p));
+        }
+    }
+    let _ = c444;
     // H.265 只走硬件编码；建不起来就报错（码流格式已经和控制端谈定，不能悄悄换成 H.264）
     if codec == Codec::H265 {
         #[cfg(target_os = "macos")]

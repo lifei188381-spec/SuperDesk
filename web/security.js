@@ -7,18 +7,29 @@
   if (!SD || !clip) return;
   const btn = document.createElement('button');
   btn.id = 'r-sec';
-  btn.className = 'ico';
-  btn.title = '安全状态';
-  btn.innerHTML = '<svg viewBox="0 0 24 24"><path d="M12 3l7 3v5c0 4.5-3 8.4-7 10-4-1.6-7-5.5-7-10V6z"/><path d="M9 12l2 2 4-4"/></svg>';
+  btn.type = 'button';
+  btn.title = '安全状态：防窥模式、被控静音、对方的锁屏设置、配对码';
+  btn.dataset.pop = 'r-sec-pop';   // 工具栏分组下拉的约定（见 app.js）：点它先收起“更多”
+  const ICON = '<path d="M12 3l7 3v5c0 4.5-3 8.4-7 10-4-1.6-7-5.5-7-10V6z"/><path d="M9 12l2 2 4-4"/>';
   const pop = document.createElement('div');
   pop.id = 'r-sec-pop';
   pop.className = 'tb-pop right';
   pop.hidden = true;
-  // 和剪贴板按钮一样包一层 .tb-more（弹层靠它定位），放在剪贴板那一组的前面
-  const wrap = document.createElement('span');
-  wrap.className = 'tb-more';
-  wrap.append(btn, pop);
-  (clip.closest('.tb-more') || clip).before(wrap);
+  // 新版工具栏：按钮是“更多 → 协助与安全”里的第一项，面板挂在“更多”那一组下面（对齐“更多”按钮）
+  const safe = document.getElementById('r-sec-safe'), more = document.getElementById('r-more');
+  if (safe && more) {
+    btn.innerHTML = '<svg class="mi" viewBox="0 0 24 24">' + ICON + '</svg>安全状态…';
+    safe.querySelector('.tb-cap').after(btn);
+    more.parentNode.append(pop);
+  } else {
+    // 老布局：和剪贴板按钮一样包一层 .tb-more（弹层靠它定位），放在剪贴板那一组的前面
+    btn.className = 'ico';
+    btn.innerHTML = '<svg viewBox="0 0 24 24">' + ICON + '</svg>';
+    const wrap = document.createElement('span');
+    wrap.className = 'tb-more';
+    wrap.append(btn, pop);
+    (clip.closest('.tb-more') || clip).before(wrap);
+  }
   const css = document.createElement('style');
   css.textContent = `
 #r-sec-pop { min-width: 270px; gap: 2px; }

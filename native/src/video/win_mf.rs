@@ -25,9 +25,10 @@ use windows::Win32::Foundation::POINT;
 #[cfg(not(feature = "win7"))]
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, D3D11_CPU_ACCESS_READ,
-    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC,
-    D3D11_USAGE_STAGING,
+    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D, D3D11_BIND_RENDER_TARGET,
+    D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+    D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC,
+    D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
 };
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
 use windows::Win32::Graphics::Dxgi::{
@@ -120,6 +121,11 @@ mod mfdyn {
         f(category, flags.0 as u32, input.unwrap_or(std::ptr::null()), output.unwrap_or(std::ptr::null()), list, count).ok()
     }
 }
+/// 显卡直编流水线（NVIDIA NVENC），见 win_nv.rs
+#[cfg(not(feature = "win7"))]
+#[path = "win_nv.rs"]
+pub mod win_nv;
+
 use mfdyn::{MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFShutdown, MFStartup, MFTEnumEx};
 
 // ---------------- 采集 ----------------
@@ -337,7 +343,7 @@ struct DdaCapture {
     context: ID3D11DeviceContext,
     output: IDXGIOutput1,
     dupl: Option<IDXGIOutputDuplication>,
-    staging: Option<(ID3D11Texture2D, u32, u32)>,
+    staging: Option<(ID3D11Texture2D, u32, u32, windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT)>,
     /// 最近一帧桌面画面（BGRA），指针移动但画面没变时复用
     bgra: Vec<u8>,
     size: (usize, usize),
@@ -361,7 +367,37 @@ struct DdaCapture {
     hdr_lut: Option<Vec<u8>>,
     /// “中断→重建”连发时的日志限流
     burst: ReopenBurst,
+    /// 显卡直编（见 win_nv.rs）：设备开了多线程保护、能让编码线程共用；设备代号（采集重建换了设备，旧纹理就不能再用）
+    gpu_ok: bool,
+    dev_gen: u64,
+    /// 最新桌面画面在显卡上的拷贝（不带指针），以及画上指针的那一份
+    gclean: Option<ID3D11Texture2D>,
+    gbaked: Option<ID3D11Texture2D>,
+    /// gclean 里是不是最新画面；self.bgra 是不是比 gclean 旧（只有显卡直编在用时不读回内存）
+    gvalid: bool,
+    cpu_stale: bool,
+    /// 最近一帧桌面是不是普通 8 位画面（HDR 的浮点画面不走显卡直编）
+    fmt8: bool,
+    /// 在显卡上画指针时，读回指针那一小块用的暂存纹理
+    cur_stage: Option<(ID3D11Texture2D, u32, u32)>,
 }
+
+/// 采集线程这一轮要产出什么：内存里的画面（给读回流水线）、显卡上的画面（给显卡直编），以及“没有新画面也补一帧”
+#[derive(Clone, Copy, Default)]
+struct Want {
+    cpu: bool,
+    gpu: bool,
+    regen: bool,
+}
+
+/// 采集出的一帧：内存画面和显卡画面按需各有一份
+struct CapOut {
+    bgra: Option<Vec<u8>>,
+    tex: Option<ID3D11Texture2D>,
+}
+
+/// 采集用的 D3D 设备编号：每建一个加一
+static DEV_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// 系统设置里的“SDR 内容亮度”（尼特）。HDR 桌面上普通内容的白色就在这个亮度
 fn sdr_white_nits() -> Option<f32> {
@@ -447,21 +483,28 @@ impl DdaCapture {
         let (adapter, output) = find_output(device)?;
         let mut device = None;
         let mut context = None;
-        unsafe {
-            D3D11CreateDevice(
-                &adapter,
-                D3D_DRIVER_TYPE_UNKNOWN,
-                HMODULE::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                None,
-                D3D11_SDK_VERSION,
-                Some(&mut device),
-                None,
-                Some(&mut context),
-            )?;
+        // 优先带视频功能建（显卡直编要用视频处理器缩放画面），个别驱动不支持就退回普通设备
+        let mut created = false;
+        for flags in [D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_CREATE_DEVICE_BGRA_SUPPORT] {
+            let r = unsafe {
+                D3D11CreateDevice(&adapter, D3D_DRIVER_TYPE_UNKNOWN, HMODULE::default(), flags, None, D3D11_SDK_VERSION, Some(&mut device), None, Some(&mut context))
+            };
+            match r {
+                Ok(()) => {
+                    created = true;
+                    break;
+                }
+                Err(e) if flags != D3D11_CREATE_DEVICE_BGRA_SUPPORT => log::debug!("带视频功能的 D3D 设备建不起来（{e}），用普通设备"),
+                Err(e) => return Err(e.into()),
+            }
+        }
+        if !created {
+            bail!("建不起 D3D 设备");
         }
         let device = device.ok_or_else(|| anyhow!("没有 D3D 设备"))?;
         let context = context.ok_or_else(|| anyhow!("没有 D3D 上下文"))?;
+        // 显卡直编时编码线程也要用这个设备：打开多线程保护（D3D 运行时自己加锁）
+        let gpu_ok = context.cast::<ID3D11Multithread>().map(|mt| unsafe { mt.SetMultithreadProtected(true) }).is_ok();
         // 色彩空间为 “G2084 / P2020” 即 HDR10
         let is_hdr = output
             .cast::<IDXGIOutput6>()
@@ -493,6 +536,14 @@ impl DdaCapture {
             hdr,
             hdr_lut,
             burst: ReopenBurst::default(),
+            gpu_ok,
+            dev_gen: DEV_GEN.fetch_add(1, Ordering::Relaxed),
+            gclean: None,
+            gbaked: None,
+            gvalid: false,
+            cpu_stale: false,
+            fmt8: true,
+            cur_stage: None,
         })
     }
 
@@ -525,6 +576,7 @@ impl DdaCapture {
     fn reopen(&mut self) {
         self.dupl = None;
         self.staging = None; // 画面格式可能变了，暂存纹理重建
+        self.gvalid = false;
         let attached = crate::winutil::attach_input_desktop();
         match Self::duplicate(&self.output, &self.device, !self.hdr.is_empty()) {
             Ok((d, note, lut)) => {
@@ -560,8 +612,8 @@ impl DdaCapture {
         }
     }
 
-    /// 取下一帧桌面画面（BGRA，已画上鼠标指针）
-    fn next_bgra(&mut self, timeout: Duration) -> Option<Vec<u8>> {
+    /// 取下一帧桌面画面：按 want 给内存里的 BGRA（已画上鼠标指针）和 / 或显卡上的纹理（见 win_nv.rs）
+    fn next_frame(&mut self, timeout: Duration, want: Want) -> Option<CapOut> {
         // 按目标帧率限速：桌面复制会按显示器刷新率出帧
         let t0 = Instant::now();
         let since = self.last_out.elapsed();
@@ -582,9 +634,9 @@ impl DdaCapture {
         };
         let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut res: Option<IDXGIResource> = None;
-        // “指针画不画进画面”刚变过（控制端改成自己画指针，或者反过来）：哪怕桌面没有新画面，
-        // 也要用缓存的桌面补发一帧，否则对方画面里会一直留着上一种画法的指针残影
-        let regen = crate::cursor::generation() != self.cursor_gen && !self.bgra.is_empty();
+        // “指针画不画进画面”刚变过（控制端改成自己画指针，或者反过来），或者有新会话加入、要一份它那种格式的画面：
+        // 哪怕桌面没有新画面，也要用缓存的桌面补发一帧，否则对方画面里会一直留着上一种画法的指针残影 / 新会话一直黑屏
+        let regen = (crate::cursor::generation() != self.cursor_gen || want.regen) && !self.bgra.is_empty();
         let had = !self.bgra.is_empty();
         let t2;
         match unsafe { dupl.AcquireNextFrame(if regen { 0 } else { timeout.as_millis() as u32 }, &mut info, &mut res) } {
@@ -603,7 +655,7 @@ impl DdaCapture {
             }
             Ok(()) => {
                 t2 = Instant::now();
-                let ok = self.read_frame(&dupl, &info, res).is_ok();
+                let ok = self.read_frame(&info, res, want).is_ok();
                 if ok {
                     // 取到一帧了：这一轮连发结束，补汇总
                     self.burst.finish();
@@ -623,25 +675,199 @@ impl DdaCapture {
         }
         self.cursor_gen = crate::cursor::generation();
         self.last_out = Instant::now();
-        let (w, h) = self.size;
         let t3 = Instant::now();
-        // 把指针画进画面，复制一份交出去，再把这块像素还原，保证缓存的桌面画面里没有指针残影
-        let saved = if crate::cursor::need_baked() { draw_cursor(&mut self.bgra, w, h, &self.cursor) } else { None };
-        let frame = self.bgra.clone();
+        // 显卡上的一份（显卡直编在用、画面是普通 8 位时）
+        let tex = if want.gpu && self.gpu_ok && self.fmt8 { self.gpu_frame() } else { None };
+        // 内存里的一份：有读回流水线在用，或者显卡那份给不出来
+        let bgra = if want.cpu || tex.is_none() {
+            if self.cpu_stale && self.readback_clean().is_err() {
+                return None;
+            }
+            let (w, h) = self.size;
+            // 把指针画进画面，复制一份交出去，再把这块像素还原，保证缓存的桌面画面里没有指针残影
+            let saved = if crate::cursor::need_baked() { draw_cursor(&mut self.bgra, w, h, &self.cursor) } else { None };
+            let frame = self.bgra.clone();
+            if let Some((x0, y0, cw, ch, backup)) = saved {
+                for row in 0..ch {
+                    let d = ((y0 + row) * w + x0) * 4;
+                    self.bgra[d..d + cw * 4].copy_from_slice(&backup[row * cw * 4..(row + 1) * cw * 4]);
+                }
+            }
+            Some(frame)
+        } else {
+            None
+        };
         for (slot, d) in self.timing.iter_mut().zip([t1 - t0, t2 - t1, t3 - t2, t3.elapsed()]) {
             *slot += d.as_micros() as u64;
         }
         self.timed_frames += 1;
-        if let Some((x0, y0, cw, ch, backup)) = saved {
-            for row in 0..ch {
-                let d = ((y0 + row) * w + x0) * 4;
-                self.bgra[d..d + cw * 4].copy_from_slice(&backup[row * cw * 4..(row + 1) * cw * 4]);
-            }
-        }
-        Some(frame)
+        Some(CapOut { bgra, tex })
     }
 
-    fn read_frame(&mut self, dupl: &IDXGIOutputDuplication, info: &DXGI_OUTDUPL_FRAME_INFO, res: Option<IDXGIResource>) -> Result<()> {
+    /// 新建（或尺寸 / 格式不对时重建）一块和 desc 一样大的显卡纹理：默认用途，可做渲染目标和着色器输入（视频处理器要）
+    fn make_tex(&self, w: u32, h: u32, format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT) -> Result<ID3D11Texture2D> {
+        let d = D3D11_TEXTURE2D_DESC {
+            Width: w,
+            Height: h,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: format,
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let mut t = None;
+        unsafe { self.device.CreateTexture2D(&d, None, Some(&mut t))? };
+        t.ok_or_else(|| anyhow!("建纹理失败"))
+    }
+
+    fn tex_size(t: &Option<ID3D11Texture2D>) -> Option<(u32, u32)> {
+        t.as_ref().map(|t| {
+            let mut d = D3D11_TEXTURE2D_DESC::default();
+            unsafe { t.GetDesc(&mut d) };
+            (d.Width, d.Height)
+        })
+    }
+
+    /// 显卡上的画面：不带指针的 gclean，或者画上了指针的 gbaked。出错就停用显卡直编（这一帧由内存那份兜底）
+    fn gpu_frame(&mut self) -> Option<ID3D11Texture2D> {
+        let r = (|| -> Result<ID3D11Texture2D> {
+            let (w, h) = (self.size.0 as u32, self.size.1 as u32);
+            if !self.gvalid {
+                // 显卡上还没有这一帧（刚有显卡直编的会话加入）：把内存里的画面传上去
+                if Self::tex_size(&self.gclean) != Some((w, h)) {
+                    self.gclean = Some(self.make_tex(w, h, DXGI_FORMAT_B8G8R8A8_UNORM)?);
+                }
+                if self.bgra.len() != (w * h * 4) as usize {
+                    bail!("内存画面尺寸不对");
+                }
+                unsafe { self.context.UpdateSubresource(self.gclean.as_ref().unwrap(), 0, None, self.bgra.as_ptr() as *const _, w * 4, 0) };
+                self.gvalid = true;
+            }
+            let clean = self.gclean.clone().ok_or_else(|| anyhow!("没有显卡画面"))?;
+            let c = &self.cursor;
+            if !crate::cursor::need_baked() || !c.visible || c.shape.is_empty() || c.info.Width == 0 {
+                return Ok(clean);
+            }
+            if Self::tex_size(&self.gbaked) != Some((w, h)) {
+                self.gbaked = Some(self.make_tex(w, h, DXGI_FORMAT_B8G8R8A8_UNORM)?);
+            }
+            let baked = self.gbaked.clone().unwrap();
+            unsafe { self.context.CopyResource(&baked, &clean) };
+            self.patch_cursor(&baked)?;
+            Ok(baked)
+        })();
+        match r {
+            Ok(t) => Some(t),
+            Err(e) => {
+                log::warn!("显卡上准备画面失败，停用显卡直编：{e:#}");
+                self.gpu_ok = false;
+                self.gvalid = false;
+                None
+            }
+        }
+    }
+
+    /// 在显卡画面上画指针：把指针那一小块读回内存，用和读回流水线同一套画法画好，再写回去
+    fn patch_cursor(&mut self, dst: &ID3D11Texture2D) -> Result<()> {
+        let c = &self.cursor;
+        let (w, h) = (self.size.0 as i32, self.size.1 as i32);
+        let mono = c.info.Type == 1;
+        let (cw, ch) = (c.info.Width as i32, if mono { c.info.Height as i32 / 2 } else { c.info.Height as i32 });
+        let (x0, y0) = (c.x.max(0), c.y.max(0));
+        let (x1, y1) = ((c.x + cw).min(w), (c.y + ch).min(h));
+        if x0 >= x1 || y0 >= y1 {
+            return Ok(());
+        }
+        let (bw, bh) = ((x1 - x0) as u32, (y1 - y0) as u32);
+        if self.cur_stage.as_ref().is_none_or(|s| s.1 < bw || s.2 < bh) {
+            let (sw, sh) = (bw.max(64), bh.max(64));
+            let d = D3D11_TEXTURE2D_DESC {
+                Width: sw,
+                Height: sh,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_STAGING,
+                BindFlags: 0,
+                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                MiscFlags: 0,
+            };
+            let mut t = None;
+            unsafe { self.device.CreateTexture2D(&d, None, Some(&mut t))? };
+            self.cur_stage = Some((t.ok_or_else(|| anyhow!("建暂存纹理失败"))?, sw, sh));
+        }
+        let stage = self.cur_stage.as_ref().unwrap().0.clone();
+        let bx = D3D11_BOX { left: x0 as u32, top: y0 as u32, front: 0, right: x1 as u32, bottom: y1 as u32, back: 1 };
+        let mut patch = vec![0u8; (bw * bh * 4) as usize];
+        unsafe {
+            self.context.CopySubresourceRegion(&stage, 0, 0, 0, 0, dst, 0, Some(&bx));
+            let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+            self.context.Map(&stage, 0, D3D11_MAP_READ, 0, Some(&mut m))?;
+            for row in 0..bh as usize {
+                let src = std::slice::from_raw_parts((m.pData as *const u8).add(row * m.RowPitch as usize), bw as usize * 4);
+                patch[row * bw as usize * 4..(row + 1) * bw as usize * 4].copy_from_slice(src);
+            }
+            self.context.Unmap(&stage, 0);
+        }
+        // 小块里的指针位置：相对这块的左上角
+        let _ = draw_cursor_at(&mut patch, bw as usize, bh as usize, &self.cursor, x0, y0);
+        unsafe { self.context.UpdateSubresource(dst, 0, Some(&bx), patch.as_ptr() as *const _, bw * 4, 0) };
+        Ok(())
+    }
+
+    /// 内存里的画面比显卡上的旧（这段时间只有显卡直编在用）：从显卡那份读回来
+    fn readback_clean(&mut self) -> Result<()> {
+        let clean = self.gclean.clone().ok_or_else(|| anyhow!("没有显卡画面"))?;
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { clean.GetDesc(&mut desc) };
+        self.readback(&clean, &desc)?;
+        self.cpu_stale = false;
+        Ok(())
+    }
+
+    /// 把一张桌面纹理读回内存（self.bgra），HDR 浮点画面顺带换算成普通画面
+    fn readback(&mut self, tex: &ID3D11Texture2D, desc: &D3D11_TEXTURE2D_DESC) -> Result<()> {
+        unsafe {
+            if self.staging.as_ref().map(|s| (s.1, s.2, s.3)) != Some((desc.Width, desc.Height, desc.Format)) {
+                let mut sd = *desc;
+                sd.Usage = D3D11_USAGE_STAGING;
+                sd.BindFlags = 0;
+                sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+                sd.MiscFlags = 0;
+                sd.MipLevels = 1;
+                sd.ArraySize = 1;
+                let mut st = None;
+                self.device.CreateTexture2D(&sd, None, Some(&mut st))?;
+                self.staging = Some((st.ok_or_else(|| anyhow!("创建暂存纹理失败"))?, desc.Width, desc.Height, desc.Format));
+            }
+            let staging = &self.staging.as_ref().unwrap().0;
+            self.context.CopyResource(staging, tex);
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            self.context.Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+            let (w, h, stride) = (desc.Width as usize, desc.Height as usize, mapped.RowPitch as usize);
+            self.bgra.resize(w * h * 4, 0);
+            self.size = (w, h);
+            let src = std::slice::from_raw_parts(mapped.pData as *const u8, stride * h);
+            match (&self.hdr_lut, desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT) {
+                // HDR 的浮点画面：查表换算回普通的 8 位画面
+                (Some(lut), true) => crate::capture::scrgb_to_bgra(src, stride, w, h, lut, &mut self.bgra),
+                _ => {
+                    for y in 0..h {
+                        self.bgra[y * w * 4..(y + 1) * w * 4].copy_from_slice(&src[y * stride..y * stride + w * 4]);
+                    }
+                }
+            }
+            self.context.Unmap(staging, 0);
+        }
+        Ok(())
+    }
+
+    fn read_frame(&mut self, info: &DXGI_OUTDUPL_FRAME_INFO, res: Option<IDXGIResource>, want: Want) -> Result<()> {
+        let Some(dupl) = self.dupl.clone() else { bail!("没有桌面复制") };
         unsafe {
             if info.LastMouseUpdateTime != 0 {
                 self.cursor.visible = info.PointerPosition.Visible.as_bool();
@@ -667,37 +893,39 @@ impl DdaCapture {
             let tex: ID3D11Texture2D = res.ok_or_else(|| anyhow!("没有桌面纹理"))?.cast()?;
             let mut desc = D3D11_TEXTURE2D_DESC::default();
             tex.GetDesc(&mut desc);
-            if self.staging.as_ref().map(|s| (s.1, s.2)) != Some((desc.Width, desc.Height)) {
-                let mut sd = desc;
-                sd.Usage = D3D11_USAGE_STAGING;
-                sd.BindFlags = 0;
-                sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
-                sd.MiscFlags = 0;
-                sd.MipLevels = 1;
-                sd.ArraySize = 1;
-                let mut st = None;
-                self.device.CreateTexture2D(&sd, None, Some(&mut st))?;
-                self.staging = Some((st.ok_or_else(|| anyhow!("创建暂存纹理失败"))?, desc.Width, desc.Height));
-            }
-            let staging = &self.staging.as_ref().unwrap().0;
-            self.context.CopyResource(staging, &tex);
-            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-            self.context.Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
-            let (w, h, stride) = (desc.Width as usize, desc.Height as usize, mapped.RowPitch as usize);
-            let first = self.bgra.is_empty();
-            self.bgra.resize(w * h * 4, 0);
-            self.size = (w, h);
-            let src = std::slice::from_raw_parts(mapped.pData as *const u8, stride * h);
-            match (&self.hdr_lut, desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT) {
-                // HDR 的浮点画面：查表换算回普通的 8 位画面
-                (Some(lut), true) => crate::capture::scrgb_to_bgra(src, stride, w, h, lut, &mut self.bgra),
-                _ => {
-                    for y in 0..h {
-                        self.bgra[y * w * 4..(y + 1) * w * 4].copy_from_slice(&src[y * stride..y * stride + w * 4]);
+            self.fmt8 = desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM;
+            // 显卡直编在用：在显卡上留一份拷贝（显卡内部复制，几乎不花时间）
+            let gpu = want.gpu && self.gpu_ok && self.fmt8;
+            self.gvalid = false;
+            if gpu {
+                let r = (|| -> Result<()> {
+                    if Self::tex_size(&self.gclean) != Some((desc.Width, desc.Height)) {
+                        self.gclean = Some(self.make_tex(desc.Width, desc.Height, desc.Format)?);
+                    }
+                    self.context.CopyResource(self.gclean.as_ref().unwrap(), &tex);
+                    Ok(())
+                })();
+                match r {
+                    Ok(()) => self.gvalid = true,
+                    Err(e) => {
+                        log::warn!("桌面画面拷到显卡纹理失败，停用显卡直编：{e:#}");
+                        self.gpu_ok = false;
                     }
                 }
             }
-            self.context.Unmap(staging, 0);
+            // 只有显卡直编在用时不读回内存（第一帧例外：要靠它判断是不是全黑的无效画面）
+            if self.gvalid && !want.cpu && !initial {
+                self.cpu_stale = true;
+                if self.size != (desc.Width as usize, desc.Height as usize) {
+                    // 尺寸变了：内存那份已经对不上，下次要用时从显卡读回
+                    self.size = (desc.Width as usize, desc.Height as usize);
+                }
+                return Ok(());
+            }
+            let first = self.bgra.is_empty();
+            self.readback(&tex, &desc)?;
+            self.cpu_stale = false;
+            let (w, h) = self.size;
             // 刚切换桌面后的首帧有时是全黑的空纹理。遇到全黑的首帧：先不采用，0.3 秒后重建采集再要一次；
             // 连着 3 次都是黑的，那屏幕就真是黑的，照常采用
             if initial && info.LastPresentTime == 0 {
@@ -705,6 +933,7 @@ impl DdaCapture {
                 if !lit && self.black_tries < 3 {
                     self.black_tries += 1;
                     self.bgra.clear();
+                    self.gvalid = false;
                     self.retry_at = Some(Instant::now() + Duration::from_millis(300));
                     return Ok(());
                 }
@@ -726,15 +955,21 @@ impl DdaCapture {
 
 /// 把指针画到 BGRA 画面上。返回被覆盖区域的备份 (x, y, 宽, 高, 原像素)，供画完后还原
 fn draw_cursor(bgra: &mut [u8], w: usize, h: usize, c: &Cursor) -> Option<(usize, usize, usize, usize, Vec<u8>)> {
+    draw_cursor_at(bgra, w, h, c, 0, 0)
+}
+
+/// 同上，但 bgra 只是屏幕上从 (ox, oy) 起的一小块（显卡直编时只读回指针附近那块来画）
+fn draw_cursor_at(bgra: &mut [u8], w: usize, h: usize, c: &Cursor, ox: i32, oy: i32) -> Option<(usize, usize, usize, usize, Vec<u8>)> {
     if !c.visible || c.shape.is_empty() || c.info.Width == 0 {
         return None;
     }
+    let (px, py) = (c.x - ox, c.y - oy);
     let mono = c.info.Type == 1; // 单色指针：上半是 AND 掩码，下半是 XOR 掩码，各 1 位
     let (cw, pitch) = (c.info.Width as i32, c.info.Pitch as usize);
     let ch = if mono { c.info.Height as i32 / 2 } else { c.info.Height as i32 };
     // 与屏幕的交集
-    let (x0, y0) = (c.x.max(0), c.y.max(0));
-    let (x1, y1) = ((c.x + cw).min(w as i32), (c.y + ch).min(h as i32));
+    let (x0, y0) = (px.max(0), py.max(0));
+    let (x1, y1) = ((px + cw).min(w as i32), (py + ch).min(h as i32));
     if x0 >= x1 || y0 >= y1 {
         return None;
     }
@@ -745,9 +980,9 @@ fn draw_cursor(bgra: &mut [u8], w: usize, h: usize, c: &Cursor) -> Option<(usize
         backup[row * bw * 4..(row + 1) * bw * 4].copy_from_slice(&bgra[s..s + bw * 4]);
     }
     for sy in y0..y1 {
-        let cy = (sy - c.y) as usize;
+        let cy = (sy - py) as usize;
         for sx in x0..x1 {
-            let cx = (sx - c.x) as usize;
+            let cx = (sx - px) as usize;
             let d = (sy as usize * w + sx as usize) * 4;
             match c.info.Type {
                 1 => {
@@ -922,7 +1157,11 @@ struct HubFrame {
     seq: u64,
     w: usize,
     h: usize,
-    bgra: Arc<Vec<u8>>,
+    /// 内存里的画面（有读回流水线在用时才有）
+    bgra: Option<Arc<Vec<u8>>>,
+    /// 显卡上的画面（有显卡直编在用时才有），以及它所在设备的编号
+    tex: Option<ID3D11Texture2D>,
+    dev_gen: u64,
 }
 
 struct Hub {
@@ -933,6 +1172,15 @@ struct Hub {
     hdr: Mutex<String>,
     /// 采集线程每帧的平均耗时（毫秒）：等桌面出新画面、从显卡读回
     read_ms: Mutex<(f64, f64)>,
+    /// 在用的读回流水线、显卡直编各有几个（决定采集线程要不要读回内存、要不要在显卡上留拷贝）
+    cpu_subs: AtomicU32,
+    gpu_subs: AtomicU32,
+    /// 有新会话加入：没有新画面也补发一帧给它
+    regen: std::sync::atomic::AtomicBool,
+    /// 采集用的 D3D 设备（开了多线程保护的才放进来），显卡直编在同一个设备上编码
+    dev: Mutex<Option<(u64, ID3D11Device, ID3D11DeviceContext)>>,
+    /// 采集现在能不能给出显卡画面（桌面复制在用、设备可共用、画面不是 HDR 浮点）
+    gpu_ok: std::sync::atomic::AtomicBool,
 }
 
 /// 每块显示器一份共享采集（多显示器时不同会话可能各看各的屏），按显示器设备名索引
@@ -951,6 +1199,11 @@ fn hub_open(fps: u32, device: String) -> Result<Arc<Hub>> {
         fps: AtomicU32::new(fps),
         hdr: Mutex::new(String::new()),
         read_ms: Mutex::new((0.0, 0.0)),
+        cpu_subs: AtomicU32::new(0),
+        gpu_subs: AtomicU32::new(0),
+        regen: std::sync::atomic::AtomicBool::new(false),
+        dev: Mutex::new(None),
+        gpu_ok: std::sync::atomic::AtomicBool::new(false),
     });
     let weak = Arc::downgrade(&hub);
     let key = device.clone();
@@ -990,7 +1243,9 @@ fn hub_open(fps: u32, device: String) -> Result<Arc<Hub>> {
         // 没有会话再持有它时 upgrade 失败，线程退出，采集随之释放
         while let Some(h) = weak.upgrade() {
             let (frame, size) = if let Some(g) = gdi.as_mut() {
-                let f = g.next_bgra(Duration::from_millis(300));
+                // 兼容截屏只有内存画面：显卡直编的会话看到这个会退回读回流水线
+                h.gpu_ok.store(false, Ordering::Relaxed);
+                let f = g.next_bgra(Duration::from_millis(300)).map(|b| (Some(b), None, 0));
                 let size = g.size;
                 if !g.desktop_changed && dda_retry.elapsed() > Duration::from_secs(15) {
                     dda_retry = Instant::now();
@@ -1020,7 +1275,24 @@ fn hub_open(fps: u32, device: String) -> Result<Arc<Hub>> {
                 (f, size)
             } else if let Ok(cap) = dda.as_mut() {
                 cap.min_interval = Duration::from_secs_f64(1.0 / h.fps.load(Ordering::Relaxed).max(1) as f64);
-                let f = cap.next_bgra(Duration::from_millis(300));
+                // 设备登记给显卡直编（换了采集就换设备）
+                {
+                    let mut dev = h.dev.lock().unwrap();
+                    if cap.gpu_ok && dev.as_ref().map(|d| d.0) != Some(cap.dev_gen) {
+                        *dev = Some((cap.dev_gen, cap.device.clone(), cap.context.clone()));
+                    } else if !cap.gpu_ok && dev.is_some() {
+                        *dev = None;
+                    }
+                }
+                let want = Want {
+                    cpu: h.cpu_subs.load(Ordering::Relaxed) > 0,
+                    gpu: h.gpu_subs.load(Ordering::Relaxed) > 0,
+                    regen: h.regen.swap(false, Ordering::Relaxed),
+                };
+                let out = cap.next_frame(Duration::from_millis(300), want);
+                h.gpu_ok.store(cap.gpu_ok && cap.fmt8, Ordering::Relaxed);
+                let gen = cap.dev_gen;
+                let f = out.map(|o| (o.bgra, o.tex, gen));
                 if f.is_some() {
                     dda_got = true;
                 }
@@ -1053,9 +1325,9 @@ fn hub_open(fps: u32, device: String) -> Result<Arc<Hub>> {
                 std::thread::sleep(Duration::from_millis(300));
                 (None, (0, 0))
             };
-            if let Some(bgra) = frame {
+            if let Some((bgra, tex, dev_gen)) = frame {
                 seq += 1;
-                *h.frame.lock().unwrap() = Some(HubFrame { seq, w: size.0, h: size.1, bgra: Arc::new(bgra) });
+                *h.frame.lock().unwrap() = Some(HubFrame { seq, w: size.0, h: size.1, bgra: bgra.map(Arc::new), tex, dev_gen });
                 h.cv.notify_all();
             }
         }
@@ -1081,9 +1353,13 @@ struct DdaSub {
 
 impl DdaSub {
     fn new(out_w: usize, out_h: usize, fps: u32) -> Result<Self> {
+        // 本线程设定的采集目标（多显示器，见 displays.rs）；主屏也用它的设备名，和明确选了主屏的会话共用一份
+        let hub = hub_open(fps, crate::displays::capture_target().id)?;
+        // 登记成读回流水线，并让采集线程马上补一帧内存画面（之前可能只有显卡直编在用、没在读回）
+        hub.cpu_subs.fetch_add(1, Ordering::Relaxed);
+        hub.regen.store(true, Ordering::Relaxed);
         Ok(Self {
-            // 本线程设定的采集目标（多显示器，见 displays.rs）；主屏也用它的设备名，和明确选了主屏的会话共用一份
-            hub: hub_open(fps, crate::displays::capture_target().id)?,
+            hub,
             last_seq: 0,
             out: (out_w, out_h),
             min_interval: Duration::from_secs_f64(1.0 / fps.max(1) as f64),
@@ -1103,10 +1379,11 @@ impl DdaSub {
         let (bgra, w, h) = {
             let guard = self.hub.frame.lock().unwrap();
             let last = self.last_seq;
-            let (guard, _) = self.hub.cv.wait_timeout_while(guard, timeout, |f| f.as_ref().is_none_or(|f| f.seq <= last)).unwrap();
+            let (guard, _) = self.hub.cv.wait_timeout_while(guard, timeout, |f| f.as_ref().is_none_or(|f| f.seq <= last || f.bgra.is_none())).unwrap();
             let f = guard.as_ref().filter(|f| f.seq > last)?;
+            let bgra = f.bgra.clone()?;
             self.last_seq = f.seq;
-            (f.bgra.clone(), f.w, f.h)
+            (bgra, f.w, f.h)
         };
         let t2 = Instant::now();
         self.last_out = t2;
@@ -1116,6 +1393,12 @@ impl DdaSub {
         }
         self.timed_frames += 1;
         Some(nv12)
+    }
+}
+
+impl Drop for DdaSub {
+    fn drop(&mut self) {
+        self.hub.cpu_subs.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -1562,6 +1845,23 @@ pub fn hevc_available() -> bool {
     })
 }
 
+/// 流水线线程开工前的准备（MF 流水线和显卡直编共用）：COM 多线程套间、1 毫秒计时精度、按真实像素工作
+fn prepare_thread() {
+    unsafe {
+        // 采集（WinRT）和编码（COM）都要求本线程初始化为多线程套间；重复初始化的返回值可以忽略
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        // 把系统计时精度调到 1 毫秒。默认是 15.6 毫秒：限速时想睡 8 毫秒会被拖成 15.6 毫秒，
+        // 结果设 120 帧只能出四十多帧、设 60 帧只能出四十帧左右
+        let _ = windows::Win32::Media::timeBeginPeriod(1);
+        // 声明本进程按显示器的真实像素工作。要 HDR 的原始浮点画面，系统要求先做这个声明
+        #[cfg(not(feature = "win7"))]
+        let _ = windows::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        // Windows 7 没有上面那个接口，用老接口做同样的声明：否则开了缩放的屏幕截到的是缩小后的画面
+        #[cfg(feature = "win7")]
+        let _ = windows::Win32::UI::WindowsAndMessaging::SetProcessDPIAware();
+    }
+}
+
 /// 硬件编码器不响应时 encode() 报的错（流水线据此重建编码器）
 const STALL: &str = "硬件编码器 1 秒没有响应";
 
@@ -1688,20 +1988,10 @@ impl WinPipeline {
     }
 
     pub fn new(width: u32, height: u32, fps: u32, kbps: u32, format: Codec) -> Result<Self> {
+        prepare_thread();
         unsafe {
-            // 采集（WinRT）和编码（COM）都要求本线程初始化为多线程套间；重复初始化的返回值可以忽略
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             MFStartup(MF_VERSION, MFSTARTUP_LITE)
                 .context("系统的视频编码组件 Media Foundation 不可用。Windows Server 要在“服务器管理器 → 功能”里安装“桌面体验”，N 版 Windows 要安装“媒体功能包”")?;
-            // 把系统计时精度调到 1 毫秒。默认是 15.6 毫秒：限速时想睡 8 毫秒会被拖成 15.6 毫秒，
-            // 结果设 120 帧只能出四十多帧、设 60 帧只能出四十帧左右
-            let _ = windows::Win32::Media::timeBeginPeriod(1);
-            // 声明本进程按显示器的真实像素工作。要 HDR 的原始浮点画面，系统要求先做这个声明
-            #[cfg(not(feature = "win7"))]
-            let _ = windows::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-            // Windows 7 没有上面那个接口，用老接口做同样的声明：否则开了缩放的屏幕截到的是缩小后的画面
-            #[cfg(feature = "win7")]
-            let _ = windows::Win32::UI::WindowsAndMessaging::SetProcessDPIAware();
         }
         let cap = Source::open(width as usize, height as usize, fps).context("屏幕采集启动失败")?;
         let enc = MfEncoder::new(width, height, fps, kbps, format).with_context(|| format!("视频编码器启动失败（{width}x{height}）"))?;
@@ -2109,6 +2399,8 @@ impl Drop for WinPipeline {
         if let Source::Wgc(c) = &self.cap {
             let _ = c.pool.Close();
         }
+        // 先关编码器再关 Media Foundation：以前字段在 MFShutdown 之后才析构，关一个已经卸掉的编码器偶发崩溃
+        self.enc.close();
         unsafe {
             let _ = MFShutdown();
         }

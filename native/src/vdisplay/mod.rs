@@ -52,6 +52,16 @@ pub fn dedicated_display_for(key: &str) -> Option<String> {
     }
 }
 
+/// 本机现在开着的虚拟屏是哪一块（显示器列表里标“虚拟屏”用，不管是哪个会话开的）。
+/// Windows：被控端异常退出重启后，不记得之前建过虚拟屏，按会话找不到它，标签上就成了普通的“显示器 2”，
+/// 旁边还多出一个“虚拟屏 ×”
+pub fn active_virtual_display() -> Option<String> {
+    #[cfg(all(windows, not(feature = "win7")))]
+    return win::vdd_secondary();
+    #[allow(unreachable_code)]
+    None
+}
+
 /// 驱动安装子进程（main.rs 的 --vdd-install）调用：在本进程里直接装
 #[cfg(all(windows, not(feature = "win7")))]
 pub fn win_install(dir: &std::path::Path) -> Result<(), String> {
@@ -628,6 +638,21 @@ fn same_modes(a: &[mac::ModeSnap], b: &[mac::ModeSnap]) -> bool {
 
 /// 被控端启动时调一次：每 10 秒核对一次
 pub fn spawn_guard_watch() {
+    // Windows：上次被控端异常退出（实测 NVIDIA 编码器在会话结束时崩溃），它开的虚拟屏留在系统里没人收：
+    // 本机一直多一块看不见的屏，鼠标、窗口会跑进去，远控标签里也多出一块屏。启动 20 秒后还没有会话、
+    // 又接着物理屏（拆了不会没屏可看）时收掉。手动开的虚拟屏本来就不跨进程记，重启后同样收掉
+    #[cfg(all(windows, not(feature = "win7")))]
+    std::thread::Builder::new()
+        .name("vd-orphan".into())
+        .spawn(|| {
+            std::thread::sleep(Duration::from_secs(20));
+            let st = STATE.lock().unwrap();
+            if st.sessions == 0 && !st.ours && !st.manual && backend::virt_active() && backend::has_physical() {
+                log::info!("发现上次留下的虚拟屏（本机接着物理屏、没有远程会话），收掉");
+                backend::virt_off();
+            }
+        })
+        .ok();
     #[cfg(target_os = "macos")]
     std::thread::Builder::new()
         .name("display-guard".into())
@@ -983,7 +1008,8 @@ pub fn set_manual(on: bool) -> Result<(), String> {
         st.manual = false;
         // 拆屏之前把挪过去的窗口放回原位（不管是不是我们开的屏，记录都清掉）
         crate::winplace::restore_moved();
-        if st.ours {
+        // 不是本进程开的也拆：被控端异常退出重启后不记得之前开过，用户点了 × 就是不要它（还接着物理屏时才拆，不然会没屏可看）
+        if st.ours || (backend::virt_active() && backend::has_physical()) {
             backend::virt_off();
             st.ours = false;
         }

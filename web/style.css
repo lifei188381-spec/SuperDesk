@@ -145,11 +145,12 @@ html.extend #bar, html.extend #bar-handle { display: none !important; }
 .bar > * { flex: none; }
 .bar .tb-more { position: relative; }
 .bar .tb-pop { position: absolute; top: calc(100% + 8px); left: 0; z-index: 8; display: flex; flex-direction: column; gap: 5px; padding: 7px;
+  max-height: calc(100vh - var(--tb) - 20px); overflow-y: auto; overscroll-behavior: contain;
   background: #171b22; border: 1px solid var(--line); border-radius: 10px; box-shadow: 0 10px 28px rgba(0,0,0,.45); }
 .bar .tb-pop button { text-align: left; }
 .bar .tb-pop.set { min-width: 250px; gap: 7px; padding: 10px; }
 .bar .tb-pop.set label { display: flex; flex-direction: row; align-items: center; gap: 10px; margin: 0; font-size: 12.5px; color: var(--muted); white-space: nowrap; }
-.bar .tb-pop.set label span { flex: none; width: 96px; text-align: left; }
+.bar .tb-pop.set label > span:first-child, .bar .tb-pop.set .tb-line > span:first-child { flex: none; width: 96px; text-align: left; }
 .bar .tb-pop.set select { flex: 1 1 auto; min-width: 0; width: auto; margin: 0; }
 .bar .tb-pop.set input[type=checkbox] { width: auto; margin: 0; }
 .bar .tb-pop.set input[type=range] { flex: 1 1 auto; min-width: 0; width: auto; margin: 0; padding: 0; }
@@ -157,6 +158,8 @@ html.extend #bar, html.extend #bar-handle { display: none !important; }
 .bar .tb-pop.set label button { margin: 0; padding: 2px 10px; font-size: 12px; }
 .bar .tb-pop.set .set-note { font-size: 12px; color: var(--muted); max-width: 250px; white-space: normal; line-height: 1.4; }
 .bar .tb-pop.right { left: auto; right: 0; min-width: 240px; max-width: 320px; }
+/* 分组都在标题栏右半边，下拉对齐按钮右边往左展开；再窄也不超出窗口 */
+.bar .tb-pop.set.right { min-width: 250px; max-width: min(340px, calc(100vw - 16px)); }
 /* 只有图标的按钮 */
 .bar button.ico { width: 30px; padding: 0; display: grid; place-items: center; }
 .bar button.ico svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
@@ -376,7 +379,12 @@ html:not(.mobile) .bar:has(#r-tabs:not([hidden])) { border-bottom: 2px solid var
 #r-scale .i-one { display: none; font-size: 11px; font-weight: 700; letter-spacing: -.2px; }
 #r-scale.on .i-fit { display: none; }
 #r-scale.on .i-one { display: inline; }
-.mobile #r-scale, html.extend #r-scale { display: none; }
+.mobile #r-scale-row, html.extend #r-scale-row { display: none; }
+/* 放进画质下拉后带文字：适应窗口 / 原始大小 */
+#r-scale { display: inline-flex; align-items: center; gap: 6px; }
+#r-scale svg { width: 13px; height: 13px; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+#r-scale .t-one, #r-scale.on .t-fit { display: none; }
+#r-scale.on .t-one { display: inline; }
 /* 原始大小：画面按自己的像素大小摆在中间（尺寸由 app.js 设），放不下时等比缩小 */
 #stage.scale-1 { background: #000; }
 #stage.scale-1 #screen { max-width: 100%; max-height: 100%; }
@@ -422,5 +430,26 @@ html:not(.mobile) .bar:has(#r-tabs:not([hidden])) { border-bottom: 2px solid var
   .bar #r-set.q-flash::after { display: none; }
   .q-gem { background-position: 50% 0; }
 }
-/* 组合键下拉：收起时只显示“组合键”三个字，不按最长的选项撑宽，给左边的标签页多留地方 */
-.bar #r-keys { width: 82px; }
+/* ===== 工具栏分组下拉（画质 / 输入 / 剪贴板 / 更多）：小标题、一行几个按钮、菜单项 ===== */
+.bar .tb-cap { padding: 1px 4px 0; font-size: 11px; color: var(--muted); letter-spacing: .5px; }
+.bar .tb-line { display: flex; align-items: center; gap: 10px; font-size: 12.5px; color: var(--muted); }
+.bar .tb-btns { display: flex; gap: 6px; }
+.bar .tb-btns button { flex: 1 1 0; text-align: center; }
+/* 按钮里的小图标 */
+.bar .tb-i, .bar .tb-pop .mi { flex: none; width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
+.bar .tb-i { vertical-align: -3px; margin-right: 5px; }
+/* 输入：游戏模式时按钮描金边，一眼看出按键会全部发给远端 */
+.bar #r-in.game { border-color: rgba(201,164,106,.6); color: #ecd3a0; }
+/* 菜单式的下拉（更多）：分段，每段一个小标题，段里是一行一项 */
+.bar .tb-pop.menu { min-width: 210px; gap: 0; padding: 6px; }
+.bar .tb-pop.menu .tb-sec { display: flex; flex-direction: column; gap: 1px; }
+.bar .tb-pop.menu .tb-sec + .tb-sec { margin-top: 5px; padding-top: 5px; border-top: 1px solid var(--line); }
+.bar .tb-pop.menu .tb-sec:not(:has(> button:not([hidden]))) { display: none; }
+.bar .tb-pop.menu .tb-cap { padding: 2px 8px 3px; }
+.bar .tb-pop.menu .tb-sec > button, .bar #r-clip-pop > #r-ft { display: flex; align-items: center; gap: 9px; width: 100%; height: 30px; padding: 0 8px; border: 0; background: transparent; }
+.bar .tb-pop.menu .tb-sec > button:hover { background: #232a34; }
+.bar .tb-pop.menu .tb-sec > button[hidden], .bar #r-clip-pop > #r-ft[hidden] { display: none; }
+.bar .tb-pop.menu .tb-sec > button.on { color: var(--accent); }
+.bar #r-clip-pop > #r-ft { border: 1px solid var(--line); background: #1e242d; }
+/* 键盘操作时看得见焦点在哪 */
+.bar button:focus-visible, .bar select:focus-visible, .bar input:focus-visible { outline: 2px solid var(--gold); outline-offset: 1px; }

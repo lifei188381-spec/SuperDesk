@@ -8,7 +8,7 @@ self.onrtctransform = function (e) {
       if (!r) return writer.write(frame);
       // 拷一份再转交（原数组是整帧的视图）
       var au = r.au.slice();
-      self.postMessage({ key: r.key, seq: r.seq, au: au.buffer }, [au.buffer]);
+      self.postMessage({ key: r.key, h264: r.h264, c444: r.c444, seq: r.seq, au: au.buffer }, [au.buffer]);
     }
   })).catch(function () {});
 };

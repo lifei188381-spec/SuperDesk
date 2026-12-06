@@ -16,7 +16,9 @@
   const css = document.createElement('style');
   css.textContent = `
 #r-priv-row { display: flex; flex-direction: column; gap: 5px; padding: 6px 2px 2px; border-top: 1px solid var(--line, #2a313b); margin-top: 2px; }
-#r-priv-row label { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted, #9aa4b2); margin: 0; white-space: nowrap; }
+/* 新版工具栏里在“隐私屏”那一项下面，缩进对齐菜单文字 */
+.tb-sec > #r-priv-row { padding: 2px 8px 6px 32px; border-top: 0; margin-top: 0; }
+#r-priv-row label { display: flex; flex-direction: row; align-items: center; gap: 6px; font-size: 12px; color: var(--muted, #9aa4b2); margin: 0; white-space: nowrap; }
 #r-priv-row select { height: 24px; padding: 0 6px; font-size: 12px; width: auto; margin: 0; }
 #r-priv-row #r-priv-text { height: 24px; padding: 0 6px; font-size: 12px; width: 150px; margin: 0; }
 #r-priv-row input[type=checkbox] { width: auto; margin: 0; }
@@ -58,8 +60,14 @@
   const penBtn = document.createElement('button');
   penBtn.id = 'r-pen';
   penBtn.title = '在画面上画线标注，对方屏幕上同步显示（演示、远程协助用）。画笔模式下鼠标不再发给远端';
-  penBtn.textContent = '画笔';
-  if (pop) pop.append(penBtn, privBtn, row);
+  // 菜单项前面的小图标（样式见 style.css 的 .tb-pop .mi）
+  const PEN_ICO = '<svg class="mi" viewBox="0 0 24 24"><path d="M4 20l1-4.5L15.5 5a2.1 2.1 0 0 1 3 3L8 18.5z"/><path d="M13.5 7l3 3"/></svg>';
+  const PRIV_ICO = '<svg class="mi" viewBox="0 0 24 24"><rect x="3" y="4.5" width="18" height="12" rx="1.6"/><path d="M8.5 20h7M12 16.5V20M7 8l10 5"/></svg>';
+  penBtn.innerHTML = PEN_ICO + '画笔';
+  penBtn.dataset.shut = '';   // 点了画笔就收起下拉（见 app.js 的工具栏分组下拉）
+  // 放进“更多 → 协助与安全”那一段；老布局直接放进“更多”
+  const sec = $('#r-sec-safe') || pop;
+  if (sec) sec.append(penBtn, privBtn, row);
   // 隐私屏的样式存在被控端：同账号可以在这里改（改完存到对方那边），非同账号只能开关、看不到这些选项
   const modeSel = $('#r-priv-mode'), blockChk = $('#r-priv-block'), autoChk = $('#r-priv-auto');
   const textIn = $('#r-priv-text'), textRow = $('#r-priv-text-row');
@@ -135,7 +143,7 @@
   const priv = { on: false, pending: false, unsupported: '' };
   function paintPrivacy() {
     privBtn.classList.toggle('on', priv.on);
-    privBtn.textContent = priv.pending ? '隐私屏…' : priv.on ? '隐私屏 ● 已开' : priv.unsupported ? '隐私屏（不支持）' : '隐私屏';
+    privBtn.innerHTML = PRIV_ICO + (priv.pending ? '隐私屏…' : priv.on ? '隐私屏 ● 已开' : priv.unsupported ? '隐私屏（不支持）' : '隐私屏');
     badge.hidden = !priv.on;
   }
   function setPrivacy(on) {

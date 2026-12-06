@@ -61,8 +61,8 @@
     timer = setTimeout(tick, ms);
   }
 
-  // “更多”菜单里（以及手机悬浮菜单里）显示手柄状态
-  const pop = document.querySelector('#r-pop');
+  // “输入”下拉里（老布局在“更多”里，以及手机悬浮菜单里）显示手柄状态
+  const pop = document.querySelector('#r-in-pop') || document.querySelector('#r-pop');
   if (pop && !document.querySelector('#r-pad')) {
     const el = document.createElement('div');
     el.id = 'r-pad';
