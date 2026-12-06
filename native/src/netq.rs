@@ -398,9 +398,21 @@ impl RateCtl {
             } else {
                 1.08
             };
+            // 快车道：往返很短、一个包没丢、从没出过问题（同城直连、局域网）。这种线路几乎总扛得住十几兆，
+            // 却要从 2.5M 起步、画面不动时还不许加，实测连上后 60 秒帧率上限才从 22 爬到 120（2K 每帧要的码率高），
+            // 一重连又从头来。快车道直接跳到 FAST_START_KBPS、每份报告都加，“没用到不加”的门槛也放到 FAST_FREE_KBPS；
+            // 真冲过了线路容量会丢包，上面的分支照常降下来
+            let fast = self.ceiling >= f64::MAX && loss == 0.0 && rtt > 0.0 && rtt < FAST_RTT;
+            let free = if fast { FAST_FREE_KBPS } else { START_KBPS };
             // 目标已经是实际用到的两倍以上：再加也没人用，先停在这儿，等画面动起来、真用上了再接着加
-            let unused = self.sent > 0.0 && cur > (self.sent * 2.0).max(START_KBPS);
-            if self.clean > 2 && !unused { cur * step } else { cur }
+            let unused = self.sent > 0.0 && cur > (self.sent * 2.0).max(free);
+            if fast && cur < FAST_START_KBPS {
+                FAST_START_KBPS
+            } else if (self.clean > 2 || fast) && !unused {
+                cur * step
+            } else {
+                cur
+            }
         };
         self.cur = next.clamp(floor, max);
         self.cur
@@ -409,6 +421,12 @@ impl RateCtl {
 
 /// 起步码率（kbps）：实际用量再低，目标也允许加到这个数
 pub const START_KBPS: f64 = 2500.0;
+/// 快车道（见 RateCtl::on_report）：往返低于这个（秒）且不丢包
+const FAST_RTT: f64 = 0.04;
+/// 快车道第一份报告就跳到的码率（kbps）：2K 下帧率上限约 54
+const FAST_START_KBPS: f64 = 6000.0;
+/// 快车道里“没用到也允许加到”的码率（kbps）：2K 下帧率上限约 108，画面一动就有足够的码率，不用再等爬升
+const FAST_FREE_KBPS: f64 = 12000.0;
 
 /// 码率太低时降帧率保清晰度：每帧至少分到这么多比特每像素（屏幕内容，经验值）。
 /// 例：1080p、2Mbps → 约 32 帧；1Mbps → 约 16 帧；1440p、2.5Mbps → 约 22 帧。丢包很重时再压到 20 帧以内，给纠错和重传腾出带宽
@@ -426,6 +444,28 @@ pub fn fps_cap(kbps: u32, w: u32, h: u32, want: u32, loss: f64) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fast_lane_ramps_quickly_even_when_idle() {
+        // 同城直连：往返 6 毫秒、不丢包，画面不怎么动（每秒只发 500k）。几秒内就要到 12M 附近，而不是停在 2.5M
+        let mut rc = RateCtl::new(2500.0);
+        rc.set_sent(500.0);
+        rc.on_report(0.0, 0.006, 300.0, 50_000.0);
+        assert_eq!(rc.cur, FAST_START_KBPS);
+        for _ in 0..5 {
+            rc.on_report(0.0, 0.006, 300.0, 50_000.0);
+        }
+        assert!(rc.cur >= 10_000.0 && rc.cur <= FAST_FREE_KBPS * 1.2, "快车道 6 份报告后 {}", rc.cur);
+        // 用户上限低于起步码率时不能超过上限
+        let mut low = RateCtl::new(2000.0);
+        low.on_report(0.0, 0.006, 300.0, 3000.0);
+        assert!(low.cur <= 3000.0);
+        // 往返长（跨省）不走快车道：第一份报告不跳
+        let mut far = RateCtl::new(2500.0);
+        far.set_sent(500.0);
+        far.on_report(0.0, 0.06, 300.0, 50_000.0);
+        assert_eq!(far.cur, 2500.0);
+    }
 
     #[test]
     fn random_loss_does_not_starve_bitrate() {
@@ -490,9 +530,10 @@ mod tests {
     #[test]
     fn queueing_reduces() {
         let mut rc = RateCtl::new(5000.0);
-        rc.on_report(0.0, 0.03, 300.0, 10_000.0);
+        // 第一份是快车道（往返 30 毫秒、不丢包），码率会先往上跳；排队之后要比那时低
+        let before = rc.on_report(0.0, 0.03, 300.0, 10_000.0);
         let r = rc.on_report(0.0, 0.25, 300.0, 10_000.0);
-        assert!(r < 5000.0);
+        assert!(r < before);
     }
 
     #[test]

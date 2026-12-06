@@ -1558,6 +1558,44 @@ const remote = (() => {
   const queue = () => raf || (raf = requestAnimationFrame(flush));
   const locked = () => document.pointerLockElement === video;
 
+  // ---------- 智能鼠标（学的 UU 远程）----------
+  // 游戏模式下远端把指针藏起来了（射击游戏、3D 视角游戏转镜头时）：游戏读的是鼠标的相对位移，
+  // 我们发绝对坐标它要么不认、要么镜头乱转。这时点一下画面就自动锁鼠、改发相对移动（浏览器只允许在点击时锁鼠）；
+  // 指针重新出现（打开菜单、回到桌面）就自动解锁，变回本机画指针。英雄联盟这类一直显示指针的游戏不受影响。
+  // 工具栏“画质”里可以关掉，本机记住
+  const smartMouse = (() => {
+    let armed = false, auto = false, showT = 0, told = false;
+    const on = () => { try { return localStorage.getItem('sd_smart') !== '0'; } catch { return true; } };
+    const enabled = () => on() && !PREVIEW && $('#r-mode').value === 'game' && !matchMedia('(pointer: coarse)').matches;
+    document.addEventListener('pointerlockchange', () => {
+      if (!locked() && auto) { auto = false; clearTimeout(showT); }
+    });
+    return {
+      get auto() { return auto; },
+      // 被控端报指针：hidden=true 藏起来了
+      cursor(hidden) {
+        clearTimeout(showT);
+        if (hidden) { armed = true; return; }
+        armed = false;
+        // 指针出现要稳住 200 毫秒再解锁：有的游戏切换准星时会闪一下
+        if (auto && locked()) showT = setTimeout(() => { if (auto && locked()) document.exitPointerLock(); }, 200);
+      },
+      // 点画面（用户手势里才能锁鼠）
+      down() {
+        if (!armed || auto || locked() || !enabled() || !video.requestPointerLock) return;
+        auto = true;
+        try {
+          const r = video.requestPointerLock();
+          if (r && r.catch) r.catch(() => { auto = false; });
+        } catch { auto = false; return; }
+        try { window.SDT && window.SDT.log('mouse.smart', { lock: 1 }); } catch {}
+        if (!told) { told = true; toast('远端藏起了鼠标指针，已自动锁鼠（指针重新出现会自动解锁，Esc 也能退出）', 4000); }
+      },
+      // 换成办公模式或在设置里关掉：自动锁上的立刻放开
+      off() { armed = false; if (auto && locked()) document.exitPointerLock(); },
+    };
+  })();
+
   // ---------- 鼠标指针：由本机来画 ----------
   // 以前远端的指针是画在视频里传过来的：你一动鼠标，要等这一帧走完 采集 → 编码 → 网络 → 解码 才看到它动，
   // 所以总觉得指针“拖着走”。现在让被控端只把“指针长什么样”发过来，把本机的鼠标指针换成那个形状：
@@ -1567,7 +1605,8 @@ const remote = (() => {
     const shapes = new Map();   // 编号 -> { w, h, hx, hy, sw, img }
     const built = new Map();    // 编号@显示尺寸@屏幕倍率 -> 写好的 cursor 样式
     let cur = null, hidden = false, active = false;
-    const want = () => !PREVIEW && !locked();
+    // 智能鼠标自动锁上的（远端指针本来就藏着）：照样让被控端只报指针形状、不画进画面，指针一出现我们才知道该解锁
+    const want = () => !PREVIEW && (!locked() || smartMouse.auto);
     function ask() { send({ t: 'cur', on: want() }); if (!want()) { active = false; video.style.cursor = ''; } }
     function reset() { shapes.clear(); built.clear(); cur = null; hidden = false; active = false; fallback = false; video.style.cursor = ''; }
     let fallback = false;   // 被控端取不到指针形状（比如停在锁屏界面）：用本机默认箭头
@@ -1605,6 +1644,7 @@ const remote = (() => {
     }
     function on(m) {
       active = true;
+      smartMouse.cursor(!!m.hide && !m.def);
       fallback = !!m.def;
       if (m.def) { hidden = false; tele('log', 'cursor.fallback', {}); return apply(); }
       if (m.hide) { hidden = true; return apply(); }
@@ -1665,9 +1705,33 @@ const remote = (() => {
     document.addEventListener('pointerdown', tryFullscreen, { once: true, capture: true });
   }
 
+  // 鼠标位置用指针事件取：mousemove 的 clientX/Y 是取整后的 CSS 像素，远端 4K、本机屏幕只有 1920 宽时
+  // 远端指针一步跳 2 像素，瞄不细；pointermove 带小数（Mac 客户端的 WebKit 实测给，Chrome 的指针事件也是小数），能落到远端每个像素。
+  // 同一次移动 pointermove 先到，mousemove 随后到：刚处理过 pointermove 的就不再按取整的位置覆盖一遍。
+  // 锁定指针（相对移动）和触屏不走这里，照旧
+  let ptrAt = 0, ptrX = 0, ptrY = 0, subpx = 0, subpxN = 0;
+  // 锁鼠（游戏视角）时移动的倍数：Mac 的鼠标加速和 Windows 游戏里的灵敏度对不上时自己调，本机记住（学的 UU“游戏鼠标速度”）。
+  // 乘出来的零头被控端会攒着（0.12.83 起），调低也不会丢移动
+  let lockSens = (() => { try { const v = parseFloat(localStorage.getItem('sd_rsens')); return v >= 0.1 && v <= 5 ? v : 1; } catch { return 1; } })();
+  video.addEventListener('pointermove', (e) => {
+    if (e.pointerType !== 'mouse' || locked()) return;
+    ptrAt = performance.now(); ptrX = e.clientX; ptrY = e.clientY;
+    if (extPtr && !extPtr.hidden) extPtr.hidden = true;
+    pendAbs = norm(ptrX, ptrY);
+    queue();
+    // 记一次这台设备给不给小数坐标（看前 60 个移动），排查“鼠标不细”时直接查数据
+    if (subpxN < 60) {
+      subpxN++;
+      if (ptrX % 1 || ptrY % 1) subpx++;
+      if (subpxN === 60) try { window.SDT && window.SDT.log('input.subpx', { frac: subpx, of: 60, dpr: devicePixelRatio, vw: video.videoWidth, cw: Math.round(video.getBoundingClientRect().width) }); } catch {}
+    }
+  });
+  // 按下 / 离开事件只有取整的坐标：和刚才指针事件的位置相差不到 1 像素时用指针事件那个，免得点下去比悬停的位置偏一两个远端像素
+  const fine = (e) => (performance.now() - ptrAt < 500 && Math.abs(e.clientX - ptrX) < 1 && Math.abs(e.clientY - ptrY) < 1) ? [ptrX, ptrY] : [e.clientX, e.clientY];
   video.addEventListener('mousemove', (e) => {
     if (extPtr && !extPtr.hidden) extPtr.hidden = true;
-    if (locked()) { pendDx += e.movementX; pendDy += e.movementY; }
+    if (locked()) { pendDx += e.movementX * lockSens; pendDy += e.movementY * lockSens; }
+    else if (performance.now() - ptrAt < 100) return;
     else pendAbs = norm(e.clientX, e.clientY);
     queue();
   });
@@ -1675,7 +1739,7 @@ const remote = (() => {
   // 让远端指针贴到屏幕边（游戏边缘滚动镜头、自动隐藏的任务栏都靠这个）
   video.addEventListener('mouseleave', (e) => {
     if (locked() || !sid) return;
-    const p = norm(e.clientX, e.clientY);
+    const p = norm(...fine(e));
     if (!p) return;
     if (raf) { cancelAnimationFrame(raf); raf = 0; }
     pendAbs = null; pendDx = pendDy = 0;
@@ -1683,11 +1747,12 @@ const remote = (() => {
   });
   video.addEventListener('mousedown', (e) => {
     e.preventDefault();
+    smartMouse.down();
     // 上面这句会让焦点留在原处：焦点要是停在屏幕键盘的输入框（#soft-kb）或工具栏按钮上，点画面也拿不回来，
     // 按键一直进那个框（还会被本机输入法接管、弹出候选框），远端收不到，看着像“键盘锁死了”。点画面就放掉它
     const fa = document.activeElement;
     if (fa && fa !== document.body && fa.blur && !(fa.closest && fa.closest('#term-panel'))) fa.blur();
-    if (!locked()) { const p = norm(e.clientX, e.clientY); if (p) send({ t: 'm', ...p }); }
+    if (!locked()) { const p = norm(...fine(e)); if (p) send({ t: 'm', ...p }); }
     send({ t: 'd', b: e.button });
   });
   window.addEventListener('mouseup', (e) => sid && send({ t: 'u', b: e.button }));
@@ -1864,6 +1929,22 @@ const remote = (() => {
     e.target.blur();
   };
   $('#r-lock').onclick = () => video.requestPointerLock && video.requestPointerLock();
+  {
+    const sm = $('#r-smart'), sv = $('#r-sens'), sl = $('#r-sens-v');
+    if (sm) {
+      sm.checked = (() => { try { return localStorage.getItem('sd_smart') !== '0'; } catch { return true; } })();
+      sm.onchange = () => {
+        try { localStorage.setItem('sd_smart', sm.checked ? '1' : '0'); } catch {}
+        if (!sm.checked) smartMouse.off();
+      };
+    }
+    if (sv) {
+      const show = () => { if (sl) sl.textContent = lockSens.toFixed(2) + '×'; };
+      sv.value = String(lockSens); show();
+      sv.oninput = () => { lockSens = Math.min(5, Math.max(0.1, parseFloat(sv.value) || 1)); show(); };
+      sv.onchange = () => { try { localStorage.setItem('sd_rsens', String(lockSens)); } catch {} };
+    }
+  }
   document.addEventListener('pointerlockchange', () => {
     $('#r-lock').classList.toggle('on', locked());
     video.classList.toggle('nocursor', locked());
@@ -2401,7 +2482,7 @@ const remote = (() => {
     window.dispatchEvent(new KeyboardEvent(down ? 'keydown' : 'keyup', { code, key, altKey: synAlt, ctrlKey: realCtrl, shiftKey: realShift, cancelable: true }));
   };
   // 换模式时 ⌘ / Ctrl 的互换可能跟着变：先把按着的键都松开，免得远端卡住一个修饰键
-  $('#r-mode').addEventListener('change', () => { releaseAll(); window.__sdGkSync(); });
+  $('#r-mode').addEventListener('change', () => { releaseAll(); window.__sdGkSync(); if ($('#r-mode').value !== 'game') smartMouse.off(); });
   // Ctrl+Alt+Shift 三个一起按下：呼出 / 收起标题栏（锁着时唯一的呼出办法；按键照常发给远端，单按这三个修饰键没有作用）。
   // 游戏模式下 Alt 被本机程序接管、页面收到的是转过来的（synAlt），所以 Alt 按没按另记
   window.addEventListener('keydown', (e) => {

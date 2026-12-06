@@ -152,6 +152,8 @@ html.extend #bar, html.extend #bar-handle { display: none !important; }
 .bar .tb-pop.set label span { flex: none; width: 96px; text-align: left; }
 .bar .tb-pop.set select { flex: 1 1 auto; min-width: 0; width: auto; margin: 0; }
 .bar .tb-pop.set input[type=checkbox] { width: auto; margin: 0; }
+.bar .tb-pop.set input[type=range] { flex: 1 1 auto; min-width: 0; width: auto; margin: 0; padding: 0; }
+.bar .tb-pop.set .sens-v { flex: none; width: 42px; text-align: right; font-weight: normal; font-variant-numeric: tabular-nums; }
 .bar .tb-pop.set label button { margin: 0; padding: 2px 10px; font-size: 12px; }
 .bar .tb-pop.set .set-note { font-size: 12px; color: var(--muted); max-width: 250px; white-space: normal; line-height: 1.4; }
 .bar .tb-pop.right { left: auto; right: 0; min-width: 240px; max-width: 320px; }

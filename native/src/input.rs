@@ -177,6 +177,9 @@ fn worker(rx: mpsc::Receiver<Job>, sel: crate::displays::Selection) {
     #[cfg(windows)]
     let mut held: HashSet<String> = HashSet::new();
     let mut buttons: HashSet<u64> = HashSet::new();
+    // 相对移动（锁鼠）没凑满一个像素的零头：攒着下次一起发。以前每次四舍五入，
+    // 控制端灵敏度调低、或慢慢挪时每次只有零点几像素，全被舍掉，视角转不动或一顿一顿
+    let mut rel_rest = (0.0f64, 0.0f64);
     #[cfg(target_os = "macos")]
     let mut clicks = macmouse::Clicks::default();
     let (mut sx, mut sy) = (0.0f64, 0.0f64);
@@ -250,13 +253,18 @@ fn worker(rx: mpsc::Receiver<Job>, sel: crate::displays::Selection) {
                     "r" => {
                         crate::cursor::note_move();
                         if let (Some(dx), Some(dy)) = (num("dx"), num("dy")) {
-                            #[cfg(target_os = "macos")]
-                            {
-                                let (x, y) = macmouse::location();
-                                macmouse::move_to(x + dx.round(), y + dy.round(), &buttons);
+                            let (fx, fy) = (rel_rest.0 + dx.clamp(-10000.0, 10000.0), rel_rest.1 + dy.clamp(-10000.0, 10000.0));
+                            let (dx, dy) = (fx.trunc(), fy.trunc());
+                            rel_rest = (fx - dx, fy - dy);
+                            if dx != 0.0 || dy != 0.0 {
+                                #[cfg(target_os = "macos")]
+                                {
+                                    let (x, y) = macmouse::location();
+                                    macmouse::move_to(x + dx, y + dy, &buttons);
+                                }
+                                #[cfg(not(target_os = "macos"))]
+                                let _ = enigo.move_mouse(dx as i32, dy as i32, Coordinate::Rel);
                             }
-                            #[cfg(not(target_os = "macos"))]
-                            let _ = enigo.move_mouse(dx.round() as i32, dy.round() as i32, Coordinate::Rel);
                         }
                     }
                     t @ ("d" | "u") => {
