@@ -726,7 +726,7 @@ const remote = (() => {
   const ndec = EMBED && EMBED.ndec && window.SDWC && SDWC.canTransform && SDWC.canTransform() ? EMBED.ndec : null;
   if (window.SDWC && SDWC.probe) SDWC.probe().then((v) => { wcOk = v; });
   // 真彩（4:4:4）：本端实测能解哪几种 4:4:4（见 h265wc.js 的 probe444），用户在“画质”里打开（sd_c444=1，本机记住）时请被控端编 4:4:4。
-  // 被控端要有能编 4:4:4 的显卡（目前是 NVIDIA）才会真的启用；码流装在 H.264 外壳里，由 WebCodecs 解。
+  // 被控端要能硬件编 4:4:4（Windows 的 NVIDIA 显卡；Apple 芯片的 Mac，只编 H.265 4:4:4）才会真的启用；码流装在 H.264 外壳里，由 WebCodecs 解。
   // 原生解码（客户端）、页内预览、无线副屏不用；某台设备解出问题时本次打开期间对它不再用（sd_noc444_<设备>）
   let c444Ok = null, c444Want = false, c444Told = false;
   const c444On = () => { try { return localStorage.getItem('sd_c444') === '1'; } catch { return false; } };
@@ -1447,7 +1447,7 @@ const remote = (() => {
       hwDec = s.codec !== 'H264';
       extra = { ...extra, codec: s.codec || 'H265', c444: s.c444 ? 1 : 0, wc: s.native ? 2 : 1, ndMs: s.decMs, keys: s.keys, wcGaps: s.gaps, wcErr: s.errors, wcDrop: s.dropped };
     }
-    // 要了真彩、连上 8 秒还没收到 4:4:4 画面：对方电脑编不了（没有 NVIDIA 显卡、版本太老），提示一次
+    // 要了真彩、连上 8 秒还没收到 4:4:4 画面：对方电脑编不了（没有 NVIDIA 显卡 / 不是 Apple 芯片的 Mac、版本太老），提示一次
     if (c444Want && !c444Told && connectedAt && Date.now() - connectedAt > 8000 && decoded) {
       c444Told = true;
       if (!extra.c444) {

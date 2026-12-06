@@ -1,5 +1,11 @@
 //! macOS 硬件编码流水线：ScreenCaptureKit 输出的 CVPixelBuffer 直接送进 VideoToolbox，全程不拷贝像素。
 //! 低延迟设置：实时模式、低延迟码率控制、禁用 B 帧，Constrained Baseline 与浏览器协商的 42e01f 一致。
+//!
+//! 真彩（4:4:4）：Apple 芯片的硬件 HEVC 编码器有 Main444 档次（苹果没写进头文件，向编码器查询支持的档次才看得到，
+//! 实测 M3 Pro / M4 都有）。坑：开着低延迟码控时，只有送进去的就是 8 位 4:4:4（444v）才真编 4:4:4，
+//! 送 BGRA、420、10 位的 xf44 都会被悄悄编成 4:2:0。所以真彩时采集改要 BGRA（采 420v 色度已经丢了），
+//! 用系统的像素转换在显卡上转成 444v 再编；每个关键帧再核对一次 SPS 里的色度格式，编码器没按 4:4:4 编就如实报。
+//! H.264 的 High 4:4:4 档次编码器也接受，但出来的还是 4:2:0，不能用。
 use super::{Encoded, Pipeline};
 use anyhow::{anyhow, bail, Result};
 use screencapturekit::cm::CMTime as SckTime;
@@ -55,6 +61,17 @@ extern "C" {
     ) -> OSStatus;
     fn VTCompressionSessionCompleteFrames(session: *mut c_void, complete_until: CMTime) -> OSStatus;
     fn VTCompressionSessionInvalidate(session: *mut c_void);
+    fn VTSessionCopySupportedPropertyDictionary(session: *mut c_void, out: *mut CFTypeRef) -> OSStatus;
+    fn VTPixelTransferSessionCreate(allocator: CFTypeRef, out: *mut *mut c_void) -> OSStatus;
+    fn VTPixelTransferSessionTransferImage(session: *mut c_void, src: *mut c_void, dst: *mut c_void) -> OSStatus;
+    fn VTPixelTransferSessionInvalidate(session: *mut c_void);
+    static kVTPropertySupportedValueListKey: CFTypeRef;
+    static kVTCompressionPropertyKey_YCbCrMatrix: CFTypeRef;
+    static kVTCompressionPropertyKey_ColorPrimaries: CFTypeRef;
+    static kVTCompressionPropertyKey_TransferFunction: CFTypeRef;
+    static kVTPixelTransferPropertyKey_DestinationYCbCrMatrix: CFTypeRef;
+    static kVTPixelTransferPropertyKey_DestinationColorPrimaries: CFTypeRef;
+    static kVTPixelTransferPropertyKey_DestinationTransferFunction: CFTypeRef;
 
     static kVTCompressionPropertyKey_RealTime: CFTypeRef;
     static kVTCompressionPropertyKey_ProfileLevel: CFTypeRef;
@@ -118,6 +135,8 @@ extern "C" {
     fn CFDictionaryGetValue(dict: CFTypeRef, key: CFTypeRef) -> CFTypeRef;
     fn CFRetain(cf: CFTypeRef) -> CFTypeRef;
     fn CFRelease(cf: CFTypeRef);
+    fn CFStringCreateWithCString(allocator: CFTypeRef, s: *const std::ffi::c_char, encoding: u32) -> CFTypeRef;
+    fn CFEqual(a: CFTypeRef, b: CFTypeRef) -> u8;
 }
 
 // ---------- CoreFoundation 小工具 ----------
@@ -135,6 +154,11 @@ fn cf_i32(v: i32) -> Cf {
 fn cf_f64(v: f64) -> Cf {
     Cf(unsafe { CFNumberCreate(std::ptr::null(), 6, &v as *const f64 as *const c_void) }) // kCFNumberFloat64Type
 }
+fn cf_str(s: &std::ffi::CStr) -> Cf {
+    Cf(unsafe { CFStringCreateWithCString(std::ptr::null(), s.as_ptr(), 0x0800_0100) }) // kCFStringEncodingUTF8
+}
+/// HEVC 4:4:4 8 位档次的名字（头文件里没有这个常量，值就是这个字符串）
+const MAIN444: &std::ffi::CStr = c"HEVC_Main444_AutoLevel";
 fn cf_dict(keys: &[CFTypeRef], values: &[CFTypeRef]) -> Cf {
     Cf(unsafe {
         CFDictionaryCreate(
@@ -166,6 +190,9 @@ struct Output {
     inflight: Arc<AtomicU32>,
     /// 编出来的是 H.265（参数集要按 HEVC 的取法：VPS/SPS/PPS）
     hevc: bool,
+    /// 要的是 4:4:4：每个关键帧从 SPS 里读实际的色度格式，存 chroma_format_idc + 1（0 = 还没读到）
+    want444: bool,
+    chroma: std::sync::atomic::AtomicU8,
 }
 
 /// 编码会话：采集回调和补发逻辑都会调 encode，用锁串行化
@@ -189,6 +216,9 @@ struct Encoder {
     dead: AtomicBool,
     /// 和 Output 里的是同一个计数
     inflight: Arc<AtomicU32>,
+    /// 真彩：采到的 BGRA 先转成 8 位 4:4:4 再编（见文件头）；转换出过错（只报一次）
+    to444: Option<To444>,
+    to444_err: AtomicBool,
 }
 
 /// 编码器里最多同时压着几帧。编码器跟不上（120 帧、4K、或者别的程序也在用硬件编码器）时，
@@ -199,6 +229,24 @@ unsafe impl Send for Encoder {}
 unsafe impl Sync for Encoder {}
 
 impl Encoder {
+    /// 一幅新采到的画面：真彩时先在显卡上转成 4:4:4
+    fn encode_new(&self, buffer: *mut c_void) {
+        let Some(c) = &self.to444 else {
+            return self.encode(buffer, true);
+        };
+        match c.convert(buffer) {
+            Ok(d) => {
+                self.encode(d, true);
+                unsafe { CFRelease(d as CFTypeRef) };
+            }
+            Err(e) => {
+                if !self.to444_err.swap(true, Ordering::Relaxed) {
+                    log::error!("画面转 4:4:4 失败：{e:#}");
+                }
+            }
+        }
+    }
+
     fn encode(&self, buffer: *mut c_void, keep: bool) {
         let _g = self.lock.lock().unwrap();
         if self.dead.load(Ordering::Relaxed) {
@@ -324,8 +372,18 @@ extern "C" fn on_encoded(refcon: *mut c_void, _src: *mut c_void, status: OSStatu
             for i in 0..count {
                 let (mut p, mut n) = (std::ptr::null(), 0usize);
                 if get_ps(desc, i, &mut p, &mut n, std::ptr::null_mut(), std::ptr::null_mut()) == 0 {
+                    let ps = std::slice::from_raw_parts(p, n);
+                    // 真彩：核对编码器实际用的色度格式（HEVC 的 SPS 是 33 号 NAL）
+                    if out.hevc && out.want444 && n > 2 && (ps[0] >> 1) & 0x3f == 33 {
+                        if let Some(idc) = hevc_sps_chroma(ps) {
+                            let was = out.chroma.swap(idc as u8 + 1, Ordering::Relaxed);
+                            if idc != 3 && was != idc as u8 + 1 {
+                                log::error!("要了 4:4:4，硬件编码器实际编的色度格式是 {idc}（3 才是 4:4:4）");
+                            }
+                        }
+                    }
                     data.extend_from_slice(&[0, 0, 0, 1]);
-                    data.extend_from_slice(std::slice::from_raw_parts(p, n));
+                    data.extend_from_slice(ps);
                 }
             }
         }
@@ -368,7 +426,7 @@ impl SCStreamOutputTrait for Handler {
         }
         // 画面没变化时 ScreenCaptureKit 也可能回调，但不带像素缓冲区
         if let Some(pb) = sample.pixel_buffer() {
-            self.enc.encode(pb.as_ptr(), true);
+            self.enc.encode_new(pb.as_ptr());
         }
     }
 }
@@ -387,6 +445,8 @@ pub struct VtPipeline {
     seen_fresh: u32,
     /// 登记“有一个屏幕采集在跑”：开隐私屏时据此决定要不要等采集重建
     _guard: crate::overlay::StreamGuard,
+    /// 真彩流水线
+    c444: bool,
 }
 
 /// 读屏幕列表。锁屏、合盖或显示器睡眠时系统会说“一块屏幕都没有”：
@@ -411,9 +471,14 @@ fn shareable_content() -> Result<SCShareableContent> {
 }
 
 impl VtPipeline {
-    pub fn new(width: u32, height: u32, fps: u32, kbps: u32, hevc: bool) -> Result<Self> {
-        let out = Arc::into_raw(Arc::new(Output { hevc, ..Default::default() }));
-        let session = match unsafe { create_session(width, height, fps, kbps, hevc, out as *mut c_void) } {
+    /// c444：真彩（HEVC 4:4:4，要先用 c444_caps 确认这台 Mac 支持）
+    pub fn new(width: u32, height: u32, fps: u32, kbps: u32, hevc: bool, c444: bool) -> Result<Self> {
+        if c444 && !hevc {
+            bail!("Mac 上的真彩只能用 H.265 编");
+        }
+        let to444 = if c444 { Some(To444::new(width, height)?) } else { None };
+        let out = Arc::into_raw(Arc::new(Output { hevc, want444: c444, ..Default::default() }));
+        let session = match unsafe { create_session(width, height, fps, kbps, hevc, c444, out as *mut c_void) } {
             Ok(s) => s,
             Err(e) => {
                 unsafe { drop(Arc::from_raw(out)) };
@@ -434,6 +499,8 @@ impl VtPipeline {
             held: AtomicBool::new(false),
             dead: AtomicBool::new(false),
             inflight: unsafe { (*out).inflight.clone() },
+            to444,
+            to444_err: AtomicBool::new(false),
         });
 
         let synth_stop = Arc::new(AtomicBool::new(false));
@@ -463,10 +530,13 @@ impl VtPipeline {
                 log::warn!("隐私屏：要排除的遮罩窗口 {exclude_ids:?} 只找到 {} 个", excluded.len());
             }
             let filter = SCContentFilter::create().with_display(display).with_excluding_windows(&excluded).build()?;
+            // 真彩：要 BGRA（420v 色度在采集时就丢了），sRGB 色彩空间，再自己转 4:4:4
             let config = SCStreamConfiguration::new()
                 .with_width(width)
                 .with_height(height)
-                .with_pixel_format(PixelFormat::YCbCr_420v)
+                .with_pixel_format(if c444 { PixelFormat::BGRA } else { PixelFormat::YCbCr_420v });
+            let config = if c444 { config.with_color_space_name("kCGColorSpaceSRGB").map_err(|e| anyhow!("设色彩空间失败：{e:?}"))? } else { config };
+            let config = config
                 .with_minimum_frame_interval(&SckTime::new(1, fps.max(1) as i32))
                 // 控制端自己画指针时，画面里就不带指针了（见 cursor.rs）
                 .with_shows_cursor(crate::cursor::need_baked())
@@ -491,10 +561,10 @@ impl VtPipeline {
                 return Err(e);
             }
         };
-        log::info!("VideoToolbox 硬件编码：{} {width}x{height} @{fps}fps {kbps}kbps", if hevc { "H.265" } else { "H.264" });
+        log::info!("VideoToolbox 硬件编码：{}{} {width}x{height} @{fps}fps {kbps}kbps", if hevc { "H.265" } else { "H.264" }, if c444 { " 4:4:4 真彩" } else { "" });
         // -d 不让显示器睡，-w 跟着本进程走：本进程意外退出时它也自己结束
         let awake = std::process::Command::new("/usr/bin/caffeinate").args(["-d", "-w", &std::process::id().to_string()]).spawn().ok();
-        Ok(Self { stream, synth_stop, enc, out, size: (width, height), awake, refine_left: 20, seen_fresh: 0, _guard: crate::overlay::StreamGuard::new() })
+        Ok(Self { stream, synth_stop, enc, out, size: (width, height), awake, refine_left: 20, seen_fresh: 0, _guard: crate::overlay::StreamGuard::new(), c444 })
     }
 }
 
@@ -502,7 +572,7 @@ impl VtPipeline {
 pub fn hevc_available() -> bool {
     static OK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *OK.get_or_init(|| unsafe {
-        match create_session(1280, 720, 30, 2000, true, std::ptr::null_mut()) {
+        match create_session(1280, 720, 30, 2000, true, false, std::ptr::null_mut()) {
             Ok(s) => {
                 VTCompressionSessionInvalidate(s);
                 CFRelease(s as CFTypeRef);
@@ -516,7 +586,171 @@ pub fn hevc_available() -> bool {
     })
 }
 
-unsafe fn create_session(width: u32, height: u32, fps: u32, kbps: u32, hevc: bool, refcon: *mut c_void) -> Result<*mut c_void> {
+/// 这台 Mac 能不能编真彩：(H.264 4:4:4, H.265 4:4:4)，不能时是原因。看硬件 HEVC 编码器报的档次列表里有没有 Main444
+/// （H.264 一律不能：High 4:4:4 档次编码器接受，出来的却是 4:2:0）。结果缓存
+pub fn c444_caps() -> std::result::Result<(bool, bool), String> {
+    static C: std::sync::OnceLock<std::result::Result<(bool, bool), String>> = std::sync::OnceLock::new();
+    C.get_or_init(|| unsafe {
+        let s = match create_session(1280, 720, 30, 2000, true, false, std::ptr::null_mut()) {
+            Ok(s) => s,
+            Err(e) => return Err(format!("对方的 Mac 不能硬件编 H.265，用不了真彩（{e:#}）")),
+        };
+        let mut d: CFTypeRef = std::ptr::null();
+        let mut ok = false;
+        if VTSessionCopySupportedPropertyDictionary(s, &mut d) == 0 && !d.is_null() {
+            let p = CFDictionaryGetValue(d, kVTCompressionPropertyKey_ProfileLevel);
+            let list = if p.is_null() { std::ptr::null() } else { CFDictionaryGetValue(p, kVTPropertySupportedValueListKey) };
+            if !list.is_null() {
+                let want = cf_str(MAIN444);
+                ok = (0..CFArrayGetCount(list)).any(|i| CFEqual(CFArrayGetValueAtIndex(list, i), want.0) != 0);
+            }
+            CFRelease(d);
+        }
+        VTCompressionSessionInvalidate(s);
+        CFRelease(s as CFTypeRef);
+        if ok {
+            log::info!("真彩：硬件 HEVC 编码器支持 Main444（4:4:4）");
+            Ok((false, true))
+        } else {
+            log::info!("真彩：硬件 HEVC 编码器没有 Main444 档次");
+            Err("对方 Mac 的硬件编码器编不了 4:4:4（需要 Apple 芯片的 Mac）".into())
+        }
+    })
+    .clone()
+}
+
+/// 真彩用的像素转换：BGRA（sRGB）→ 8 位 4:4:4 YCbCr（BT.709 有限范围），在显卡上做，4K 一帧约 3.5 毫秒
+struct To444 {
+    session: *mut c_void,
+    pool: *mut c_void,
+}
+unsafe impl Send for To444 {}
+unsafe impl Sync for To444 {}
+
+impl To444 {
+    fn new(w: u32, h: u32) -> Result<Self> {
+        unsafe {
+            let mut session = std::ptr::null_mut();
+            let st = VTPixelTransferSessionCreate(std::ptr::null(), &mut session);
+            if st != 0 || session.is_null() {
+                bail!("建像素转换会话失败：{st}");
+            }
+            VTSessionSetProperty(session, kVTPixelTransferPropertyKey_DestinationYCbCrMatrix, kCVImageBufferYCbCrMatrix_ITU_R_709_2);
+            VTSessionSetProperty(session, kVTPixelTransferPropertyKey_DestinationColorPrimaries, kCVImageBufferColorPrimaries_ITU_R_709_2);
+            VTSessionSetProperty(session, kVTPixelTransferPropertyKey_DestinationTransferFunction, kCVImageBufferTransferFunction_ITU_R_709_2);
+            let (fmt, wv, hv) = (cf_i32(i32::from_be_bytes(*b"444v")), cf_i32(w as i32), cf_i32(h as i32));
+            let empty = cf_dict(&[], &[]);
+            let attrs = cf_dict(
+                &[kCVPixelBufferPixelFormatTypeKey, kCVPixelBufferWidthKey, kCVPixelBufferHeightKey, kCVPixelBufferIOSurfacePropertiesKey],
+                &[fmt.0, wv.0, hv.0, empty.0],
+            );
+            let mut pool = std::ptr::null_mut();
+            let st = CVPixelBufferPoolCreate(std::ptr::null(), std::ptr::null(), attrs.0, &mut pool);
+            if st != 0 || pool.is_null() {
+                VTPixelTransferSessionInvalidate(session);
+                CFRelease(session as CFTypeRef);
+                bail!("建 4:4:4 像素缓冲池失败：{st}");
+            }
+            Ok(Self { session, pool })
+        }
+    }
+
+    /// 返回一个新的 4:4:4 缓冲区（调用方负责 CFRelease）
+    fn convert(&self, src: *mut c_void) -> Result<*mut c_void> {
+        unsafe {
+            let mut dst = std::ptr::null_mut();
+            let st = CVPixelBufferPoolCreatePixelBuffer(std::ptr::null(), self.pool, &mut dst);
+            if st != 0 || dst.is_null() {
+                bail!("从缓冲池取缓冲区失败：{st}");
+            }
+            let st = VTPixelTransferSessionTransferImage(self.session, src, dst);
+            if st != 0 {
+                CFRelease(dst as CFTypeRef);
+                bail!("像素转换失败：{st}");
+            }
+            // 色彩标注随缓冲区进编码器、写进码流（解码端据此换回 RGB）
+            CVBufferSetAttachment(dst, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2, 1);
+            CVBufferSetAttachment(dst, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2, 1);
+            CVBufferSetAttachment(dst, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2, 1);
+            Ok(dst)
+        }
+    }
+}
+
+impl Drop for To444 {
+    fn drop(&mut self) {
+        unsafe {
+            VTPixelTransferSessionInvalidate(self.session);
+            CFRelease(self.session as CFTypeRef);
+            CFRelease(self.pool as CFTypeRef);
+        }
+    }
+}
+
+/// 从 HEVC 的 SPS（带两字节 NAL 头）读 chroma_format_idc：0 黑白、1 是 4:2:0、2 是 4:2:2、3 是 4:4:4
+fn hevc_sps_chroma(sps: &[u8]) -> Option<u32> {
+    // 去掉防竞争字节（00 00 03 里的 03）
+    let mut rb = Vec::with_capacity(sps.len());
+    let mut zeros = 0;
+    for &b in sps.iter().skip(2) {
+        if zeros >= 2 && b == 3 {
+            zeros = 0;
+            continue;
+        }
+        zeros = if b == 0 { zeros + 1 } else { 0 };
+        rb.push(b);
+    }
+    let mut pos = 0usize;
+    let mut read = |n: usize| -> Option<u32> {
+        let mut v = 0u32;
+        for _ in 0..n {
+            let byte = *rb.get(pos / 8)?;
+            v = (v << 1) | ((byte >> (7 - pos % 8)) & 1) as u32;
+            pos += 1;
+        }
+        Some(v)
+    };
+    read(4)?; // sps_video_parameter_set_id
+    let max_sub = read(3)? as usize;
+    read(1)?; // temporal_id_nesting
+    // profile_tier_level：通用部分 88 位 + level 8 位
+    for _ in 0..12 {
+        read(8)?;
+    }
+    let mut sub = Vec::new();
+    for _ in 0..max_sub {
+        sub.push((read(1)?, read(1)?));
+    }
+    if max_sub > 0 {
+        for _ in max_sub..8 {
+            read(2)?;
+        }
+    }
+    for (p, l) in sub {
+        if p == 1 {
+            for _ in 0..11 {
+                read(8)?;
+            }
+        }
+        if l == 1 {
+            read(8)?;
+        }
+    }
+    let mut ue = || -> Option<u32> {
+        let mut lz = 0;
+        while read(1)? == 0 {
+            lz += 1;
+            if lz > 31 {
+                return None;
+            }
+        }
+        Some((1u32 << lz) - 1 + read(lz)?)
+    };
+    ue()?; // sps_seq_parameter_set_id
+    ue()
+}
+
+unsafe fn create_session(width: u32, height: u32, fps: u32, kbps: u32, hevc: bool, c444: bool, refcon: *mut c_void) -> Result<*mut c_void> {
     // 低延迟码率控制（macOS 11.3+）：硬件编码器按实时通话的方式出帧
     let spec = cf_dict(&[kVTVideoEncoderSpecification_EnableLowLatencyRateControl], &[kCFBooleanTrue]);
     let mut session: *mut c_void = std::ptr::null_mut();
@@ -542,8 +776,23 @@ unsafe fn create_session(width: u32, height: u32, fps: u32, kbps: u32, hevc: boo
         }
     };
     set(kVTCompressionPropertyKey_RealTime, kCFBooleanTrue, "RealTime");
-    let profile = if hevc { kVTProfileLevel_HEVC_Main_AutoLevel } else { kVTProfileLevel_H264_ConstrainedBaseline_AutoLevel };
-    set(kVTCompressionPropertyKey_ProfileLevel, profile, "ProfileLevel");
+    if c444 {
+        // 真彩：这个档次设不上就是不支持，不能悄悄编成 4:2:0
+        let p = cf_str(MAIN444);
+        let st = VTSessionSetProperty(session, kVTCompressionPropertyKey_ProfileLevel, p.0);
+        if st != 0 {
+            VTCompressionSessionInvalidate(session);
+            CFRelease(session as CFTypeRef);
+            bail!("硬件编码器不接受 4:4:4 档次：{st}");
+        }
+        // 色彩标注写进码流（VUI）：不写的话解码端只能猜矩阵，颜色会偏
+        set(kVTCompressionPropertyKey_YCbCrMatrix, kCVImageBufferYCbCrMatrix_ITU_R_709_2, "YCbCrMatrix");
+        set(kVTCompressionPropertyKey_ColorPrimaries, kCVImageBufferColorPrimaries_ITU_R_709_2, "ColorPrimaries");
+        set(kVTCompressionPropertyKey_TransferFunction, kCVImageBufferTransferFunction_ITU_R_709_2, "TransferFunction");
+    } else {
+        let profile = if hevc { kVTProfileLevel_HEVC_Main_AutoLevel } else { kVTProfileLevel_H264_ConstrainedBaseline_AutoLevel };
+        set(kVTCompressionPropertyKey_ProfileLevel, profile, "ProfileLevel");
+    }
     set(kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse, "AllowFrameReordering");
     let bps = cf_i32((kbps as i32).saturating_mul(1000));
     set(kVTCompressionPropertyKey_AverageBitRate, bps.0, "AverageBitRate");
@@ -647,6 +896,10 @@ impl Pipeline for VtPipeline {
     fn set_max_fps(&mut self, fps: u32) {
         self.enc.min_gap_us.store(if fps == 0 { 0 } else { 1_000_000 / fps as u64 }, Ordering::Relaxed);
     }
+    fn chroma444(&self) -> bool {
+        // 还没读到 SPS 时按要的算；读到了以实际为准
+        self.c444 && matches!(unsafe { &*self.out }.chroma.load(Ordering::Relaxed), 0 | 4)
+    }
 }
 
 impl Drop for VtPipeline {
@@ -684,7 +937,21 @@ extern "C" {
     fn CVPixelBufferUnlockBaseAddress(pb: *mut c_void, flags: u64) -> i32;
     fn CVPixelBufferGetBaseAddressOfPlane(pb: *mut c_void, plane: usize) -> *mut u8;
     fn CVPixelBufferGetBytesPerRowOfPlane(pb: *mut c_void, plane: usize) -> usize;
+    fn CVPixelBufferGetBaseAddress(pb: *mut c_void) -> *mut u8;
+    fn CVPixelBufferGetBytesPerRow(pb: *mut c_void) -> usize;
+    fn CVPixelBufferPoolCreate(a: CFTypeRef, pool_attrs: CFTypeRef, pb_attrs: CFTypeRef, out: *mut *mut c_void) -> i32;
+    fn CVPixelBufferPoolCreatePixelBuffer(a: CFTypeRef, pool: *mut c_void, out: *mut *mut c_void) -> i32;
+    fn CVBufferSetAttachment(buf: *mut c_void, key: CFTypeRef, value: CFTypeRef, mode: u32);
     static kCVPixelBufferIOSurfacePropertiesKey: CFTypeRef;
+    static kCVPixelBufferPixelFormatTypeKey: CFTypeRef;
+    static kCVPixelBufferWidthKey: CFTypeRef;
+    static kCVPixelBufferHeightKey: CFTypeRef;
+    static kCVImageBufferYCbCrMatrixKey: CFTypeRef;
+    static kCVImageBufferColorPrimariesKey: CFTypeRef;
+    static kCVImageBufferTransferFunctionKey: CFTypeRef;
+    static kCVImageBufferYCbCrMatrix_ITU_R_709_2: CFTypeRef;
+    static kCVImageBufferColorPrimaries_ITU_R_709_2: CFTypeRef;
+    static kCVImageBufferTransferFunction_ITU_R_709_2: CFTypeRef;
 }
 
 /// 调试用合成画面：静态的“文字”底纹 + 一块每帧都变的细节区 + 横着移动的色块。按设定帧率送进编码器，模拟一直在动的桌面
@@ -697,6 +964,35 @@ fn synth_motion(enc: Arc<Encoder>, w: u32, h: u32, fps: u32, stop: Arc<AtomicBoo
     let attrs = cf_dict(&[unsafe { kCVPixelBufferIOSurfacePropertiesKey }], &[empty.0]);
     while !stop.load(Ordering::Relaxed) {
         let started = Instant::now();
+        // 真彩：合成 BGRA 画面（上半是 1 像素宽的红蓝竖条，4:2:0 会把它们混成紫色），走和真实采集一样的转换
+        if enc.to444.is_some() {
+            unsafe {
+                let mut pb: *mut c_void = std::ptr::null_mut();
+                if CVPixelBufferCreate(std::ptr::null(), w, h, u32::from_be_bytes(*b"BGRA"), attrs.0, &mut pb) != 0 || pb.is_null() {
+                    return;
+                }
+                CVPixelBufferLockBaseAddress(pb, 0);
+                let (base, bpr) = (CVPixelBufferGetBaseAddress(pb), CVPixelBufferGetBytesPerRow(pb));
+                for r in 0..h {
+                    let row = std::slice::from_raw_parts_mut(base.add(r * bpr), w * 4);
+                    for (x, p) in row.chunks_exact_mut(4).enumerate() {
+                        let c: [u8; 4] = if r < h / 2 {
+                            if x % 2 == 0 { [0, 0, 255, 255] } else { [255, 0, 0, 255] }
+                        } else if ((x + t * 8) / 64 + r / 64) % 2 == 0 { [230, 230, 230, 255] } else { [30, 30, 30, 255] };
+                        p.copy_from_slice(&c);
+                    }
+                }
+                CVPixelBufferUnlockBaseAddress(pb, 0);
+                enc.encode_new(pb);
+                CFRelease(pb as CFTypeRef);
+            }
+            t += 1;
+            let gap = Duration::from_micros(1_000_000 / fps.max(1) as u64);
+            if let Some(rest) = gap.checked_sub(started.elapsed()) {
+                std::thread::sleep(rest);
+            }
+            continue;
+        }
         unsafe {
             let mut pb: *mut c_void = std::ptr::null_mut();
             if CVPixelBufferCreate(std::ptr::null(), w, h, u32::from_be_bytes(*b"420v"), attrs.0, &mut pb) != 0 || pb.is_null() {
@@ -732,7 +1028,7 @@ fn synth_motion(enc: Arc<Encoder>, w: u32, h: u32, fps: u32, stop: Arc<AtomicBoo
                 std::ptr::write_bytes(c.add(r * cs), 128, w);
             }
             CVPixelBufferUnlockBaseAddress(pb, 0);
-            enc.encode(pb, true);
+            enc.encode_new(pb);
             CFRelease(pb as CFTypeRef);
         }
         t += 1;

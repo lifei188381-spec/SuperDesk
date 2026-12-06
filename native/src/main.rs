@@ -330,6 +330,46 @@ fn main() -> anyhow::Result<()> {
         }
         return Ok(());
     }
+    // 自检：--c444-test [秒数] [输出文件] [画面高度上限] —— 不开会话，按真彩方式（H.265 4:4:4）建视频流水线编几秒，
+    // 码流（Annex-B）写进文件，报告本机支不支持、实际是不是 4:4:4、帧数和码率。设 SUPERDESK_TEST_MOTION=1 用合成画面（不要录屏权限）
+    #[cfg(not(all(windows, feature = "win7")))]
+    if has("--c444-test") {
+        let after = |n: usize| args.iter().position(|a| a == "--c444-test").and_then(|i| args.get(i + n)).cloned().unwrap_or_default();
+        let secs: u64 = after(1).parse().unwrap_or(5);
+        let path = if after(2).is_empty() { "c444-test.h265".to_string() } else { after(2) };
+        let max_h: u32 = after(3).parse().unwrap_or(0);
+        match video::c444_caps() {
+            Ok((h264, h265)) => println!("本机能编真彩：H.264 4:4:4 {h264} / H.265 4:4:4 {h265}"),
+            Err(why) => {
+                println!("本机不能编真彩：{why}");
+                return Ok(());
+            }
+        }
+        let mut pipe = match video::open(max_h, 60, 20000, video::Codec::H265, true) {
+            Ok(p) => p,
+            Err(e) => {
+                println!("建真彩流水线失败：{e:#}");
+                return Ok(());
+            }
+        };
+        let (w, h) = pipe.size();
+        let (t0, mut frames, mut keys, mut bytes, mut out) = (std::time::Instant::now(), 0u32, 0u32, 0usize, Vec::new());
+        while t0.elapsed() < std::time::Duration::from_secs(secs) {
+            if let Some(e) = pipe.next(std::time::Duration::from_millis(50)) {
+                frames += 1;
+                keys += e.key as u32;
+                bytes += e.data.len();
+                out.extend_from_slice(&e.data);
+            }
+        }
+        std::fs::write(&path, &out)?;
+        println!(
+            "{w}x{h}：{secs} 秒出了 {frames} 帧（关键帧 {keys}），平均 {} kbps；流水线报告是不是 4:4:4：{}；码流已写到 {path}",
+            bytes as u64 * 8 / 1000 / secs.max(1),
+            pipe.chroma444()
+        );
+        return Ok(());
+    }
     // 自检：--cursor-test —— 取一次系统当前的鼠标指针，打印尺寸、热点，并用字符画出它的轮廓
     #[cfg(target_os = "macos")]
     if has("--cursor-test") {

@@ -340,7 +340,7 @@ async fn run_inner(
     let wrap = !hevc && opts["h265wc"] == true && opts["noVideo"] != true && tokio::task::spawn_blocking(video::hevc_available).await.unwrap_or(false);
     let mut video_codec = if hevc || wrap { video::Codec::H265 } else { video::Codec::H264 };
     // 真彩（4:4:4）：控制端打开了“真彩”、并实测过自己能用 WebCodecs 解哪几种 4:4:4（opts.c444 = {h265, h264}），
-    // 本机显卡又能编（目前是 NVIDIA）时启用。码流一律装进 H.264 外壳（浏览器的 WebRTC 解码器都只出 4:2:0），
+    // 本机又能硬件编（Windows 的 NVIDIA 显卡；Apple 芯片的 Mac 只编 H.265 4:4:4）时启用。码流一律装进 H.264 外壳（浏览器的 WebRTC 解码器都只出 4:2:0），
     // 里面优先放 H.265 4:4:4（控制端能硬解），否则 H.264 4:4:4（Chromium 软解，也保留全部色度）
     let c444_want = opts["c444"].is_object() && opts["noVideo"] != true;
     // 本机能不能编真彩每次都查（结果缓存）：控制端没开真彩时也告诉它，开关能提前置灰并说明原因
@@ -363,7 +363,7 @@ async fn run_inner(
         (Err(why), _) => why.clone(),
         (Ok(_), Some(_)) => String::new(),
         (Ok((h264, h265)), None) if c444_want => format!(
-            "对方显卡只能编{}的 4:4:4，本机浏览器解不了",
+            "对方电脑只能编{}的 4:4:4，本机浏览器解不了",
             match (h264, h265) { (true, true) => "H.264 / H.265", (true, false) => "H.264", _ => "H.265" }
         ),
         (Ok(_), None) => String::new(),

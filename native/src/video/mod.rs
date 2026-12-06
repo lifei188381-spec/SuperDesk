@@ -77,7 +77,8 @@ pub trait Pipeline {
     }
 }
 
-/// 本机能编哪几种 4:4:4 真彩：(H.264, H.265)，至少一种能；不能时是原因（给控制端显示）。目前只有 Windows 上的 NVIDIA 显卡
+/// 本机能编哪几种 4:4:4 真彩：(H.264, H.265)，至少一种能；不能时是原因（给控制端显示）。
+/// Windows 上靠 NVIDIA 显卡（H.264 / H.265 4:4:4），Mac 上靠 Apple 芯片的硬件编码器（只有 H.265 4:4:4）
 pub fn c444_caps() -> Result<(bool, bool), String> {
     #[cfg(all(windows, not(feature = "win7")))]
     return match win_mf::win_nv::caps()? {
@@ -86,8 +87,10 @@ pub fn c444_caps() -> Result<(bool, bool), String> {
     };
     #[cfg(all(windows, feature = "win7"))]
     return Err("对方是 Windows 7 版被控端，不支持真彩".into());
+    #[cfg(target_os = "macos")]
+    return mac_vt::c444_caps();
     #[allow(unreachable_code)]
-    Err("真彩目前只支持装了 NVIDIA 显卡的 Windows 被控端".into())
+    Err("这个系统的被控端暂不支持真彩".into())
 }
 
 /// 软件编码时的分辨率上限：再高 OpenH264 跟不上
@@ -113,7 +116,7 @@ pub fn open(max_height: u32, fps: u32, kbps: u32, codec: Codec, c444: bool) -> a
         #[cfg(target_os = "macos")]
         {
             let (w, h) = capture::target_size(native, max_height);
-            return Ok(Box::new(mac_vt::VtPipeline::new(w, h, fps, kbps, true)?));
+            return Ok(Box::new(mac_vt::VtPipeline::new(w, h, fps, kbps, true, c444)?));
         }
         #[cfg(all(windows, not(feature = "win7")))]
         {
@@ -128,7 +131,7 @@ pub fn open(max_height: u32, fps: u32, kbps: u32, codec: Codec, c444: bool) -> a
     #[cfg(target_os = "macos")]
     {
         let (w, h) = capture::target_size(native, max_height);
-        match mac_vt::VtPipeline::new(w, h, fps, kbps, false) {
+        match mac_vt::VtPipeline::new(w, h, fps, kbps, false, false) {
             Ok(p) => return Ok(Box::new(p)),
             Err(e) => log::warn!("硬件编码不可用，退回软件编码：{e:#}"),
         }
