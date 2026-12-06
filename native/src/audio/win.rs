@@ -1,4 +1,5 @@
-//! Windows：系统声音用 WASAPI 环回（loopback）采默认输出设备里放的声音，播放用 WASAPI 共享模式写默认输出设备。
+//! Windows：系统声音用 WASAPI 环回（loopback）采默认输出设备里放的声音；控制端麦克风的声音用 WASAPI 共享模式播放，
+//! 装了虚拟声卡（VB-CABLE）时放进它，好让游戏当麦克风收到（见 mic_client），没装就写默认输出设备。
 //! 都是 Vista / Windows 7 就有的接口（只用到 ole32 的 COM 和 mmdevapi 的设备接口），Windows 7 兼容版也能用
 use super::{Resampler, Ring};
 use anyhow::{anyhow, Result};
@@ -43,6 +44,51 @@ unsafe fn default_client() -> Result<IAudioClient> {
     let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
     let dev = en.GetDefaultAudioEndpoint(eRender, eConsole).map_err(|e| anyhow!("没有默认的声音输出设备：{e}"))?;
     Ok(dev.Activate::<IAudioClient>(CLSCTX_ALL, None)?)
+}
+
+/// 控制端麦克风的声音往哪放：装了虚拟声卡（VB-CABLE）就放进它的“CABLE Input”，
+/// 游戏 / 语音软件把麦克风选成“CABLE Output”就能收到；没装就照旧放到默认输出设备（扬声器）。
+/// 放进虚拟声卡还有个好处：系统声音是从默认输出设备环回采的，麦克风不走那里，控制端就听不到自己的回声。
+/// SUPERDESK_MIC_DEVICE=<名字里的一段> 可以指定别的输出设备（比如别家的虚拟声卡）
+unsafe fn mic_client() -> Result<IAudioClient> {
+    let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+    let want: Vec<String> = match std::env::var("SUPERDESK_MIC_DEVICE") {
+        Ok(v) if !v.trim().is_empty() => vec![v.trim().to_lowercase()],
+        _ => vec!["cable input".into(), "vb-audio virtual cable".into()],
+    };
+    if let Ok(list) = en.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) {
+        for i in 0..list.GetCount().unwrap_or(0) {
+            let Ok(dev) = list.Item(i) else { continue };
+            let name = device_name(&dev).unwrap_or_default();
+            if want.iter().any(|w| name.to_lowercase().contains(w.as_str())) {
+                match dev.Activate::<IAudioClient>(CLSCTX_ALL, None) {
+                    Ok(c) => {
+                        log::info!("麦克风声音放进虚拟声卡“{name}”：游戏 / 语音软件里把麦克风选成对应的输出端（VB-CABLE 是“CABLE Output”）");
+                        return Ok(c);
+                    }
+                    Err(e) => log::warn!("打开虚拟声卡“{name}”失败，改用默认输出设备：{e}"),
+                }
+            }
+        }
+    }
+    default_client()
+}
+
+/// 设备的友好名称（声音设置里显示的那个）
+unsafe fn device_name(dev: &IMMDevice) -> Option<String> {
+    use windows::Win32::Foundation::PROPERTYKEY;
+    use windows::Win32::System::Com::StructuredStorage::{PropVariantClear, PropVariantToStringAlloc};
+    // PKEY_Device_FriendlyName
+    const NAME: PROPERTYKEY = PROPERTYKEY { fmtid: windows::core::GUID::from_u128(0xa45c254e_df1c_4efd_8020_67d146a850e0), pid: 14 };
+    let store = dev.OpenPropertyStore(STGM_READ).ok()?;
+    let mut v = store.GetValue(&NAME).ok()?;
+    let s = PropVariantToStringAlloc(&v).ok().map(|p| {
+        let r = p.to_string().unwrap_or_default();
+        CoTaskMemFree(Some(p.0 as *const _));
+        r
+    });
+    let _ = PropVariantClear(&mut v);
+    s
 }
 
 /// 在独立线程里跑一个 WASAPI 流；线程起来、设备打开成功后才返回
@@ -198,7 +244,7 @@ pub fn open_player() -> Result<(Handle, Arc<Ring>)> {
 
 unsafe fn render_loop(ready: &dyn Fn(Result<()>), stop: &AtomicBool, ring_tx: Sender<Arc<Ring>>) -> Result<()> {
     let opened = (|| -> Result<(IAudioClient, IAudioRenderClient, Fmt, u32)> {
-        let client = default_client()?;
+        let client = mic_client()?;
         let (p, fmt) = mix_format(&client)?;
         // 共享模式、100 毫秒的设备缓冲，我们每 5 毫秒补一次
         let r = client.Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 1_000_000, 0, p, None);

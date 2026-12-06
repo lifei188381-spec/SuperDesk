@@ -917,7 +917,11 @@ pub fn apply_for(key: &str, want: &Want) -> Result<Option<(u32, u32)>, String> {
             mac::set_extra(Vec::new());
             // 控制端在虚拟屏标签上选的分辨率：限在能建的范围里，取偶数
             let (w, h) = ((*w).clamp(640, fit::MAX_LONG) & !1, (*h).clamp(480, fit::MAX_LONG) & !1);
-            set_size_for(&mut st, key, Target { w, h, hidpi: false, scale: 0 }, true, None).map(Some)
+            // Windows 把缩放固定在 100%：不管的话系统按虚拟屏尺寸自动推荐（2560×1440 是 125%），
+            // 实测 125% 时远端点不准、1920×1080（100%）正常，根因还在查（见 displays::check_landing）。
+            // 手动选分辨率本来就是想要更多像素，100% 也最合这个意思；会话结束时缩放随虚拟屏一起还原
+            let t = Target { w, h, hidpi: cfg!(windows) && backend::hidpi_ok(), scale: if cfg!(windows) { 100 } else { 0 } };
+            set_size_for(&mut st, key, t, true, None).map(Some)
         }
         Want::Fit(req) => {
             // 手机的虚拟屏 / 无线副屏：各档尺寸一起登记进模式表，之后换档不重建屏；别的情况清掉，免得混进上一台设备的档位

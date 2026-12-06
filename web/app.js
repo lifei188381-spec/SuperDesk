@@ -855,13 +855,16 @@ const remote = (() => {
     document.addEventListener('dblclick', () => parent.postMessage({ sd: 'popout' }, '*'));
   }
 
-  // Mac 控 Windows / Linux（或反过来）时，默认把 ⌘ 和 Ctrl 互换，常用快捷键就能顺手用
+  // ⌘ 和 Ctrl 互换：默认不换，按键原样发过去（以前 Mac 控 Windows 默认互换，Ctrl+字母到远端成了 Win+字母，
+  // 游戏组合键全不灵，还会弹 Windows 搜索）。觉得 ⌘C / ⌘V 不顺手的人在工具栏手动打开，本机记住，之后跨系统连接都照此
   let swapMeta = false;
+  const swapWanted = () => { try { return localStorage.getItem('sd_swap') === '1'; } catch { return false; } };
   const setSwap = (on) => {
     swapMeta = on;
     $('#r-swap').classList.toggle('on', on);
   };
-  const mapKey = (k) => (swapMeta && SWAP[k]) || k;
+  // 游戏模式不互换：游戏要的是真的 Ctrl（LOL 的 Ctrl+Q/W/E/R 升级技能），换成 Win 键会弹出 Windows 搜索 / 开始菜单
+  const mapKey = (k) => (swapMeta && $('#r-mode').value !== 'game' && SWAP[k]) || k;
 
   function begin(newSid, device) {
     kicked = false;
@@ -874,7 +877,7 @@ const remote = (() => {
     delete $('#r-display').dataset.cur;
     delete $('#r-display').dataset.n;
     thumbTick = 0;
-    setSwap(isMacLocal !== (device.platform === 'darwin'));
+    setSwap(isMacLocal !== (device.platform === 'darwin') && swapWanted());
     setMsg('正在连接…');
     bar.classList.remove('hide');
     show('remote');
@@ -1689,10 +1692,22 @@ const remote = (() => {
   });
   window.addEventListener('mouseup', (e) => sid && send({ t: 'u', b: e.button }));
   video.addEventListener('contextmenu', (e) => e.preventDefault());
+  // 滚轮：被控端按约 40 像素一格换算、零头攒着。Mac 会把慢慢拨的一格滚轮换算成很小的像素量（常常只有 4 像素左右），
+  // 以前要拨十来格远端才动一格，看着像“滚不动”（游戏里缩放镜头尤其明显）。
+  // 隔了一阵（80 毫秒以上）才来的一下当作新的一格，至少给足一整格；触控板连续滑动的后续事件间隔很短，照原样累积
+  let wheelAt = 0;
   video.addEventListener('wheel', (e) => {
     e.preventDefault();
-    const k = e.deltaMode === 1 ? 40 : 1;
-    send({ t: 'w', dx: e.deltaX * k, dy: e.deltaY * k });
+    const k = e.deltaMode === 1 ? 40 : e.deltaMode === 2 ? 400 : 1;
+    let dx = e.deltaX * k, dy = e.deltaY * k;
+    const now = performance.now();
+    if (now - wheelAt > 80) {
+      // 只补主方向：触控板竖着滑时常带一点横向抖动，别把它也放大成一整格
+      const full = (v) => (v && Math.abs(v) < 40 ? Math.sign(v) * 40 : v);
+      if (Math.abs(dy) >= Math.abs(dx)) dy = full(dy); else dx = full(dx);
+    }
+    wheelAt = now;
+    send({ t: 'w', dx, dy });
   }, { passive: false });
 
   // ---------- 触摸：手机 / 平板上的触控手势、缩放、指针都在 mobile.js 里 ----------
@@ -1839,7 +1854,8 @@ const remote = (() => {
   $('#r-swap').onclick = () => {
     releaseAll();
     setSwap(!swapMeta);
-    toast(swapMeta ? '已开启：本机 ⌘ 当作远端 Ctrl' : '已关闭键位互换');
+    try { localStorage.setItem('sd_swap', swapMeta ? '1' : '0'); } catch {}
+    toast(swapMeta ? '已开启：本机 ⌘ 当作远端 Ctrl（游戏模式下不换）' : '已关闭键位互换');
   };
   $('#r-display').onchange = (e) => send({ t: 'disp', id: e.target.value });
   $('#r-keys').onchange = (e) => {
@@ -2384,7 +2400,8 @@ const remote = (() => {
     const key = { AltLeft: 'Alt', AltRight: 'Alt', MetaLeft: 'Meta', MetaRight: 'Meta', Space: ' ' }[code] || code;
     window.dispatchEvent(new KeyboardEvent(down ? 'keydown' : 'keyup', { code, key, altKey: synAlt, ctrlKey: realCtrl, shiftKey: realShift, cancelable: true }));
   };
-  $('#r-mode').addEventListener('change', () => window.__sdGkSync());
+  // 换模式时 ⌘ / Ctrl 的互换可能跟着变：先把按着的键都松开，免得远端卡住一个修饰键
+  $('#r-mode').addEventListener('change', () => { releaseAll(); window.__sdGkSync(); });
   // Ctrl+Alt+Shift 三个一起按下：呼出 / 收起标题栏（锁着时唯一的呼出办法；按键照常发给远端，单按这三个修饰键没有作用）。
   // 游戏模式下 Alt 被本机程序接管、页面收到的是转过来的（synAlt），所以 Alt 按没按另记
   window.addEventListener('keydown', (e) => {

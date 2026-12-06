@@ -1,6 +1,6 @@
 [package]
 name = "superdesk"
-version = "0.12.81"
+version = "0.12.82"
 edition = "2021"
 description = "SuperDesk 远程桌面（被控端 + 界面一体）"
 
@@ -103,6 +103,8 @@ windows = { version = "0.62", features = [
   "Win32_System_WinRT_Direct3D11",
   "Win32_System_WinRT_Graphics_Capture",
   "Win32_UI_Shell",
+  # 声音设备的友好名称（麦克风声音放进虚拟声卡要按名字找它：src/audio/win.rs）
+  "Win32_UI_Shell_PropertiesSystem",
   "Win32_UI_Controls",
   "Win32_UI_WindowsAndMessaging",
   "Win32_System_Registry",

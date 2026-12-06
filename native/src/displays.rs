@@ -166,6 +166,12 @@ pub fn capture_target() -> Display {
 
 // ---------------- 鼠标 ----------------
 
+/// 鼠标落点核对（见 Windows 实现里的说明）；别的平台什么都不做
+pub fn check_landing() {
+    #[cfg(windows)]
+    imp::check_landing();
+}
+
 /// 把鼠标移到输入坐标系里的绝对位置。Windows 自己发（enigo 的绝对移动只认主屏），
 /// 返回 false 表示这个平台交给调用方用 enigo 移
 #[cfg_attr(target_os = "macos", allow(dead_code))] // Mac 上移动鼠标走 input.rs 里自己的实现
@@ -317,6 +323,60 @@ mod imp {
             if SendInput(&[input], std::mem::size_of::<INPUT>() as i32) == 0 {
                 log::debug!("移动鼠标失败");
             }
+        }
+        *LAST_ABS.lock().unwrap() = Some((x, y, std::time::Instant::now()));
+    }
+
+    /// 最近一次绝对移动的目标（虚拟桌面像素）和时间：盯指针的线程拿它核对指针实际落在哪
+    static LAST_ABS: std::sync::Mutex<Option<(i32, i32, std::time::Instant)>> = std::sync::Mutex::new(None);
+
+    /// 落点核对：鼠标停下 80 毫秒后看指针实际在哪，和发出去的目标差了 3 个像素以上就记一条告警（20 秒最多一条），
+    /// 带上换算用到的全部数字。起因：虚拟屏 2560×1440、缩放 125% 时点不准，1920×1080、100% 时正常，
+    /// 代码上两边的换算看着都自洽，靠这条数据定位到底差在哪一步。盯指针的线程每 30 毫秒调一次
+    pub fn check_landing() {
+        static WARNED: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+        let (x, y) = {
+            let mut last = LAST_ABS.lock().unwrap();
+            match *last {
+                Some((x, y, at)) if at.elapsed() >= std::time::Duration::from_millis(80) => {
+                    *last = None;
+                    if at.elapsed() > std::time::Duration::from_secs(1) {
+                        return;
+                    }
+                    (x, y)
+                }
+                _ => return,
+            }
+        };
+        let mut p = POINT::default();
+        if unsafe { GetCursorPos(&mut p) }.is_err() || ((p.x - x).abs() <= 3 && (p.y - y).abs() <= 3) {
+            return;
+        }
+        let mut w = WARNED.lock().unwrap();
+        if w.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(20)) {
+            return;
+        }
+        *w = Some(std::time::Instant::now());
+        drop(w);
+        unsafe {
+            let virt = (GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN), GetSystemMetrics(SM_CXVIRTUALSCREEN), GetSystemMetrics(SM_CYVIRTUALSCREEN));
+            #[cfg(not(feature = "win7"))]
+            let aware = {
+                use windows::Win32::UI::HiDpi::{GetAwarenessFromDpiAwarenessContext, GetThreadDpiAwarenessContext};
+                GetAwarenessFromDpiAwarenessContext(GetThreadDpiAwarenessContext()).0
+            };
+            #[cfg(feature = "win7")]
+            let aware = -1;
+            let mut clip = RECT::default();
+            let _ = windows::Win32::UI::WindowsAndMessaging::GetClipCursor(&mut clip);
+            let shown: Vec<String> = super::list()
+                .iter()
+                .map(|d| format!("{} {},{} {}x{} 实际像素 {}x{} 缩放 {}", d.id, d.x, d.y, d.width, d.height, d.pw, d.ph, d.scale))
+                .collect();
+            log::warn!(
+                "鼠标落点不对：要到 ({x},{y})，实际在 ({},{})；虚拟桌面 {:?}，DPI 感知 {aware}，指针限制区 {},{}-{},{}；屏幕 {}",
+                p.x, p.y, virt, clip.left, clip.top, clip.right, clip.bottom, shown.join("；")
+            );
         }
     }
 

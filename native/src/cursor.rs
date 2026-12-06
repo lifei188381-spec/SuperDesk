@@ -493,6 +493,7 @@ mod imp {
                 if let Some((x, y)) = screen.moved_by_others() {
                     send(json!({ "t": "cpos", "x": x, "y": y }).to_string());
                 }
+                crate::displays::check_landing();
                 std::thread::sleep(Duration::from_millis(30));
             }
         });
