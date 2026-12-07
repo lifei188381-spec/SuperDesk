@@ -402,6 +402,8 @@ fn ns_string(s: &str) -> *mut AnyObject {
 
 /// 主线程上：建宿主视图（返回 宿主视图, 画面图层）
 unsafe fn attach_view(wk: *mut AnyObject) -> (Ptr, Ptr) {
+    // 留住 WKWebView：收尾（detach_view）可能排在窗口关掉之后，那时它已经被系统释放，再给它发消息就崩
+    let _: *mut AnyObject = msg_send![wk, retain];
     let bounds: CGRect = msg_send![wk, bounds];
     let host: *mut AnyObject = msg_send![class!(NSView), alloc];
     let host: *mut AnyObject = msg_send![host, initWithFrame: bounds];
@@ -434,6 +436,7 @@ unsafe fn detach_view(wk: *mut AnyObject, host: *mut AnyObject, video: *mut AnyO
     let _: () = msg_send![video, release];
     let yes: *mut AnyObject = msg_send![class!(NSNumber), numberWithBool: Bool::YES];
     let _: () = msg_send![wk, setValue: yes, forKey: ns_string("drawsBackground")];
+    let _: () = msg_send![wk, release];
 }
 
 /// 一个远控窗口接上来：主线程上建好显示用的视图，再在这个线程里收帧、解码
