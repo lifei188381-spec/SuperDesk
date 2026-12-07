@@ -178,6 +178,13 @@ pub fn check_answer(sid: &str, d: &Value, who: &str, guest: bool, ticket: bool, 
         }
         Some(pk)
     };
+    // 换钥匙（协议 3.7）：客户端的远控画面以前用网页那一侧的钥匙，现在改用程序自己的（和隧道、文件、终端同一把）。
+    // 它拿旧钥匙给新公钥签一句话附在 auth.also 里：旧的在名单里，就把那一行原样过到新钥匙名下，用户不用重新配对
+    let linked = key.and_then(|pk| {
+        let (op, os) = (d["auth"]["also"]["pub"].as_str()?, d["auth"]["also"]["sig"].as_str()?);
+        let fps = dtls_fingerprints(d["sdp"]["sdp"].as_str().unwrap_or(""));
+        (op != pk && verify(op, os, &format!("sd1-link\n{sid}\n{pk}\n{}", fps.join("\n")))).then_some(op)
+    });
     if guest && ticket {
         let Some(k) = key else {
             return Err("凭验证码访问需要控制端出示身份，而本控制端出示不了。请升级后再试".into());
@@ -187,7 +194,19 @@ pub fn check_answer(sid: &str, d: &Value, who: &str, guest: bool, ticket: bool, 
             return Err("验证码的核对已经过期，请重新连接".into());
         }
     }
-    crate::authz::decide(crate::config::read().auth_mode == "locked", key, who, guest, need)
+    crate::authz::decide(crate::config::read().auth_mode == "locked", key, linked, who, guest, need)
+}
+
+/// 本机作控制端、替自己的远控页面签 answer（clipnative.rs 的 /sign）：页面只给会话号和证书指纹，私钥不出本进程。
+/// 只签这一种固定格式的话；会话号、指纹里有换行之类的怪东西一律不签。返回（公钥，签名）
+pub fn sign_answer_for_page(sid: &str, fps: &[String]) -> Option<(String, String)> {
+    let ok_sid = !sid.is_empty() && sid.len() <= 64 && sid.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+    let ok_fp = |f: &String| f.len() <= 200 && f.split(' ').count() == 2 && f.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b':' | b' '));
+    if !ok_sid || fps.is_empty() || fps.len() > 4 || !fps.iter().all(ok_fp) {
+        return None;
+    }
+    let sk = crate::config::read().sk;
+    Some((public(&sk)?, sign(&sk, &format!("sd1-handshake-answer\n{sid}\n{}", fps.join("\n")))?))
 }
 
 /// 发 offer 用的信令数据：{sdp, auth}。auth 是本机身份对这份 SDP 的握手签名；老控制端不认识会直接忽略
@@ -217,5 +236,16 @@ mod tests {
         assert_eq!(fingerprint(&sk).unwrap().len(), 24);
         assert!(verify(p["pub"].as_str().unwrap(), p["sig"].as_str().unwrap(), "sd1-handshake\nsid-1\nsha-256 ab:cd:ef"));
         assert_eq!(fp_of(p["pub"].as_str().unwrap()), fingerprint(&sk).unwrap());
+    }
+
+    #[test]
+    fn page_sign_rejects_odd_input() {
+        let fp = vec!["sha-256 ab:cd:ef".to_string()];
+        // 没有配置（测试环境里私钥是空的）时签不了，但格式检查在前：怪输入一定是 None
+        assert!(sign_answer_for_page("sid\nx", &fp).is_none());
+        assert!(sign_answer_for_page("", &fp).is_none());
+        assert!(sign_answer_for_page("abc-123", &[]).is_none());
+        assert!(sign_answer_for_page("abc-123", &["sha-256 ab\nsd1-register".to_string()]).is_none());
+        assert!(sign_answer_for_page("abc-123", &["SHA-256 AB".to_string()]).is_none());
     }
 }

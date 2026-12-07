@@ -452,11 +452,30 @@ pub fn logout() {
 //   3. 直连一建成就把它换成这台设备的当前通道：之后的新连接都走直连；
 //      还在转发通道上的旧连接不打断，等它们自己结束后转发通道自动关闭。
 //   4. 直连这次没建成：只要转发通道还在用，就隔一阵再试（30 秒起，逐次加倍，最长 10 分钟）。
+/// 对方锁定、本机不在它的授权名单里：记下来，一分钟内不再去敲门。
+/// 以前每来一条本地连接就重新握手一次，对方的日志、服务器的会话记录被几秒一次地刷（实测一分钟十几次），
+/// 0.12.91 起对方还会为被拒的控制端在屏幕上亮配对码
+static NOT_LISTED: std::sync::LazyLock<Mutex<HashMap<String, (Instant, String)>>> = std::sync::LazyLock::new(Default::default);
+
+/// 把“对方明确拒绝”的原因交给调用方；是“不在授权名单里”就顺手记下
+fn denied(device: &str, e: &str) -> String {
+    let why = e[DENIED.len()..].to_string();
+    if why.starts_with(crate::authz::NOT_LISTED) {
+        let msg = format!("对方还没有授权这台电脑：先远程控制它一次，按提示输入配对码，之后隧道就能用（{why}）");
+        NOT_LISTED.lock().unwrap().insert(device.to_string(), (Instant::now(), msg.clone()));
+        return msg;
+    }
+    why
+}
+
 async fn ensure_link(device: &str) -> Result<Link, String> {
     let c = client();
     let live = || c.inner.lock().unwrap().links.get(device).filter(|l| !l.mux.is_closed()).cloned();
     if let Some(l) = live() {
         return Ok(l);
+    }
+    if let Some((_, msg)) = NOT_LISTED.lock().unwrap().get(device).filter(|(t, _)| t.elapsed() < Duration::from_secs(60)) {
+        return Err(msg.clone());
     }
     // 同一台设备同时只让一个任务去建通道，其余的等它建好直接用
     let lock = BUILDING.lock().unwrap().entry(device.to_string()).or_default().clone();
@@ -484,7 +503,7 @@ async fn ensure_link(device: &str) -> Result<Link, String> {
     match first {
         Some(Ok(l)) => Ok(adopt(l)),
         // 对方明确拒绝了：不再换别的路去试
-        Some(Err(e)) if e.starts_with(DENIED) => Err(e[DENIED.len()..].to_string()),
+        Some(Err(e)) if e.starts_with(DENIED) => Err(denied(device, &e)),
         Some(Err(e)) => {
             log::info!("到 {device} 的点对点通道没建成（{e}），先走服务器转发，稍后在后台再试直连");
             let l = relay(device).await.map_err(|e2| format!("点对点失败：{e}；服务器转发也失败：{e2}"))?;
@@ -500,7 +519,7 @@ async fn ensure_link(device: &str) -> Result<Link, String> {
             // 转发也走不了：那就只能等直连的结果
             Err(e2) => match flat(direct.await) {
                 Ok(l) => Ok(adopt(l)),
-                Err(e) if e.starts_with(DENIED) => Err(e[DENIED.len()..].to_string()),
+                Err(e) if e.starts_with(DENIED) => Err(denied(device, &e)),
                 Err(e) => Err(format!("点对点失败：{e}；服务器转发也失败：{e2}")),
             },
         },

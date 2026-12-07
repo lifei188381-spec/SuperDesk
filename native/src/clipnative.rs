@@ -9,6 +9,7 @@
 //! - `POST /image`  正文是 PNG，写进剪贴板
 //! - `POST /pull`   `{items:[{path,name,dir,size}], sep, stamp}`：用文件传输引擎把远端的这些文件取到本机，再放进本机剪贴板
 //! - `POST /push`   `{drop, sep, stamp}`：把本机剪贴板里的文件传到远端 drop 目录下，返回 `{dir, names}`
+//! - `GET  /id`、`POST /sign`  控制端身份：公钥、给 answer 签名（和剪贴板无关，借这条只有远控窗口够得着的路）
 //! 只认远控窗口（窗口标签 remote-设备码-…）发来的请求，设备码也从窗口标签里取，不听网页的。
 use crate::clipboard::{self, Content};
 use serde_json::{json, Value};
@@ -99,6 +100,20 @@ pub fn handle(label: &str, wins: Vec<String>, req: Request<Vec<u8>>, respond: im
         }
         "/read" => {
             std::thread::spawn(move || respond(json_reply(read())));
+        }
+        // 控制端身份：远控页面用本程序的钥匙出示身份（和隧道、文件、终端同一把），不再另用网页自己的那把。
+        // /id 给公钥；/sign 给 answer 签名——页面只交会话号和证书指纹，私钥不出本进程（identity::sign_answer_for_page）
+        "/id" => match crate::identity::public(&crate::config::read().sk) {
+            Some(p) => respond(json_reply(json!({ "ok": true, "pub": p }))),
+            None => respond(err_reply("本机还没有身份密钥")),
+        },
+        "/sign" => {
+            let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+            let fps: Vec<String> = v["fps"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
+            match crate::identity::sign_answer_for_page(v["sid"].as_str().unwrap_or(""), &fps) {
+                Some((p, s)) => respond(json_reply(json!({ "ok": true, "pub": p, "sig": s }))),
+                None => respond(err_reply("签不了")),
+            }
         }
         // GET：上次 /read 读到的图片；POST：正文是 PNG，写进剪贴板
         "/image" if req_get => {

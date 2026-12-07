@@ -174,10 +174,16 @@ pub fn remove_at(cfg_path: &Path, key: &str) {
 
 /// 一次连接放不放行，放行时给出权限范围。key = 验过握手签名的控制端公钥（没带签名的老控制端是 None）；
 /// who = 给人看的来访者说明；need = 这次会话至少要的权限（Scope::VIEW 等），范围里没有就拒绝
-pub fn decide(locked: bool, key: Option<&str>, who: &str, guest: bool, need: u8) -> Result<Scope, String> {
-    decide_at(&file(), locked, key, who, guest, need)
+/// linked：这个控制端同时出示、并且验过签名的旧钥匙（identity::check_answer 的“换钥匙”），没有就是 None
+pub fn decide(locked: bool, key: Option<&str>, linked: Option<&str>, who: &str, guest: bool, need: u8) -> Result<Scope, String> {
+    let r = decide_at(&file(), locked, key, linked, who, guest, need);
+    // 名单外的同账号控制端被拒：设备前有人的话，直接把配对码亮给他（pair.rs），不用进设置里找
+    if matches!(&r, Err(e) if e.starts_with(NOT_LISTED)) {
+        crate::pair::popup(who);
+    }
+    r
 }
-fn decide_at(p: &Path, locked: bool, key: Option<&str>, who: &str, guest: bool, need: u8) -> Result<Scope, String> {
+fn decide_at(p: &Path, locked: bool, key: Option<&str>, linked: Option<&str>, who: &str, guest: bool, need: u8) -> Result<Scope, String> {
     // 访客、自动模式下的老控制端：和以前一样不限范围（访客自己的限制在会话里按 guest 另算）
     if guest {
         return Ok(Scope::ALL);
@@ -187,6 +193,18 @@ fn decide_at(p: &Path, locked: bool, key: Option<&str>, who: &str, guest: bool, 
     };
     let mut v = load_at(p);
     let name: String = who.chars().take(60).collect();
+    // 换钥匙：新钥匙不在名单里、它出示的旧钥匙在——把那一行（权限、加入方式）原样过到新钥匙名下，旧的拿掉
+    if !v["controllers"][key].is_object() {
+        if let Some(old) = linked.filter(|o| *o != key && v["controllers"][*o].is_object()) {
+            let entry = v["controllers"].as_object_mut().and_then(|m| m.remove(old)).unwrap_or(Value::Null);
+            log::info!("授权名单：控制端换了钥匙 {} → {}（{name}），授权照旧", crate::identity::fp_of(old), crate::identity::fp_of(key));
+            v["controllers"][key] = entry;
+            if let Some(m) = v["pending"].as_object_mut() {
+                m.remove(key);
+            }
+            save_at(p, &v);
+        }
+    }
     if v["controllers"][key].is_object() {
         let scope = Scope::from_json(&v["controllers"][key]["scope"]);
         if !scope.has(need) {
@@ -222,7 +240,7 @@ fn decide_at(p: &Path, locked: bool, key: Option<&str>, who: &str, guest: bool, 
         };
     }
     save_at(p, &v);
-    Err(format!("{NOT_LISTED}请在那台电脑的客户端“设置 → 已授权的控制端”里允许本控制端（指纹 {fp}），或者用配对码配对，然后重试"))
+    Err(format!("{NOT_LISTED}输入那台电脑上显示的配对码就能加入；也可以在它的客户端“设置 → 已授权的控制端”里直接允许本控制端（指纹 {fp}）"))
 }
 
 #[cfg(test)]
@@ -235,13 +253,20 @@ mod tests {
         let _ = std::fs::remove_file(&p);
         let (a, b) = ("A".repeat(43), "B".repeat(43));
         let v = Scope::VIEW;
-        assert_eq!(decide_at(&p, false, Some(&a), "甲", false, v), Ok(Scope::ALL)); // 自动记入
-        assert!(decide_at(&p, true, Some(&a), "甲", false, v).is_ok()); // 锁定后名单里的照常
-        assert!(decide_at(&p, true, Some(&b), "乙", false, v).is_err()); // 名单外的拒绝并记进待允许
+        assert_eq!(decide_at(&p, false, Some(&a), None, "甲", false, v), Ok(Scope::ALL)); // 自动记入
+        assert!(decide_at(&p, true, Some(&a), None, "甲", false, v).is_ok()); // 锁定后名单里的照常
+        assert!(decide_at(&p, true, Some(&b), None, "乙", false, v).is_err()); // 名单外的拒绝并记进待允许
         assert!(load_at(&p)["pending"][&b].is_object());
-        assert!(decide_at(&p, true, None, "老版本", false, v).is_err());
-        assert!(decide_at(&p, false, None, "老版本", false, v).is_ok());
-        assert!(decide_at(&p, true, None, "访客", true, v).is_ok());
+        assert!(decide_at(&p, true, None, None, "老版本", false, v).is_err());
+        assert!(decide_at(&p, false, None, None, "老版本", false, v).is_ok());
+        assert!(decide_at(&p, true, None, None, "访客", true, v).is_ok());
+        // 换钥匙：名单里的甲出示新钥匙丙（带旧钥匙的担保）→ 那一行过到丙名下；旧钥匙不在名单里的担保不算数
+        let c = "C".repeat(43);
+        assert!(decide_at(&p, true, Some(&c), Some(&b), "丙", false, v).is_err());
+        assert!(decide_at(&p, true, Some(&c), Some(&a), "丙", false, v).is_ok());
+        assert!(load_at(&p)["controllers"][&c].is_object() && !load_at(&p)["controllers"][&a].is_object());
+        assert!(load_at(&p)["pending"][&c].is_null());
+        assert!(decide_at(&p, true, Some(&a), None, "甲", false, v).is_err());
         let _ = std::fs::remove_file(&p);
     }
 
@@ -257,10 +282,10 @@ mod tests {
         let p = cfg.with_file_name("auth.json");
         let a = "A".repeat(43);
         allow_at(&cfg, &format!("{a}=view"));
-        assert_eq!(decide_at(&p, true, Some(&a), "甲", false, Scope::VIEW), Ok(Scope(Scope::VIEW)));
-        assert!(decide_at(&p, true, Some(&a), "甲", false, Scope::TERM).is_err());
+        assert_eq!(decide_at(&p, true, Some(&a), None, "甲", false, Scope::VIEW), Ok(Scope(Scope::VIEW)));
+        assert!(decide_at(&p, true, Some(&a), None, "甲", false, Scope::TERM).is_err());
         set_scope_at(&cfg, &format!("{a}=view,term"));
-        assert!(decide_at(&p, true, Some(&a), "甲", false, Scope::TERM).is_ok());
+        assert!(decide_at(&p, true, Some(&a), None, "甲", false, Scope::TERM).is_ok());
         set_scope_at(&cfg, &format!("{a}=view,control,term,file,tunnel"));
         assert!(load_at(&p)["controllers"][&a]["scope"].is_null()); // 全部 = 不写
         let _ = std::fs::remove_dir_all(&dir);

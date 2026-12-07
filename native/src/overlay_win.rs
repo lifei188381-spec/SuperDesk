@@ -59,6 +59,9 @@ struct Ui {
     /// 本机浮窗：窗口、每一行、折起来没有、右下角钉在哪（拖过才有）、鼠标悬停 / 按下在哪、图标、缩放比例
     ind: Option<HWND>,
     ind_rows: Vec<IndRow>,
+    /// 副标题、折起来时的文字：空 = 按连接数写（亮着配对码时由被控端给，见 pair::popup_row）
+    ind_head: String,
+    ind_mini: String,
     ind_collapsed: bool,
     ind_anchor: Option<(i32, i32)>,
     ind_hover: IndHit,
@@ -699,6 +702,10 @@ struct IndRow {
     who: Vec<u16>,
     kind: String,
     since: Vec<u16>,
+    /// 右边按钮上的字（连接是“断开”，配对码那一行是“关闭”）
+    btn: Vec<u16>,
+    /// 配对码那一行：第一行的字放大
+    big: bool,
 }
 
 /// 开始时刻（本地时间的 时:分）
@@ -859,9 +866,15 @@ fn indicator(v: &Value) {
             sid: it["sid"].as_str().unwrap_or_default().to_string(),
             who: wide(it["who"].as_str().filter(|s| !s.is_empty()).unwrap_or("未知")),
             kind: it["kind"].as_str().unwrap_or("").to_string(),
-            since: wide(&format!(" · {} 开始", hhmm(it["since"].as_u64().unwrap_or(0)))),
+            since: wide(&match it["until"].as_u64() {
+                Some(t) => format!(" · {} 前有效", hhmm(t)),
+                None => format!(" · {} 开始", hhmm(it["since"].as_u64().unwrap_or(0))),
+            }),
+            btn: wide(it["btn"].as_str().filter(|s| !s.is_empty()).unwrap_or("断开")),
+            big: it["pair"] == true,
         })
         .collect();
+    let (head, mini) = (v["head"].as_str().unwrap_or("").to_string(), v["mini"].as_str().unwrap_or("").to_string());
     let old = UI.with(|u| {
         let mut u = u.borrow_mut();
         // 有新的连接进来：自动展开，让坐在电脑前的人看清是谁
@@ -869,6 +882,8 @@ fn indicator(v: &Value) {
             u.ind_collapsed = false;
         }
         u.ind_rows = rows.clone();
+        u.ind_head = head;
+        u.ind_mini = mini;
         u.ind_hover = IndHit::None;
         if u.ind_scale <= 0.0 {
             u.ind_scale = ind_scale();
@@ -1061,9 +1076,9 @@ fn kind_color(kind: &str, dark: bool) -> u32 {
 unsafe fn paint_indicator(dc: HDC, rc: &RECT) {
     let c = ind_colors();
     let dark = crate::overlay::ui_dark();
-    let (rows, mini, hover) = UI.with(|u| {
+    let (rows, mini, hover, head_text, mini_text) = UI.with(|u| {
         let u = u.borrow();
-        (u.ind_rows.clone(), u.ind_collapsed, u.ind_hover)
+        (u.ind_rows.clone(), u.ind_collapsed, u.ind_hover, u.ind_head.clone(), u.ind_mini.clone())
     });
     let n = rows.len();
     let fill = |r: &RECT, col: u32| {
@@ -1117,6 +1132,7 @@ unsafe fn paint_indicator(dc: HDC, rc: &RECT) {
     let f_sub = font(12, 400);
     let f_who = font(13, 600);
     let f_btn = font(12, 400);
+    let f_big = font(17, 700);
     let old_font = SelectObject(dc, f_title.into());
     let flags_l = DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS;
     if mini {
@@ -1124,7 +1140,7 @@ unsafe fn paint_indicator(dc: HDC, rc: &RECT) {
         round(&RECT { left: 0, top: 0, right: rc.right, bottom: rc.bottom }, rad, Some(if hover == IndHit::Toggle { c.btn } else { c.bg }), Some(c.border));
         logo(px(10), px(10), px(24));
         SelectObject(dc, f_who.into());
-        let label = if n > 1 { format!("远程连接中 · {n}") } else { "远程连接中".to_string() };
+        let label = if !mini_text.is_empty() { mini_text } else if n > 1 { format!("远程连接中 · {n}") } else { "远程连接中".to_string() };
         text(&wide(&label), RECT { left: px(44), top: 0, right: rc.right - px(30), bottom: rc.bottom }, c.text, flags_l);
         // 右边一个朝上的小箭头：点一下展开
         let pen = CreatePen(PS_SOLID, px(2).max(1), rgb(c.muted));
@@ -1140,7 +1156,7 @@ unsafe fn paint_indicator(dc: HDC, rc: &RECT) {
         logo(px(14), px(15), px(28));
         text(&wide("SuperDesk"), RECT { left: px(52), top: px(11), right: rc.right - px(48), bottom: px(31) }, c.title, flags_l);
         SelectObject(dc, f_sub.into());
-        let sub = if n == 1 { "这台电脑正在被远程连接".to_string() } else { format!("这台电脑有 {n} 个远程连接") };
+        let sub = if !head_text.is_empty() { head_text } else if n == 1 { "这台电脑正在被远程连接".to_string() } else { format!("这台电脑有 {n} 个远程连接") };
         text(&wide(&sub), RECT { left: px(52), top: px(30), right: rc.right - px(48), bottom: px(48) }, c.muted, flags_l);
         // 折叠按钮：一条短横线，悬停时垫个底
         let tr = ind_toggle_rect();
@@ -1162,8 +1178,8 @@ unsafe fn paint_indicator(dc: HDC, rc: &RECT) {
             if i > 0 {
                 fill(&RECT { left: px(14), top, right: rc.right - px(14), bottom: top + px(1).max(1) }, c.line);
             }
-            SelectObject(dc, f_who.into());
-            text(&r.who, RECT { left: px(14), top: top + px(9), right, bottom: top + px(29) }, c.text, flags_l);
+            SelectObject(dc, if r.big { f_big } else { f_who }.into());
+            text(&r.who, RECT { left: px(14), top: top + px(if r.big { 6 } else { 9 }), right, bottom: top + px(29) }, c.text, flags_l);
             SelectObject(dc, f_sub.into());
             let kind = wide(&r.kind);
             let mut sz = windows::Win32::Foundation::SIZE::default();
@@ -1175,7 +1191,7 @@ unsafe fn paint_indicator(dc: HDC, rc: &RECT) {
             let on = hover == IndHit::Kick(i);
             round(&b, px(8), Some(if on { c.btn_hover } else { c.btn }), None);
             SelectObject(dc, f_btn.into());
-            text(&wide("断开"), b, if on { c.danger } else { c.text }, DT_CENTER | DT_VCENTER);
+            text(&r.btn, b, if on && !r.big { c.danger } else { c.text }, DT_CENTER | DT_VCENTER);
         }
         if n > 1 {
             let top = px(IND_HEAD + IND_ROW * n as i32);
@@ -1188,7 +1204,7 @@ unsafe fn paint_indicator(dc: HDC, rc: &RECT) {
         }
     }
     SelectObject(dc, old_font);
-    for f in [f_title, f_sub, f_who, f_btn] {
+    for f in [f_title, f_sub, f_who, f_btn, f_big] {
         let _ = DeleteObject(f.into());
     }
 }

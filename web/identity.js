@@ -227,17 +227,52 @@
     mine = { seed: seed, pub: b64(k.pub) };
     return mine;
   }
+  // 在 SuperDesk 客户端的远控窗口里：身份用客户端程序自己的那把钥匙（经 clipBase 的 /id、/sign，私钥不进页面）。
+  // 以前这里用的是网页自己的钥匙，同一个客户端的隧道、文件、终端用的却是程序的钥匙：对面授权名单里成了两个控制端，
+  // 配对了画面、隧道还得再允许一次。问不到（老客户端、接口出错）就照旧用网页自己的；一个页面只问一次，前后保持同一个身份
+  var natP = null;
+  function nat() {
+    if (natP) return natP;
+    var E = window.__SD_EMBED;
+    if (!E || !E.idn || !E.clipBase || typeof fetch !== 'function') return (natP = Promise.resolve(null));
+    natP = fetch(E.clipBase + '/id').then(function (r) { return r.json(); }).then(function (j) {
+      if (!j || !j.pub) throw new Error((j && j.msg) || 'no pub');
+      return { base: E.clipBase, pub: j.pub };
+    }).catch(function (e) { log('native-id-fail', { err: String(e && e.message || e) }, 'warn'); return null; });
+    return natP;
+  }
+  // 这个页面以前用过的网页钥匙（没用过就不新建）：换到程序的钥匙时拿它担保一次，对面把授权过到新钥匙名下
+  function oldSeed() {
+    try { var s = unb64(localStorage.getItem(CK) || ''); return s.length === 32 ? s : null; } catch (e) { return null; }
+  }
+  async function natSign(n, sid, fps) {
+    var r = await fetch(n.base + '/sign', { method: 'POST', body: JSON.stringify({ sid: sid, fps: fps }) });
+    var j = await r.json();
+    if (!j || !j.sig || j.pub !== n.pub) throw new Error((j && j.msg) || 'sign failed');
+    var auth = { v: 1, pub: n.pub, sig: j.sig }, seed = oldSeed();
+    if (seed) {
+      try {
+        var k = await jsKey(seed), ls = await jsSign(seed, new TextEncoder().encode('sd1-link\n' + sid + '\n' + n.pub + '\n' + fps.join('\n')));
+        if (k && ls) auth.also = { pub: b64(k.pub), sig: b64(ls) };
+      } catch (e) {}
+    }
+    return auth;
+  }
   // answer 的身份签名：{v, pub, sig}，签的是 "sd1-handshake-answer\n<会话号>\n<指纹…>"。签不了返回 null（照常连，对方按老控制端处理）
   async function signAnswer(sid, sdp) {
     try {
-      var m = await me(), fps = dtlsFingerprints(sdp);
+      var fps = dtlsFingerprints(sdp), n = await nat();
+      if (n && fps.length) {
+        try { return await natSign(n, sid, fps); } catch (e) { log('native-sign-fail', { err: String(e && e.message || e) }, 'warn'); return null; }
+      }
+      var m = await me();
       if (!m || !fps.length) return null;
       var sig = await jsSign(m.seed, new TextEncoder().encode('sd1-handshake-answer\n' + sid + '\n' + fps.join('\n')));
       return sig ? { v: 1, pub: m.pub, sig: b64(sig) } : null;
     } catch (e) { log('sign-fail', { err: String(e && e.message || e) }, 'warn'); return null; }
   }
-  async function myFingerprint() { var m = await me(); return m ? fingerprint(m.pub) : ''; }
-  async function myPub() { var m = await me(); return m ? m.pub : ''; }
+  async function myPub() { var n = await nat(); if (n) return n.pub; var m = await me(); return m ? m.pub : ''; }
+  async function myFingerprint() { var p = await myPub(); return p ? fingerprint(p) : ''; }
 
   window.SDID = { check: check, _jsVerify: jsVerify, _jsSign: jsSign, _jsKey: jsKey, signAnswer: signAnswer, myFingerprint: myFingerprint, myPub: myPub, _digest: digest, pin: savePin, fingerprint: fingerprint, dtlsFingerprints: dtlsFingerprints, pins: pins,
     forget: function (id) { try { var p = pins(); delete p[id]; localStorage.setItem(KEY, JSON.stringify(p)); } catch (e) {} } };

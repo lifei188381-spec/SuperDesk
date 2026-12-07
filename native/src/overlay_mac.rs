@@ -974,6 +974,9 @@ struct Ind {
     sids: Vec<String>,
     items: Vec<Value>,
     collapsed: bool,
+    /// 副标题、折起来时的文字：空 = 按连接数写（亮着配对码时由被控端给，见 pair::popup_row）
+    head: String,
+    mini: String,
 }
 
 thread_local! {
@@ -1191,6 +1194,8 @@ fn indicator(v: &Value) {
         }
         i.sids = items.iter().map(|it| it["sid"].as_str().unwrap_or_default().to_string()).collect();
         i.items = items.clone();
+        i.head = v["head"].as_str().unwrap_or("").to_string();
+        i.mini = v["mini"].as_str().unwrap_or("").to_string();
         if items.is_empty() { i.panel.take() } else { None }
     });
     if let Some(w) = old {
@@ -1214,6 +1219,10 @@ fn layout_indicator() {
     if items.is_empty() {
         return;
     }
+    let (head_text, mini_text) = IND.with(|i| {
+        let i = i.borrow();
+        (i.head.clone(), i.mini.clone())
+    });
     let n = items.len();
     let dark = crate::overlay::ui_dark();
     let (w, h) = if collapsed { (IND_MINI_W, IND_MINI_H) } else { (IND_W, IND_HEAD + IND_ROW * n as f64 + if n > 1 { 48.0 } else { 8.0 }) };
@@ -1319,7 +1328,7 @@ fn layout_indicator() {
         };
         if collapsed {
             add_layer(&logo_layer(10.0, 10.0, 24.0, c_bg));
-            let text = if n > 1 { format!("远程连接中 · {n}") } else { "远程连接中".to_string() };
+            let text = if !mini_text.is_empty() { mini_text.clone() } else if n > 1 { format!("远程连接中 · {n}") } else { "远程连接中".to_string() };
             add(&label(&text, 13.0, 0.3, &ns_rgb(c_text, 1.0), rect(44.0, 13.0, w - 74.0, 18.0)));
             add(&icon_button("chevron.up", "展开", TAG_TOGGLE, &target, rect(w - 30.0, 10.0, 22.0, 24.0), &ns_rgb(c_muted, 1.0)));
             // 图标右边的整块都能点着展开（图标那一小块留给拖动）
@@ -1330,7 +1339,7 @@ fn layout_indicator() {
         } else {
             add_layer(&logo_layer(14.0, h - 15.0 - 28.0, 28.0, c_bg));
             add(&label("SuperDesk", 14.0, 0.4, &ns_rgb(c_title, 1.0), rect(52.0, h - 31.0, w - 100.0, 19.0)));
-            let sub = if n == 1 { "这台电脑正在被远程连接".to_string() } else { format!("这台电脑有 {n} 个远程连接") };
+            let sub = if !head_text.is_empty() { head_text.clone() } else if n == 1 { "这台电脑正在被远程连接".to_string() } else { format!("这台电脑有 {n} 个远程连接") };
             add(&label(&sub, 12.0, 0.0, &ns_rgb(c_muted, 1.0), rect(52.0, h - 48.0, w - 100.0, 16.0)));
             add(&icon_button("minus", "折叠", TAG_TOGGLE, &target, rect(w - 40.0, h - 42.0, 28.0, 28.0), &ns_rgb(c_muted, 1.0)));
             add_layer(&hline(14.0, h - IND_HEAD, w - 28.0, c_line));
@@ -1341,17 +1350,22 @@ fn layout_indicator() {
                 }
                 let who = it["who"].as_str().filter(|s| !s.is_empty()).unwrap_or("未知");
                 let tw = w - 14.0 - 64.0 - 26.0;
-                add(&label(who, 13.0, 0.3, &ns_rgb(c_text, 1.0), rect(14.0, top - 28.0, tw, 19.0)));
+                // 配对码那一行：第一行的字放大
+                let big = it["pair"] == true;
+                add(&label(who, if big { 17.0 } else { 13.0 }, if big { 0.5 } else { 0.3 }, &ns_rgb(c_text, 1.0), rect(14.0, top - if big { 30.0 } else { 28.0 }, tw, if big { 23.0 } else { 19.0 })));
                 let kind = it["kind"].as_str().unwrap_or("");
                 let kl = label(kind, 12.0, 0.0, &ns_rgb(kind_color(kind, dark), 1.0), rect(14.0, top - 45.0, tw, 16.0));
                 let _: () = msg_send![&kl, sizeToFit];
                 let kf: CGRect = msg_send![&kl, frame];
                 add(&kl);
-                let rest = format!(" · {} 开始", hhmm(it["since"].as_u64().unwrap_or(0)));
+                let rest = match it["until"].as_u64() {
+                    Some(t) => format!(" · {} 前有效", hhmm(t)),
+                    None => format!(" · {} 开始", hhmm(it["since"].as_u64().unwrap_or(0))),
+                };
                 add(&label(&rest, 12.0, 0.0, &ns_rgb(c_muted, 1.0), rect(14.0 + kf.size.width, top - 45.0, (tw - kf.size.width).max(10.0), 16.0)));
-                let b = button("断开", i as isize, &target, rect(w - 14.0 - 64.0, top - 13.0 - 28.0, 64.0, 28.0));
+                let b = button(it["btn"].as_str().filter(|s| !s.is_empty()).unwrap_or("断开"), i as isize, &target, rect(w - 14.0 - 64.0, top - 13.0 - 28.0, 64.0, 28.0));
                 let responds: bool = msg_send![&b, respondsToSelector: objc2::sel!(setHasDestructiveAction:)];
-                if responds {
+                if responds && !big {
                     let _: () = msg_send![&b, setHasDestructiveAction: true];
                 }
                 add(&b);

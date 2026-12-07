@@ -1,6 +1,6 @@
 <script setup>
 // 首页：安装被控端卡片 / 本机设备码与验证码（三档被控开关）、远程控制另一台设备、概览三块、最近连接、缺授权提示
-import { ref, computed } from 'vue';
+import { ref, computed, onUnmounted } from 'vue';
 import { NButton, NCard, NAlert, NInput, NRadioGroup, NRadioButton, NTooltip } from 'naive-ui';
 import { st, loggedIn, selfId, invoke, call, refresh, refreshTunnels, showPage, select, setupErr } from '../store';
 import { devIndex, openDlg } from '../devices';
@@ -50,6 +50,24 @@ async function setControl(m) {
   } catch (e) { toast(e); }
   refresh();
 }
+// 配对码（防呆）：新装的被控端默认只认已授权的控制端，同账号的设备第一次连要输配对码。
+// 名单还空着（或者已经有一个没过期的码）时把它放在首页，不用进“设置 → 已授权的控制端”里找。
+// 有人来连被拒时被控端也会自己在屏幕右下角亮出来（native/src/pair.rs），那个码这里同样看得到
+const az = ref({ locked: false, controllers: [], pending: [] }), pc = ref(null), pcBusy = ref(false);
+async function pairLoad() {
+  try { az.value = await invoke('auth_state'); } catch {}
+  try { pc.value = await invoke('pair_code_status'); } catch {}
+}
+async function pairNew() {
+  pcBusy.value = true;
+  try { pc.value = await invoke('pair_code_new', { scope: null }); } catch (e) { toast(e); }
+  pcBusy.value = false;
+}
+const pairShow = computed(() => !!(s.value && s.value.installed && az.value.locked && (pc.value || !az.value.controllers.length)));
+const pcTime = (t) => new Date(t * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+pairLoad();
+const pairTimer = setInterval(pairLoad, 3000);
+onUnmounted(() => clearInterval(pairTimer));
 const copy = (text, ok) => navigator.clipboard.writeText(text).then(() => toast(ok), () => toast('复制失败'));
 const vcBusy = ref(false);
 function refreshCode() { vcBusy.value = true; invoke('refresh_code').then(() => setTimeout(() => { vcBusy.value = false; refresh(); }, 1500)).catch((e) => { vcBusy.value = false; toast(e); }); }
@@ -141,6 +159,23 @@ const openNet = (e) => { e.stopPropagation(); st.net.pinned = true; };
         </div>
       </div>
     </div>
+
+    <!-- 配对码：授权名单还空着时放在首页 -->
+    <n-alert v-if="pairShow" :type="pc ? 'success' : 'info'" :show-icon="false" style="margin-bottom:14px">
+      <div class="row" style="align-items:center;gap:14px">
+        <div style="flex:1;min-width:0">
+          <template v-if="pc">
+            <b>配对码</b><span class="sel-text" style="margin-left:12px;font-size:24px;font-weight:700;letter-spacing:3px">{{ pc.code.slice(0, 3) }} {{ pc.code.slice(3) }}</span>
+            <div class="muted" style="margin-top:2px">把这 6 位数字告诉要连这台电脑的人；{{ pcTime(pc.exp) }} 前有效，只能用一次</div>
+          </template>
+          <template v-else>
+            <b>第一次连这台电脑需要配对码</b>
+            <div class="muted" style="margin-top:2px">为了安全，这台电脑只让配对过的设备控制。有人来连时配对码会自动出现在屏幕右下角，也可以现在就显示</div>
+          </template>
+        </div>
+        <n-button :type="pc ? 'default' : 'primary'" :loading="pcBusy" @click="pairNew">{{ pc ? '换一个' : '显示配对码' }}</n-button>
+      </div>
+    </n-alert>
 
     <!-- 远程控制另一台设备 -->
     <n-card class="conn">

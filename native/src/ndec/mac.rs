@@ -402,8 +402,6 @@ fn ns_string(s: &str) -> *mut AnyObject {
 
 /// 主线程上：建宿主视图（返回 宿主视图, 画面图层）
 unsafe fn attach_view(wk: *mut AnyObject) -> (Ptr, Ptr) {
-    // 留住 WKWebView：收尾（detach_view）可能排在窗口关掉之后，那时它已经被系统释放，再给它发消息就崩
-    let _: *mut AnyObject = msg_send![wk, retain];
     let bounds: CGRect = msg_send![wk, bounds];
     let host: *mut AnyObject = msg_send![class!(NSView), alloc];
     let host: *mut AnyObject = msg_send![host, initWithFrame: bounds];
@@ -430,13 +428,35 @@ unsafe fn attach_view(wk: *mut AnyObject) -> (Ptr, Ptr) {
     (Ptr(host as usize), Ptr(video as usize))
 }
 
-unsafe fn detach_view(wk: *mut AnyObject, host: *mut AnyObject, video: *mut AnyObject) {
+extern "C" {
+    fn objc_initWeak(location: *mut *mut AnyObject, val: *mut AnyObject) -> *mut AnyObject;
+    fn objc_loadWeakRetained(location: *mut *mut AnyObject) -> *mut AnyObject;
+    fn objc_destroyWeak(location: *mut *mut AnyObject);
+}
+
+/// 对 WKWebView 的弱引用（返回的是堆上那个格子的地址，detach_view 里收回）。
+/// 收尾可能排在窗口关掉之后，那时 WKWebView 已经被系统释放，直接给它发消息会崩；
+/// 也不能强引用留住它：页面跟着活下去，本机这条连接不断，收尾永远等不到，
+/// 关掉的窗口里远控会话一直连着（0.12.90 就是这样，被控端浮窗里攒出好几个连接）
+unsafe fn weak_ref(wk: *mut AnyObject) -> Ptr {
+    let slot = Box::into_raw(Box::new(std::ptr::null_mut::<AnyObject>()));
+    objc_initWeak(slot, wk);
+    Ptr(slot as usize)
+}
+
+unsafe fn detach_view(weak: *mut *mut AnyObject, host: *mut AnyObject, video: *mut AnyObject) {
     let _: () = msg_send![host, removeFromSuperview];
     let _: () = msg_send![host, release];
     let _: () = msg_send![video, release];
-    let yes: *mut AnyObject = msg_send![class!(NSNumber), numberWithBool: Bool::YES];
-    let _: () = msg_send![wk, setValue: yes, forKey: ns_string("drawsBackground")];
-    let _: () = msg_send![wk, release];
+    // 窗口还在才把网页的底色改回去；已经关掉的拿到的是空
+    let wk = objc_loadWeakRetained(weak);
+    if !wk.is_null() {
+        let yes: *mut AnyObject = msg_send![class!(NSNumber), numberWithBool: Bool::YES];
+        let _: () = msg_send![wk, setValue: yes, forKey: ns_string("drawsBackground")];
+        let _: () = msg_send![wk, release];
+    }
+    objc_destroyWeak(weak);
+    drop(Box::from_raw(weak));
 }
 
 /// 一个远控窗口接上来：主线程上建好显示用的视图，再在这个线程里收帧、解码
@@ -451,7 +471,7 @@ pub fn run(app: tauri::AppHandle, label: String, rx: Receiver<Msg>, tx: tokio::s
         .with_webview(move |wv| unsafe {
             let wk = wv.inner() as *mut AnyObject;
             let (host, video) = attach_view(wk);
-            let _ = vtx.send((Ptr(wk as usize), host, video));
+            let _ = vtx.send((weak_ref(wk), host, video));
         })
         .is_ok();
     let Some((wk, host, video)) = ok.then(|| vrx.recv_timeout(Duration::from_secs(5)).ok()).flatten() else {
@@ -462,7 +482,7 @@ pub fn run(app: tauri::AppHandle, label: String, rx: Receiver<Msg>, tx: tokio::s
         log::warn!("原生解码出错：{e:#}");
         send(json!({ "t": "fail", "why": format!("{e:#}") }));
     }
-    let _ = app.run_on_main_thread(move || unsafe { detach_view(wk.0 as *mut AnyObject, host.0 as *mut AnyObject, video.0 as *mut AnyObject) });
+    let _ = app.run_on_main_thread(move || unsafe { detach_view(wk.0 as *mut *mut AnyObject, host.0 as *mut AnyObject, video.0 as *mut AnyObject) });
 }
 
 fn set_layer(video: usize, f: impl FnOnce(*mut AnyObject)) {

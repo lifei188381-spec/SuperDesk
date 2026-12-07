@@ -206,6 +206,23 @@ ISK = SHA-512("sd1-pair-k\n<sid>\n<控制端公钥>\n<设备公钥>\n" || Yc || 
 
 参考实现：被控端 `native/src/access.rs` 的 `pake` / `take_ticket`、`native/src/identity.rs` 的 `check_answer`，原生控制端 `native/src/tunnel_client.rs` 的 `guest_proof`，网页端 `web/pair.js` 的 `guest`、`web/app.js` 的 `guestProve`，服务器 `server/index.js` 的 `pair` / `connect`。对照样例：`server/test/guest.test.js` 和 `pake.rs` 的 `guest_matches_web`。
 
+### 3.7 控制端换钥匙（已实现，0.12.91）
+
+一个控制端换了身份密钥、又想保住设备上已有的授权时，在 answer 的 `auth` 里附一份旧钥匙的担保：
+
+```
+auth = { v: 1, pub: <新公钥>, sig: <新钥匙对 "sd1-handshake-answer\n<sid>\n<指纹…>" 的签名>,
+         also: { pub: <旧公钥>, sig: <旧钥匙对 "sd1-link\n<sid>\n<新公钥>\n<指纹…>" 的签名> } }
+```
+
+设备先照常验 `sig`；新公钥不在授权名单里、`also` 的签名对、旧公钥在名单里时，把名单里那一行（权限范围、加入方式）
+原样改记到新公钥名下，旧公钥从名单里拿掉，然后按新公钥放行。旧公钥不在名单里的担保不起任何作用；不认识 `also` 的
+老设备直接忽略它（按新公钥正常判定）。
+
+用途：SuperDesk 客户端的远控窗口以前用网页一侧的钥匙（localStorage `sd_ck`），同一个客户端的隧道、文件、终端用的是
+程序自己的钥匙（配置里的 `sk`），设备的授权名单里成了两个控制端。0.12.91 起远控窗口也用程序的钥匙
+（页面经只有远控窗口够得着的本机接口 `/id`、`/sign` 取公钥、请程序签 answer，私钥不进页面），并在页面里留有旧钥匙时附上担保。
+
 ## 4. 会合（信令）
 
 现状（已实现）：WebSocket `/ws`，JSON 消息。会话建立的最小集合：

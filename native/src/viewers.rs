@@ -53,9 +53,14 @@ pub fn list_json() -> Value {
     Value::Array(g.iter().map(|v| json!({ "sid": v.sid, "who": v.who, "kind": v.kind, "since": v.since })).collect())
 }
 
-/// 列表变了：按设置更新本机浮窗（设置里关掉了就不显示）
+pub fn count() -> usize {
+    LIST.lock().unwrap().len()
+}
+
+/// 列表变了：按设置更新本机浮窗（设置里关掉了就不显示连接；正亮着的配对码照样显示，见 pair::popup）
 pub fn refresh() {
     let items = list_json();
     let show = !crate::config::read().hide_indicator;
-    std::thread::spawn(move || crate::overlay::indicator(if show { items } else { json!([]) }));
+    let pair = crate::pair::popup_row();
+    std::thread::spawn(move || crate::overlay::indicator(if show { items } else { json!([]) }, pair));
 }

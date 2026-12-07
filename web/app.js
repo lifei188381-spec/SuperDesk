@@ -536,7 +536,7 @@ function askPairCode(why) {
     const box = document.createElement('div');
     box.id = 'pair-ask';
     box.innerHTML = '<form><h3>用配对码加入授权名单</h3><p class="why"></p><input inputmode="numeric" autocomplete="one-time-code" maxlength="7" placeholder="6 位数字" aria-label="配对码">'
-      + '<p class="hint">配对码在那台设备的“设置 → 已授权的控制端”里生成，或者由已授权的控制端在远控的安全面板里生成；10 分钟内有效，只能用一次。配对码不经过服务器。</p>'
+      + '<p class="hint">配对码会自动出现在那台电脑屏幕的右下角（有人正远程连着它时不会出现），请对方念给你；没出现的话，在那台电脑的客户端首页点“显示配对码”，或者由已授权的控制端在远控的安全面板里生成。10 分钟内有效，只能用一次。</p>'
       + '<div class="row"><button type="button">取消</button><button type="submit">配对并连接</button></div></form>';
     box.querySelector('.why').textContent = why;
     const form = box.querySelector('form'), input = box.querySelector('input');

@@ -172,7 +172,16 @@ fn ensure_proc(st: &mut State) -> Result<(), String> {
                     local_release("被控端本机按了紧急解除键");
                 } else if v["ev"] == "kick" {
                     // 本机的人在浮窗上点了“断开”
-                    crate::viewers::kick(v["sid"].as_str().unwrap_or_default());
+                    // 配对码那一行的“关闭”；“全部断开”连它一起收掉
+                    match v["sid"].as_str().unwrap_or_default() {
+                        "pair" => crate::pair::popup_dismiss(true),
+                        sid => {
+                            crate::viewers::kick(sid);
+                            if sid.is_empty() {
+                                crate::pair::popup_dismiss(false);
+                            }
+                        }
+                    }
                 } else if v["ev"] == "privacy-rewin" {
                     // 屏幕块数变了，子进程按新布局另建了一套遮罩：让采集排除新窗口后再变黑（不能在读输出的线程里等回话）
                     #[cfg(target_os = "macos")]
@@ -384,18 +393,32 @@ fn rewin(wins: Vec<u32>) {
     let _ = request(json!({ "cmd": "show" }), Duration::from_secs(3));
 }
 
-/// 本机浮窗：列出正在观看 / 控制这台电脑的人；空列表就收起
-pub fn indicator(items: Value) {
+/// 本机浮窗：列出正在观看 / 控制这台电脑的人；空列表就收起。
+/// pair：正亮着的配对码那一行（pair::popup_row），排在最上面；它带的 head 换掉浮窗的副标题
+pub fn indicator(items: Value, pair: Option<Value>) {
     #[cfg(any(windows, target_os = "macos"))]
     {
         let mut st = ST.lock().unwrap();
-        let on = items.as_array().is_some_and(|a| !a.is_empty());
+        let mut list = items.as_array().cloned().unwrap_or_default();
+        let conns = list.len();
+        let mut cmd = json!({ "cmd": "indicator" });
+        if let Some(p) = pair {
+            if conns == 0 {
+                cmd["head"] = p["head"].clone();
+                cmd["mini"] = json!("等待配对");
+            } else {
+                cmd["head"] = json!(if conns == 1 { "这台电脑正在被远程连接".to_string() } else { format!("这台电脑有 {conns} 个远程连接") });
+            }
+            list.insert(0, p);
+        }
+        let on = !list.is_empty();
         if !on && !st.indicator {
             return;
         }
         st.indicator = on;
         if on || st.proc.is_some() {
-            let _ = write_cmd(&mut st, &json!({ "cmd": "indicator", "items": items }));
+            cmd["items"] = Value::Array(list);
+            let _ = write_cmd(&mut st, &cmd);
         }
         if !on {
             maybe_stop(&mut st);

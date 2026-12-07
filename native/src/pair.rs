@@ -62,6 +62,99 @@ pub fn clear_at(cfg_path: &Path) {
     let _ = std::fs::remove_file(file(cfg_path));
 }
 
+// ---------- 自动亮码 ----------
+// 锁定模式的设备拒绝了一个名单外的同账号控制端（authz::decide）时，不让设备前的人去设置里找“生成配对码”：
+// 直接生成一个（已有没过期的就用它），亮在屏幕右下角的连接浮窗里，对方照着念 6 位数字就行。
+// 码怎么校验、几次作废都不变（还是 10 分钟、一次、5 轮）。几条限制：
+// - 有人正远程连着这台电脑时不亮：屏幕上的码会被正在看画面的人看到，只看画面的就能给自己配出完全控制；
+//   这种情况由已授权的控制端在远控的安全面板里生成；
+// - 自动生成的码每小时最多 3 个、每天最多 10 个：亮码是对方一连就触发的，不限的话等于给了无限次猜码的机会；
+// - 设备前的人点了“关闭”，半小时内不再亮。
+struct Popup {
+    code: String,
+    who: String,
+    exp: u64,
+}
+static POPUP: Mutex<Option<Popup>> = Mutex::new(None);
+/// （自动生成过码的时刻，在这之前不再亮）
+static AUTO: Mutex<(Vec<u64>, u64)> = Mutex::new((Vec::new(), 0));
+
+/// 名单外的控制端被拒时调：能亮就把配对码亮出来。who 是服务器给的来访者说明（账号和地址）
+pub fn popup(who: &str) {
+    if cfg!(test) || !cfg!(any(windows, target_os = "macos")) || crate::viewers::count() > 0 {
+        return;
+    }
+    let p = crate::config::path();
+    let t = now();
+    let c = {
+        let mut a = AUTO.lock().unwrap();
+        if t < a.1 {
+            return;
+        }
+        match current(&p) {
+            Some(c) => c,
+            None => {
+                a.0.retain(|x| t.saturating_sub(*x) < 86400);
+                if a.0.len() >= 10 || a.0.iter().filter(|x| t.saturating_sub(**x) < 3600).count() >= 3 {
+                    log::info!("名单外的控制端（{who}）被拒：自动配对码已到上限，这次不亮");
+                    return;
+                }
+                a.0.push(t);
+                if new_code_at(&p, Scope::ALL).is_err() {
+                    return;
+                }
+                let Some(c) = current(&p) else { return };
+                c
+            }
+        }
+    };
+    let fresh = {
+        let mut g = POPUP.lock().unwrap();
+        let fresh = g.is_none();
+        *g = Some(Popup { code: c.code, who: who.chars().take(40).collect(), exp: c.exp });
+        fresh
+    };
+    log::info!("名单外的控制端（{who}）被拒：已在本机屏幕上亮出配对码");
+    crate::viewers::refresh();
+    if fresh {
+        // 码用掉了、过期了、被换了，或者有人连上来了：收起
+        std::thread::spawn(move || loop {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            let mut g = POPUP.lock().unwrap();
+            let Some(shown) = g.as_ref() else { break };
+            if crate::viewers::count() > 0 || current(&p).map(|c| c.code != shown.code).unwrap_or(true) {
+                *g = None;
+                drop(g);
+                crate::viewers::refresh();
+                break;
+            }
+        });
+    }
+}
+
+/// 设备前的人在浮窗上点了“关闭”（mute）或“全部断开”：收起，mute 时半小时内不再亮
+pub fn popup_dismiss(mute: bool) {
+    if POPUP.lock().unwrap().take().is_none() {
+        return;
+    }
+    if mute {
+        AUTO.lock().unwrap().1 = now() + 1800;
+    }
+    crate::viewers::refresh();
+}
+
+/// 给连接浮窗的那一行（overlay_win.rs / overlay_mac.rs 的 indicator）：没在亮就是 None
+pub fn popup_row() -> Option<Value> {
+    let g = POPUP.lock().unwrap();
+    let s = g.as_ref()?;
+    Some(json!({
+        "sid": "pair", "pair": true, "who": format!("配对码  {} {}", &s.code[..3], &s.code[3..]),
+        "kind": "把这 6 位数字告诉对方", "until": s.exp * 1000, "btn": "关闭",
+        // 副标题只有一行、两百来像素宽：只留账号名，地址不写
+        "head": format!("{} 想连接这台电脑", s.who.split('（').next().map(str::trim).filter(|n| !n.is_empty()).unwrap_or("有新的控制端")),
+    }))
+}
+
 struct Pending {
     sid: String,
     ctl: String,
@@ -94,7 +187,7 @@ fn handle_at(p: &Path, cfg: &crate::config::Config, who: &str, d: &Value) -> Val
                 return err(sid, "配对消息格式不对");
             }
             let Some(mut c) = current(p) else {
-                return err(sid, "这台设备现在没有可用的配对码：请在设备的“设置 → 已授权的控制端”里，或者由已授权的控制端在远控的安全面板里生成一个");
+                return err(sid, "这台设备现在没有可用的配对码：请在那台电脑的客户端首页点“显示配对码”，或者由已授权的控制端在远控的安全面板里生成一个");
             };
             // 每一轮都让对方猜了一次码：先记上再算。用满次数后这个码就作废
             c.tries += 1;

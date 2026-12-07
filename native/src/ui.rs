@@ -546,6 +546,8 @@ async fn open_remote(app: tauri::AppHandle, device: String, name: String, mode: 
         "clip": true,
         // clipBase：读写本机剪贴板里的图片、文件（见 clipnative.rs）
         "clipBase": crate::clipnative::base(),
+        // idn：控制端身份用本程序的钥匙（clipBase 的 /id、/sign），和隧道、文件、终端是同一个身份
+        "idn": true,
         // name：标题栏上显示的名字（有备注就是备注）。命令行直达时传进来的“名字”就是设备码，这时改查设备簿里的备注；
         // 查不到就留空，页面会用设备自己报的名字
         "name": if name.is_empty() || name == device { crate::tunnel_client::book()[device.as_str()]["remark"].as_str().unwrap_or_default().to_string() } else { name.clone() } });
