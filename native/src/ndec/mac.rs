@@ -540,7 +540,20 @@ fn session(video: usize, rx: &Receiver<Msg>, send: &dyn Fn(serde_json::Value)) -
                 rect_on = w >= 1.0 && h >= 1.0;
                 let s = if d > 0.0 { d } else { 1.0 };
                 set_layer(video, |l| unsafe {
-                    let _: () = msg_send![l, setFrame: CGRect { x: x / s, y: y / s, w: w / s, h: h / s }];
+                    // 页面报来的位置以左上角为原点。上一层图层的坐标原点在上还是在下，取决于它和各级上层视图翻转了几次
+                    // （WKWebView 自己是翻转的，系统还会替它的子图层再翻一次），不能假定：问图层本身，原点在下就换算过去。
+                    // 以前假定在上：16:9 的画面在窗口里上下居中时，被画到了离底边同样远的位置，整体上移了一截，
+                    // 看到的位置和实际点到的位置对不上（0.12.89）
+                    let (mut top, hh) = (y / s, h / s);
+                    let sup: *mut AnyObject = msg_send![l, superlayer];
+                    if !sup.is_null() {
+                        let flipped: Bool = msg_send![sup, contentsAreFlipped];
+                        if !flipped.as_bool() {
+                            let b: CGRect = msg_send![sup, bounds];
+                            top = b.h - top - hh;
+                        }
+                    }
+                    let _: () = msg_send![l, setFrame: CGRect { x: x / s, y: top, w: w / s, h: hh }];
                     let _: () = msg_send![l, setHidden: Bool::new(!(rect_on && vis) || shown.0 == 0)];
                 });
             }

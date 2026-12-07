@@ -170,10 +170,18 @@ async fn connect_once(cfg: &mut Config, via: Option<crate::bridge::Found>) -> Re
         caps.push("norelay");
     }
     log::info!("设备身份指纹 {}", crate::identity::fingerprint(&cfg.sk).unwrap_or_default());
+    // 本机能不能编真彩 4:4:4：上线时就告诉服务器，控制端在连接前就知道（不支持的直接不请求、开关置灰），
+    // 不用每次连上试一下再关。查询本身出错（不是“不支持”）时不报，控制端照旧连上后再看
+    static C444: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
+    let c444 = C444.get_or_init(|| match crate::video::c444_caps() {
+        Ok((h264, h265)) => json!({ "h264": h264, "h265": h265 }),
+        Err(e) if e.starts_with("查询") => Value::Null,
+        Err(e) => json!({ "h264": false, "h265": false, "why": e }),
+    });
     out_tx.send(
         json!({ "type": "host", "key": cfg.key, "id": cfg.id, "secret": cfg.secret, "name": cfg.name, "platform": platform, "version": crate::update::VERSION,
                 "via": via.as_ref().map(|b| b.ip.to_string()).unwrap_or_default(), "lans": lans, "nics": crate::wol::nics_json(),
-                "os": crate::status::os_version(), "arch": std::env::consts::ARCH, "caps": caps,
+                "os": crate::status::os_version(), "arch": std::env::consts::ARCH, "caps": caps, "c444": c444,
                 "ident": crate::identity::register_proof(&cfg.sk, &cfg.id) })
             .to_string(),
     )?;

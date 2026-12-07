@@ -1239,6 +1239,8 @@ const deviceList = (u) => {
       acc: canAccess(u, id), gp: !!h && h.info.caps.includes('gpake1'),
       // norelay：它不接受经服务器转发的端口隧道（锁定模式），只走点对点
       norelay: !!h && h.info.caps.includes('norelay'),
+      // c444：它能编哪几种真彩 4:4:4（null = 没报 / 不在线）：控制端连接前据此决定请不请求真彩
+      c444: (h && h.info.c444) || null,
       lan: (h && (h.info.lans || [])[0]) || '', parent,
       // 公网出口只给设备的主人看
       pub: (mine && h && h.info.pub) || '', seen: (d && d.last) || 0,
@@ -1757,6 +1759,8 @@ wssSignal.on('connection', (ws, req) => {
             os: String(m.os || '').slice(0, 80),
             arch: String(m.arch || '').slice(0, 20),
             caps: (Array.isArray(m.caps) ? m.caps : []).filter((x) => typeof x === 'string' && /^[\w.-]{1,20}$/.test(x)).slice(0, 16),
+            // 能编哪几种真彩 4:4:4（0.12.90 起上线时就报；why = 都编不了的原因）。没报 = 不知道，控制端连上后再看
+            c444: m.c444 && typeof m.c444 === 'object' ? { h264: m.c444.h264 === true, h265: m.c444.h265 === true, why: String(m.c444.why || '').slice(0, 200) } : null,
           },
         });
         ws.peerIp = ip;

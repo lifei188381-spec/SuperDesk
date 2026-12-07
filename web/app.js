@@ -754,8 +754,30 @@ const remote = (() => {
   let c444Ok, c444Want = false, c444Told = false;
   const c444On = () => { try { return localStorage.getItem('sd_c444') === '1'; } catch { return false; } };
   const canC444 = (id) => {
-    try { return !!c444Ok && c444On() && (!ndec || ndec.c444) && !PREVIEW && !EXTEND && !sessionStorage.getItem('sd_noc444_' + id); } catch { return false; }
+    try {
+      if (!(!!c444Ok && c444On() && (!ndec || ndec.c444) && !PREVIEW && !EXTEND && !sessionStorage.getItem('sd_noc444_' + id))) return false;
+      // 连接前就知道对方编不了（或者它能编的本机都解不了）：不请求
+      const h = hostC444Known[id];
+      return !(h && (!h.can || !((h.h265 && c444Ok.h265) || (h.h264 && c444Ok.h264))));
+    } catch { return false; }
   };
+  // 连接前就知道的“对方能不能编真彩”：设备列表里带的（被控端 0.12.90 起上线时就报），没有就用上次连上时它说的（按设备、版本记在本机）。
+  // 知道编不了的，这次连接直接不请求真彩、开关置灰，不用每次连上试一下再关
+  const hostC444Known = {};
+  function c444Before(device) {
+    let h = null;
+    const d = device.c444;
+    if (d && typeof d === 'object') h = { can: !!(d.h264 || d.h265), h264: !!d.h264, h265: !!d.h265, why: d.why || '' };
+    else {
+      try {
+        const j = JSON.parse(localStorage.getItem('sd_c444host_' + device.id) || 'null');
+        // 对方版本变了（升级后可能就能编了）：不信旧的
+        if (j && j.ver === (device.version || '')) h = { can: !!j.can, h264: !!j.h264, h265: !!j.h265, why: j.why || '' };
+      } catch {}
+    }
+    if (h) hostC444Known[device.id] = h; else delete hostC444Known[device.id];
+    return h;
+  }
   // 被控端报来的真彩情况（连上时的 "host" 消息、之后变了才发的 "state" 里的 c444 = {can 能不能编, on 画面是不是 4:4:4, why 用不了的原因}）；
   // null = 还没收到，'old' = 被控端版本太旧不报
   let hostC444 = null;
@@ -940,9 +962,12 @@ const remote = (() => {
     if (window.__sdGkSync) window.__sdGkSync();
     // 客户端自己解码时不说“能直接收 H.265”：否则被控端直接发普通 H.265、不装外壳，帧就被网页内核自己解掉，不经过客户端
     wcWant = canWc(device.id);
+    const c444Pre = c444Before(device);
     c444Want = canC444(device.id);
     c444Told = false;
-    hostC444 = null;
+    // 连接前已经知道的先填上（开关马上置灰并说明原因）；连上后被控端报来的会盖掉它
+    hostC444 = c444Pre ? { ...c444Pre, pre: true } : null;
+    if (c444Pre && c444On() && !c444Want) tele('log', 'c444.skip', { can: c444Pre.can, h264: c444Pre.h264, h265: c444Pre.h265 });
     hostInfo = null;
     decSeen = '';
     c444UI();
@@ -1388,13 +1413,17 @@ const remote = (() => {
       if (m.c444 && typeof m.c444 === 'object') {
         hostC444 = m.c444;
         if (lastDev && typeof m.c444.h265 === 'boolean') hostEnc444[lastDev.id] = { h264: !!m.c444.h264, h265: !!m.c444.h265 };
+        // 记在本机：下次连这台（版本没变）时，连接前就知道它能不能编
+        if (lastDev && typeof m.c444.can === 'boolean') {
+          try { localStorage.setItem('sd_c444host_' + lastDev.id, JSON.stringify({ ver: lastDev.version || '', can: m.c444.can, h264: !!m.c444.h264, h265: !!m.c444.h265, why: m.c444.can ? '' : String(m.c444.why || '').slice(0, 200) })); } catch {}
+        }
         c444UI();
       }
     } else if (m.t === 'hstat') {
       // 被控端自己报的发送情况：比浏览器这边的统计可靠（有的内核取不到），也能看出问题出在哪一头
       hstat = { ...m, at: Date.now() };
       // 收到线路统计了还没收到 "host"：被控端版本太旧（0.12.86 以前），不报真彩情况；版本、编码格式等也还在线路统计里
-      if (!hostInfo && hostC444 === null) { hostC444 = 'old'; c444UI(); }
+      if (!hostInfo && (hostC444 === null || hostC444.pre)) { hostC444 = 'old'; c444UI(); }
       // 刚改走中继：跳过头 3 份（刚连上数字不稳），再攒 15 份（约 30 秒）和直连时比
       if (relayEval && lastDev && ++relayEval.n > 3) {
         relayEval.sum += Number(m.loss) || 0;
