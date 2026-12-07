@@ -162,7 +162,8 @@ pub fn answer_data<T: serde::Serialize>(sid: &str, local: &T) -> Value {
 
 /// 本机作被控端：收到控制端的 answer 时调。验它的身份签名，再按本机授权名单判定（authz.rs）。
 /// need：这次会话至少要的权限（authz::Scope::VIEW 等）。放行时给出这个控制端的权限范围，不放行时返回给对方看的原因
-pub fn check_answer(sid: &str, d: &Value, who: &str, guest: bool, need: u8) -> Result<crate::authz::Scope, String> {
+/// ticket：这个访客的密码是和本机直接核对的（access::pake），要凭验过签名的公钥兑掉那张通行票
+pub fn check_answer(sid: &str, d: &Value, who: &str, guest: bool, ticket: bool, need: u8) -> Result<crate::authz::Scope, String> {
     if d["sdp"]["type"] != "answer" {
         return Err("连接描述不是应答，已拒绝".into());
     }
@@ -177,6 +178,15 @@ pub fn check_answer(sid: &str, d: &Value, who: &str, guest: bool, need: u8) -> R
         }
         Some(pk)
     };
+    if guest && ticket {
+        let Some(k) = key else {
+            return Err("凭验证码访问需要控制端出示身份，而本控制端出示不了。请升级后再试".into());
+        };
+        if !crate::access::take_ticket(sid, k) {
+            log::warn!("访客（{who}，指纹 {}）没有有效的通行票", fp_of(k));
+            return Err("验证码的核对已经过期，请重新连接".into());
+        }
+    }
     crate::authz::decide(crate::config::read().auth_mode == "locked", key, who, guest, need)
 }
 

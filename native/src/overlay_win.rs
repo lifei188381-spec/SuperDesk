@@ -903,8 +903,8 @@ fn indicator(v: &Value) {
                 ) else {
                     return;
                 };
-                // 不进远控画面（Win10 2004 起；老系统不认也照常显示）
-                let _ = SetWindowDisplayAffinity(win, WINDOW_DISPLAY_AFFINITY(WDA_EXCLUDE));
+                // 浮窗照常进远控画面：以前设了 WDA_EXCLUDEFROMCAPTURE 不让控制端看到，结果有的采集方式下那块是黑的，
+                // 有的看不见但它还盖在那儿——控制端点那一片点到的是这张看不见的卡片，像是“点不动”
                 UI.with(|u| u.borrow_mut().ind = Some(win));
                 win
             }

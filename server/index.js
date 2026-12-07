@@ -304,9 +304,11 @@ const MIME = {
   '.txt': 'text/plain; charset=utf-8',
   '.map': 'application/json',
   '.mp4': 'video/mp4',
+  // 网页端的软件解码器（web/sddec.wasm）：类型对了浏览器才能边下边编译
+  '.wasm': 'application/wasm',
 };
 // 这些类型压缩后小得多（脚本、样式能到三分之一以下）；图片、视频、字体本身已经压过，不再压
-const GZIP_EXT = new Set(['.html', '.js', '.css', '.json', '.svg', '.webmanifest', '.txt', '.map']);
+const GZIP_EXT = new Set(['.html', '.js', '.css', '.json', '.svg', '.webmanifest', '.txt', '.map', '.wasm']);
 const gzCache = new Map(); // ETag -> 压好的内容。内容变了 ETag 跟着变，旧的按先进先出淘汰
 let gzBytes = 0;
 function gzipped(etag, buf) {
@@ -327,6 +329,9 @@ const VENDOR = {
   '/vendor/xterm.css': 'node_modules/@xterm/xterm/css/xterm.css',
   '/vendor/addon-fit.js': 'node_modules/@xterm/addon-fit/lib/addon-fit.js',
 };
+
+/** http → https 换址交接的密文（见 /api/handoff）：取件码 → { d, ip, at } */
+const handoffs = new Map();
 
 function readBody(req, limit = 4096) {
   return new Promise((resolve, reject) => {
@@ -552,6 +557,31 @@ async function handle(req, res) {
     q.bytes += buf.length;
     if (q.bytes > (u ? AUTHED : ANON)) return send(429, JSON.stringify({ error: '上报太多，稍后再试' }), undefined, noStore);
     return send(200, JSON.stringify(tele.ingestWeb(body, { ip, user: u ? u.name : '', build: webBuild })), undefined, noStore);
+  }
+
+  // http → https 换址时带上本机存储（web/https-up.js）：http 页面把 sd_* 用一次性密钥异或后放在这里换一个取件码，
+  // 密钥只在跳转地址的 # 后面、不会发到服务器，所以这里存的是看不懂的密文。60 秒有效，取一次就删
+  if (url.pathname === '/api/handoff' && req.method === 'POST') {
+    const ip = ipOf(req);
+    for (const [k, v] of handoffs) if (Date.now() - v.at > 60000) handoffs.delete(k);
+    if (handoffs.size >= 300 || [...handoffs.values()].filter((v) => v.ip === ip).length >= 10) return send(429, '{}');
+    const buf = await readBodyBuf(req, 400000);
+    if (!buf) return send(413, '{}');
+    let d = '';
+    try { d = JSON.parse(buf.toString()).d; } catch {}
+    if (typeof d !== 'string' || !/^[A-Za-z0-9+/]*={0,2}$/.test(d)) return send(400, '{}');
+    const code = crypto.randomBytes(16).toString('hex');
+    handoffs.set(code, { d, ip, at: Date.now() });
+    return send(200, JSON.stringify({ code }), undefined, { 'Cache-Control': 'no-store' });
+  }
+  if (url.pathname === '/api/handoff/take' && req.method === 'POST') {
+    let code = '';
+    try { code = String(JSON.parse(await readBody(req, 200)).code || ''); } catch {}
+    const v = handoffs.get(code);
+    handoffs.delete(code);
+    if (!v || Date.now() - v.at > 60000) return send(404, '{}');
+    tele.srv('https.moved', { bytes: v.d.length }, 'info', { ip: ipOf(req) });
+    return send(200, JSON.stringify({ d: v.d }), undefined, { 'Cache-Control': 'no-store' });
   }
 
   if (req.method !== 'GET' && req.method !== 'HEAD') return send(405, '{}');
@@ -1205,6 +1235,10 @@ const deviceList = (u) => {
     out.push({
       id, name: (h && h.info.name) || d.name || '', platform: (h && h.info.platform) || d.platform || '', via: (h && h.info.via) || '', version: (h && h.info.version) || '',
       online: !!h, mine, guestOk: !!h && verAtLeast(h.info.version, 0, 10),
+      // acc：这个账号连它不用密码（自己的、被授权的、管理员）；gp：它能不经服务器核对访客密码（协议第 3.6 节）
+      acc: canAccess(u, id), gp: !!h && h.info.caps.includes('gpake1'),
+      // norelay：它不接受经服务器转发的端口隧道（锁定模式），只走点对点
+      norelay: !!h && h.info.caps.includes('norelay'),
       lan: (h && (h.info.lans || [])[0]) || '', parent,
       // 公网出口只给设备的主人看
       pub: (mine && h && h.info.pub) || '', seen: (d && d.last) || 0,
@@ -1762,18 +1796,23 @@ wssSignal.on('connection', (ws, req) => {
       // 自己账号名下的设备（和管理员）直接连；别人的设备要带访问密码，由那台设备自己校验
       const guest = !canAccess(ws.user, m.device);
       let pass = '';
+      // gp：控制端已经和设备直接核对过密码（协议第 3.6 节），密码不经过这里；放不放行由设备凭通行票和身份签名决定
+      const gp = guest && m.gp === true && h.info.caps.includes('gpake1');
       if (guest) {
-        pass = String(m.pass || '').slice(0, 64);
+        pass = gp ? '' : String(m.pass || '').slice(0, 64);
         if (!verAtLeast(h.info.version, 0, 10)) return tx(ws, { type: 'error', message: '对方的客户端版本太旧，不支持凭设备码访问，请让对方先升级' });
-        if (!pass) return tx(ws, { type: 'error', code: 'need-pass', message: '需要这台设备的验证码或访问密码' });
+        if (!pass && !gp) return tx(ws, { type: 'error', code: 'need-pass', gp: h.info.caps.includes('gpake1'), message: '需要这台设备的验证码或访问密码' });
         // 隧道能进到对方内网：只给自己账号的设备，以及自己主动加了标记的设备
         if (tunnel && !(bookOf(ws.user)[m.device] || {}).tag) return tx(ws, { type: 'error', message: '只有自己账号的设备，或者加了分组标记的设备才能开隧道' });
         // 同一个账号 10 分钟内最多试 20 次，防止拿着设备码挨个猜密码
-        const now = Date.now();
-        const g = (guestTries.get(ws.user.id) || []).filter((t) => now - t < 600e3);
-        if (g.length >= 20) return tx(ws, { type: 'error', message: '尝试太频繁，请 10 分钟后再试' });
-        g.push(now);
-        guestTries.set(ws.user.id, g);
+        // （核对过的不在这里计数：每一轮核对已经在转交时计过了）
+        if (!gp) {
+          const now = Date.now();
+          const g = (guestTries.get(ws.user.id) || []).filter((t) => now - t < 600e3);
+          if (g.length >= 20) return tx(ws, { type: 'error', message: '尝试太频繁，请 10 分钟后再试' });
+          g.push(now);
+          guestTries.set(ws.user.id, g);
+        }
       }
       const sid = crypto.randomUUID();
       const o = m.opts && typeof m.opts === 'object' ? m.opts : {};
@@ -1786,7 +1825,7 @@ wssSignal.on('connection', (ws, req) => {
         mode: String(o.mode || '').slice(0, 20), fps: Number(o.fps) || 0, kbps: Number(o.kbps) || 0, res: Number(o.res) || 0, h265: !!o.h265, view: !!o.view, tunnel,
       }, 'info', { sid, user: ws.user.name, ip: fromIp });
       tx(ws, { type: 'session', sid, device: h.info });
-      tx(h.ws, { type: 'session', sid, opts: m.opts || {}, from: `${ws.user.name}（${fromIp}）`, ...(guest ? { guest: true, pass } : {}) });
+      tx(h.ws, { type: 'session', sid, opts: m.opts || {}, from: `${ws.user.name}（${fromIp}）`, ...(guest ? (gp ? { guest: true, gp: true } : { guest: true, pass }) : {}) });
       audit(ws.user, tunnel ? 'tunnel' : 'connect', h.info.name + (guest ? '（凭访问密码）' : ''), fromIp);
       console.log(`[会话开始] ${ws.user.name}@${fromIp} -> ${h.info.name}`);
     } else if (m.type === 'signal') {
@@ -1820,9 +1859,29 @@ wssSignal.on('connection', (ws, req) => {
       if (!d || !sid || JSON.stringify(d).length > 2048) return fail('配对消息格式不对');
       const h = hosts.get(dev);
       if (!h) return fail('设备不在线');
+      const fromIp = ipOf(req).replace(/^::ffff:/, '');
+      // 访客的验证码 / 访问密码核对（data.k = "guest"，协议第 3.6 节）走同一条转交通道：密码不经过这里，
+      // 这里只管限流。谁都可以对别人的设备发起（本来就是给不同账号的人用的），设备自己决定认不认
+      if (d.k === 'guest') {
+        const gfail = (why, code) => tx(ws, { type: 'pair', device: dev, data: { v: 1, k: 'guest', sid, err: why, ...(code ? { code } : {}) } });
+        if (!verAtLeast(h.info.version, 0, 10)) return gfail('对方的客户端版本太旧，不支持凭设备码访问，请让对方先升级');
+        // nogp：设备太旧，只会核对经服务器带过去的密码；控制端据此决定要不要退回老办法
+        if (!h.info.caps.includes('gpake1')) return gfail('这台设备的版本太旧，不支持不经服务器核对密码', 'nogp');
+        if (d.step === 1) {
+          // 和老办法同一个限额：同一个账号 10 分钟内最多试 20 次；另外每台设备每分钟 10 轮
+          const now = Date.now();
+          const g = (guestTries.get(ws.user.id) || []).filter((t) => now - t < 600e3);
+          const t = (pairTries.get(dev) || []).filter((x) => now - x < 60e3);
+          if (g.length >= 20 || t.length >= 10) return gfail('尝试太频繁，请稍后再试');
+          g.push(now); t.push(now);
+          guestTries.set(ws.user.id, g); pairTries.set(dev, t);
+          tele.srv('guest.try', { dev, user: ws.user.name }, 'info', { ip: fromIp, rate: 'guest', max: 60 });
+        }
+        ws.pairId = ws.pairId || rand(9);
+        return tx(h.ws, { type: 'pair', from: ws.pairId, who: `${ws.user.name}（${fromIp}）`, data: d });
+      }
       if (!canAccess(ws.user, dev)) return fail('只能给自己账号下的设备配对');
       if (!h.info.caps.includes('pair1')) return fail('这台设备的版本太旧，不支持配对码，请先升级');
-      const fromIp = ipOf(req).replace(/^::ffff:/, '');
       // 每一轮只能猜一个码，设备那边每个码最多给 5 轮；这里再限每台设备每分钟 10 轮
       if (d.step === 1) {
         const now = Date.now(), t = (pairTries.get(dev) || []).filter((x) => now - x < 60e3);
@@ -1833,12 +1892,16 @@ wssSignal.on('connection', (ws, req) => {
       }
       ws.pairId = ws.pairId || rand(9);
       tx(h.ws, { type: 'pair', from: ws.pairId, who: `${ws.user.name}（${fromIp}）`, data: d });
+    } else if (m.type === 'tunnel-relay-deny' && role === 'host') {
+      // 设备不接受这次经服务器转发的隧道（锁定模式）：马上关掉等着的那一头，不让它干等 15 秒
+      const p = pendingRelays.get(String(m.rid || ''));
+      if (p && p.device === deviceId) { pendingRelays.delete(String(m.rid)); clearTimeout(p.timer); p.client.resume(); p.client.close(4003, 'norelay'); }
     } else if (m.type === 'pair' && role === 'host') {
       const to = String(m.to || '');
       for (const c of clients) {
         if (c.pairId !== to) continue;
         tx(c, { type: 'pair', device: deviceId, data: m.data });
-        if (m.data && m.data.ok) {
+        if (m.data && m.data.ok && m.data.k !== 'guest') {
           tele.srv('pair.ok', { dev: deviceId, user: c.user && c.user.name, fp: String(m.data.fp || '').slice(0, 30) }, 'info');
           audit(c.user, 'pair', `${(hosts.get(deviceId) || { info: {} }).info.name || deviceId}：用配对码加入授权名单（指纹 ${String(m.data.fp || '').slice(0, 30)}）`, c.peerIp || '');
         }
@@ -2071,6 +2134,7 @@ wssTunnel.on('connection', (ws, req) => {
   const h = hosts.get(device);
   const tu = checkToken(q.get('token') || '');
   if (!tu || !h) return ws.close(4001, 'unauthorized');
+  if (h.info.caps.includes('norelay')) return ws.close(4003, 'norelay');
   const guest = !canAccess(tu, device);
   const pass = guest ? String(q.get('pass') || '').slice(0, 64) : '';
   if (guest && (!pass || !(bookOf(tu)[device] || {}).tag || !verAtLeast(h.info.version, 0, 10))) return ws.close(4001, 'unauthorized');

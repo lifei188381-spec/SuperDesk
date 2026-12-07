@@ -3,6 +3,7 @@
 // 用 CPace（ristretto255 上的 PAKE）：配对码本身不经过任何人，服务器只看到双方各发的一个随机点，
 // 离线猜不出码；每次在线尝试只能猜一个码，设备那边每个码最多给 5 次。成功后双方都确认了对方的公钥
 // （控制端顺带把设备公钥钉住，比“第一次见就信”更强）。
+// 同一套算法也用来核对访客的验证码 / 访问密码（guest，协议第 3.6 节），让密码不经过服务器。
 // 纯 JS + BigInt，不依赖 crypto.subtle（客户端远控窗口是 http 页面，没有它）。和被控端 native/src/pake.rs 逐字节一致。
 (function () {
   'use strict';
@@ -94,47 +95,83 @@
   // 码只认数字：用户输入里的空格、短横线都去掉
   var normCode = function (c) { return String(c || '').replace(/\D/g, ''); };
 
-  // 生成元 G 绑定配对码、设备码、这次配对的编号、控制端公钥
-  async function generator(code, device, sid, ctl) {
-    return fromUniform(await digest('SHA-512', te('sd1-pair-g\n' + code + '\n' + device + '\n' + sid + '\n' + ctl)));
+  // 生成元 G 绑定口令（配对码）、设备码、这一轮的编号、控制端公钥。
+  // label 是用途：'pair' 短码配对；'guest' 凭验证码 / 访问密码来访（协议第 3.6 节）。用途写进哈希前缀，两边的消息互相冒用不了
+  async function generator(label, secret, device, sid, ctl) {
+    return fromUniform(await digest('SHA-512', te('sd1-' + label + '-g\n' + secret + '\n' + device + '\n' + sid + '\n' + ctl)));
   }
-  async function confirmKeys(sid, ctl, dev, yc, yd, k) {
-    var isk = await digest('SHA-512', cat(te('sd1-pair-k\n' + sid + '\n' + ctl + '\n' + dev + '\n'), yc, yd, k));
-    return { dev: await hmac256(isk, te('sd1-pair-dev')), ctl: await hmac256(isk, te('sd1-pair-ctl')) };
+  async function confirmKeys(label, sid, ctl, dev, yc, yd, k) {
+    var isk = await digest('SHA-512', cat(te('sd1-' + label + '-k\n' + sid + '\n' + ctl + '\n' + dev + '\n'), yc, yd, k));
+    return { dev: await hmac256(isk, te('sd1-' + label + '-dev')), ctl: await hmac256(isk, te('sd1-' + label + '-ctl')) };
   }
   function scalar() { return le(crypto.getRandomValues(new Uint8Array(64))) % L; }
 
+  async function beginAs(label, secret, device, ctl, _y, _sid) {
+    var sid = _sid || b64(crypto.getRandomValues(new Uint8Array(16)));
+    var y = _y || scalar(), g = await generator(label, secret, String(device), sid, ctl);
+    var yc = encode(mul(y, g));
+    return { msg: { v: 1, step: 1, sid: sid, ctl: ctl, y: b64(yc) }, st: { label: label, device: String(device), sid: sid, ctl: ctl, y: y, yc: yc } };
+  }
   // 控制端第 1 步：{v, step:1, sid, ctl, y}。ctl 是本控制端的身份公钥（identity.js 的 sd_ck）
   async function begin(device, code, ctl, _y, _sid) {
     code = normCode(code);
     if (code.length < 6) throw new Error('配对码是 6 位数字');
-    var sid = _sid || b64(crypto.getRandomValues(new Uint8Array(16)));
-    var y = _y || scalar(), g = await generator(code, String(device), sid, ctl);
-    var yc = encode(mul(y, g));
-    return { msg: { v: 1, step: 1, sid: sid, ctl: ctl, y: b64(yc) }, st: { device: String(device), sid: sid, ctl: ctl, y: y, yc: yc } };
+    return beginAs('pair', code, device, ctl, _y, _sid);
   }
   // 控制端第 3 步：验设备的确认码，给出自己的确认码和设备公钥。码不对（或被人中间替换）就抛错
   async function answer(st, m) {
-    if (!m || m.sid !== st.sid) throw new Error('配对应答对不上');
+    var what = st.label === 'guest' ? '核对' : '配对';
+    if (!m || m.sid !== st.sid) throw new Error(what + '应答对不上');
     if (m.err) throw new Error(String(m.err));
     var yd = unb64(m.y), pt = decode(yd), dev = String(m.dev || '');
-    if (!pt || isZero(yd) || !/^[A-Za-z0-9_-]{43}$/.test(dev)) throw new Error('配对应答格式不对');
+    if (!pt || isZero(yd) || !/^[A-Za-z0-9_-]{43}$/.test(dev)) throw new Error(what + '应答格式不对');
     var k = encode(mul(st.y, pt));
-    if (isZero(k)) throw new Error('配对应答格式不对');
-    var c = await confirmKeys(st.sid, st.ctl, dev, st.yc, yd, k);
-    if (!eqBytes(c.dev, unb64(m.mac))) throw new Error('配对码不对（或已过期、已用过）');
+    if (isZero(k)) throw new Error(what + '应答格式不对');
+    var c = await confirmKeys(st.label, st.sid, st.ctl, dev, st.yc, yd, k);
+    if (!eqBytes(c.dev, unb64(m.mac))) { var e = new Error(st.label === 'guest' ? '验证码或访问密码不对' : '配对码不对（或已过期、已用过）'); e.wrong = true; throw e; }
     return { msg: { v: 1, step: 3, sid: st.sid, mac: b64(c.ctl) }, dev: dev };
   }
+  var hex = function (u8) { var s = ''; for (var i = 0; i < u8.length; i++) s += (u8[i] < 16 ? '0' : '') + u8[i].toString(16); return s; };
+  // 凭验证码 / 访问密码来访（协议第 3.6 节）：和设备直接核对密码，密码不经过服务器。
+  // ask(data) 把一条消息经服务器转给设备并等它的应答。核对通过返回 'ok'（设备给本控制端的公钥记了一张通行票，
+  // 随后的会话凭 answer 上的身份签名兑掉）；设备太旧不支持返回 'nogp'；密码不对或设备不接受时抛错
+  async function guest(device, pass, ctl, ask) {
+    var sid0 = b64(crypto.getRandomValues(new Uint8Array(16)));
+    var hello = await ask({ v: 1, k: 'guest', step: 0, sid: sid0 });
+    if (hello.code === 'nogp') return 'nogp';
+    if (hello.err) throw new Error(String(hello.err));
+    var kinds = Array.isArray(hello.kinds) ? hello.kinds : [], tries = [];
+    pass = String(pass || '').trim();
+    var digits = pass.replace(/\s/g, '');
+    // 6 位数字先当验证码试；设备两种都认时不对再当固定密码试一次
+    if (kinds.indexOf('temp') >= 0 && /^\d{6}$/.test(digits)) tries.push(['temp', 't:' + digits]);
+    // 设备不存固定密码的明文，只存带盐的哈希：拿哈希当口令，这边凭设备给的盐算出同一个
+    if (kinds.indexOf('fixed') >= 0) tries.push(['fixed', 'f:' + hex(await digest('SHA-256', te('superdesk-access|' + String(hello.salt || '') + '|' + pass)))]);
+    if (!tries.length) throw new Error(kinds.indexOf('temp') >= 0 ? '对方只认 6 位数字的验证码' : '对方不接受凭设备码访问');
+    var last = null;
+    for (var i = 0; i < tries.length; i++) {
+      var b = await beginAs('guest', tries[i][1], device, ctl);
+      b.msg.k = 'guest'; b.msg.kind = tries[i][0];
+      var a;
+      try { a = await answer(b.st, await ask(b.msg)); } catch (e) { if (e.wrong) { last = e; continue; } throw e; }
+      a.msg.k = 'guest';
+      var fin = await ask(a.msg);
+      if (fin && fin.ok) return 'ok';
+      last = new Error(String((fin && fin.err) || '验证码或访问密码不对'));
+    }
+    throw last;
+  }
   // 设备那一侧（被控端在 Rust 里实现同样的步骤；这里给测试和以后的网页被控端用）
-  async function respond(device, code, dev, m, _y) {
+  async function respond(device, code, dev, m, _y) { return respondAs('pair', normCode(code), device, dev, m, _y); }
+  async function respondAs(label, secret, device, dev, m, _y) {
     var yc = unb64(m.y), pt = decode(yc);
     if (!pt || isZero(yc)) throw new Error('bad');
-    var y = _y || scalar(), g = await generator(normCode(code), String(device), m.sid, m.ctl);
+    var y = _y || scalar(), g = await generator(label, secret, String(device), m.sid, m.ctl);
     var yd = encode(mul(y, g)), k = encode(mul(y, pt));
-    var c = await confirmKeys(m.sid, m.ctl, dev, yc, yd, k);
+    var c = await confirmKeys(label, m.sid, m.ctl, dev, yc, yd, k);
     return { msg: { v: 1, step: 2, sid: m.sid, dev: dev, y: b64(yd), mac: b64(c.dev) }, expect: b64(c.ctl) };
   }
 
-  window.SDPAIR = { begin: begin, answer: answer, respond: respond, normCode: normCode,
+  window.SDPAIR = { begin: begin, answer: answer, respond: respond, normCode: normCode, guest: guest, beginAs: beginAs, respondAs: respondAs,
     _r255: { encode: encode, decode: decode, fromUniform: fromUniform, mul: mul, add: add, base: function () { return decode(unb64('4vKuCmq8TnGohKlhxQBRX1jjC2qlgt2NtqZZReCNLXY')); }, consts: { D: D, SQRT_M1: SQRT_M1, SQRT_AD_MINUS_ONE: SQRT_AD_MINUS_ONE, INVSQRT_A_MINUS_D: INVSQRT_A_MINUS_D, ONE_MINUS_D_SQ: ONE_MINUS_D_SQ, D_MINUS_ONE_SQ: D_MINUS_ONE_SQ, P: P } } };
 })();

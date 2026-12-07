@@ -339,7 +339,7 @@ async fn run_inner(
     // 编 H.265，装进 H.264 外壳发送，视频轨照常按 H.264 协商
     let wrap = !hevc && opts["h265wc"] == true && opts["noVideo"] != true && tokio::task::spawn_blocking(video::hevc_available).await.unwrap_or(false);
     let mut video_codec = if hevc || wrap { video::Codec::H265 } else { video::Codec::H264 };
-    // 真彩（4:4:4）：控制端打开了“真彩”、并实测过自己能用 WebCodecs 解哪几种 4:4:4（opts.c444 = {h265, h264}），
+    // 真彩（4:4:4）：控制端打开了“真彩”、并实测过自己能解哪几种 4:4:4（opts.c444 = {h265, h264, prefer}：WebCodecs、客户端自带解码器或网页里的软件解码器），
     // 本机又能硬件编（Windows 的 NVIDIA 显卡；Apple 芯片的 Mac 只编 H.265 4:4:4）时启用。码流一律装进 H.264 外壳（浏览器的 WebRTC 解码器都只出 4:2:0），
     // 里面优先放 H.265 4:4:4（控制端能硬解），否则 H.264 4:4:4（Chromium 软解，也保留全部色度）
     let c444_want = opts["c444"].is_object() && opts["noVideo"] != true;
@@ -349,13 +349,15 @@ async fn run_inner(
     } else {
         Err("这次连接不传画面".into())
     };
+    // 控制端可以说偏向哪种（opts.c444.prefer = "h264"）：比如浏览器自己能解 H.264 4:4:4、H.265 4:4:4 只能用网页里的软件解码器（WebAssembly）时
     let c444_codec = c444_caps.as_ref().ok().filter(|_| c444_want).and_then(|&(h264, h265)| {
-        if opts["c444"]["h265"] == true && h265 {
-            Some(video::Codec::H265)
-        } else if opts["c444"]["h264"] == true && h264 {
-            Some(video::Codec::H264)
-        } else {
-            None
+        let ok265 = opts["c444"]["h265"] == true && h265;
+        let ok264 = opts["c444"]["h264"] == true && h264;
+        match (ok265, ok264) {
+            (true, true) if opts["c444"]["prefer"] == "h264" => Some(video::Codec::H264),
+            (true, _) => Some(video::Codec::H265),
+            (_, true) => Some(video::Codec::H264),
+            _ => None,
         }
     });
     // 不能用真彩的原因（控制端开关上显示）：本机编不了，或者本机能编的格式控制端都解不了
@@ -587,7 +589,7 @@ async fn run_inner(
                 if d["sdp"].is_object() {
                     diag.say("rsdp", d["sdp"]["type"].clone());
                     // 控制端身份 + 本机授权名单：不在名单里（锁定模式）或签名不对，告诉对方原因后结束
-                    match crate::identity::check_answer(sid, &d, &who_name, opts["_guest"] == true, need) {
+                    match crate::identity::check_answer(sid, &d, &who_name, opts["_guest"] == true, opts["_gp"] == true, need) {
                         Err(why) => {
                             diag.say("authz-deny", json!(why));
                             // pair：被锁定模式拒在名单外，控制端可以改用配对码（pair.rs）
@@ -739,6 +741,8 @@ struct Live {
     fps_cap: AtomicU32,
     /// 正在采的屏幕的刷新率（Hz，0 = 不知道）：屏幕采集每秒最多出这么多帧
     screen_hz: AtomicU32,
+    /// 现在这个分辨率跑满目标帧率要多少码率（kbps，0 = 还不知道）：自动码率的快车道据此放宽门槛
+    need_kbps: AtomicU32,
     /// 自动码率算出来的当前目标（kbps）
     target: AtomicU32,
     /// 累计发出的帧数、字节数、取帧加编码的耗时（微秒）
@@ -767,6 +771,7 @@ impl Default for Live {
             loss_permille: AtomicU32::new(0),
             fps_cap: AtomicU32::new(0),
             screen_hz: AtomicU32::new(0),
+            need_kbps: AtomicU32::new(0),
             target: AtomicU32::new(0),
             frames: AtomicU32::new(0),
             bytes: AtomicU64::new(0),
@@ -831,6 +836,7 @@ async fn rate_control(
                 sent_win.pop_front();
             }
             rc.set_sent(sent_win.iter().copied().fold(0.0, f64::max).max(1.0));
+            rc.set_need(live.need_kbps.load(Ordering::Relaxed) as f64);
         }
         let report = pc.get_stats(Instant::now(), StatsSelector::None).await;
         // 只看视频；开了前向纠错时修复流也可能有一份接收报告：取收包最多的那份（媒体流）
@@ -1483,6 +1489,9 @@ fn video_thread(
         // 屏幕刷新率：控制端要的帧率比它高时，多出来的部分采不到（控制端据此提示“屏幕 60Hz”，而不是笼统的“限 60 帧”）
         let hz = crate::displays::refresh_hz(&crate::displays::capture_target());
         live.screen_hz.store(hz, Ordering::Relaxed);
+        // 屏幕刷新率比要的帧率低时，按实际采得到的帧数算
+        let reach = if hz > 0 { cfg.fps.min(hz) } else { cfg.fps };
+        live.need_kbps.store(crate::netq::need_kbps(w, h, reach) as u32, Ordering::Relaxed);
         if hz > 0 && hz < cfg.fps {
             log::info!("屏幕刷新率 {hz}Hz，低于要的 {} 帧：最多只能采到 {hz} 帧", cfg.fps);
         }

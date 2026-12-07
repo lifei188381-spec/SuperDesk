@@ -128,6 +128,34 @@ mod macmouse {
         *LAST.lock().unwrap() = Some((x, y, Instant::now()));
     }
 
+    /// 相对移动（锁鼠 / 游戏转视角）：从系统当前位置挪 (dx, dy)，位移量直接填这次的 dx、dy。
+    /// 不能像 move_to 那样用“目标坐标减上次发出的坐标”：指针被游戏定住或顶在屏幕边上时系统位置不动，
+    /// 那样算出来是“这次的 dx 减上次的 dx”，一直往一个方向转会越转越慢、转不动（游戏读的就是这个位移量）
+    pub fn move_by(dx: f64, dy: f64, held: &HashSet<u64>) {
+        let (t, b) = if held.contains(&0) {
+            (6, 0) // LeftMouseDragged
+        } else if held.contains(&2) {
+            (7, 1) // RightMouseDragged
+        } else if held.contains(&1) {
+            (27, 2) // OtherMouseDragged
+        } else {
+            (5, 0) // MouseMoved
+        };
+        let (x, y) = location();
+        let (x, y) = (x + dx, y + dy);
+        unsafe {
+            let e = CGEventCreateMouseEvent(std::ptr::null(), t, Pt { x, y }, b);
+            if e.is_null() {
+                return;
+            }
+            CGEventSetIntegerValueField(e, 4, dx.round() as i64); // kCGMouseEventDeltaX
+            CGEventSetIntegerValueField(e, 5, dy.round() as i64); // kCGMouseEventDeltaY
+            CGEventPost(0, e); // kCGHIDEventTap
+            CFRelease(e);
+        }
+        *LAST.lock().unwrap() = Some((x, y, Instant::now()));
+    }
+
     /// 本进程上一次发出去的指针坐标（0.3 秒内有效，过了就以系统当前位置为准：本机的人可能动过鼠标）
     static LAST: std::sync::Mutex<Option<(f64, f64, Instant)>> = std::sync::Mutex::new(None);
     fn last_pos() -> (f64, f64) {
@@ -258,10 +286,7 @@ fn worker(rx: mpsc::Receiver<Job>, sel: crate::displays::Selection) {
                             rel_rest = (fx - dx, fy - dy);
                             if dx != 0.0 || dy != 0.0 {
                                 #[cfg(target_os = "macos")]
-                                {
-                                    let (x, y) = macmouse::location();
-                                    macmouse::move_to(x + dx, y + dy, &buttons);
-                                }
+                                macmouse::move_by(dx, dy, &buttons);
                                 #[cfg(not(target_os = "macos"))]
                                 let _ = enigo.move_mouse(dx as i32, dy as i32, Coordinate::Rel);
                             }

@@ -159,37 +159,50 @@
          元素 id 都没改（mobile.js 和客户端自测脚本按 id 找），只是挪了位置 -->
     <!-- 画质：按钮上显示当前的选择 -->
     <span class="tb-more">
-      <button id="r-set" data-pop="r-set-pop" aria-haspopup="true" aria-expanded="false" title="画质：码率、帧率、分辨率、本机显示方式"><span id="r-set-sum">画质</span> ▾</button>
+      <button id="r-set" data-pop="r-set-pop" aria-haspopup="true" aria-expanded="false" title="模式和画质：办公 / 游戏 / 自定义，码率、帧率、分辨率、色彩"><span id="r-set-sum">画质</span> ▾</button>
       <div id="r-set-pop" class="tb-pop set right" hidden>
-        <div class="tb-cap">画质</div>
-        <label><span>码率</span>
-        <select id="r-quality" title="码率">
-          <option value="4000">流畅 4M</option>
-          <option value="10000" selected>高清 10M</option>
-          <option value="25000">超清 25M</option>
-          <option value="50000">原画 50M</option>
+        <!-- 画质和模式是一个面板：最上面选 办公 / 游戏 / 自定义。办公、游戏各是一组默认值（档位 + 按键鼠标怎么发），点一下整组切换；
+             手动改了下面任何一档就自动跳到“自定义”。逻辑见 app.js 的“画质 + 模式一体化面板” -->
+        <span id="r-prof" class="tb-seg prof-seg" role="radiogroup" aria-label="模式">
+          <label title="办公：清晰优先。自动码率、60 帧、原生分辨率、真彩（能用时），本机快捷键保留"><input type="radio" name="r-prof" value="office" checked><span>办公</span></label>
+          <label title="游戏：流畅优先。自动码率、对方屏幕能到的最高帧率、分辨率最高 2K、标准色彩，按键全部发给远端、鼠标可锁定"><input type="radio" name="r-prof" value="game"><span>游戏</span></label>
+          <label title="自定义：每一档自己选，本机记住"><input type="radio" name="r-prof" value="custom"><span>自定义</span></label>
+        </span>
+        <div id="r-prof-note" class="prof-note"></div>
+        <!-- 码率 / 帧率 / 分辨率：界面上是档位条（app.js 按下拉框的选项生成，到不了的档位置灰并在下面写原因）。
+             三个下拉框留着不显示：档位条改它们的值并派发 change，别处照旧按 id 读写 -->
+        <div class="tb-sec"><div class="tb-cap">画质</div>
+        <div class="tb-line tier-row"><span><svg class="mi" viewBox="0 0 24 24"><path d="M4 18a8 8 0 1 1 16 0"/><path d="M12 18l4.2-5.6"/><path d="M12 18h.01"/></svg>码率</span>
+        <select id="r-quality" title="码率" hidden>
+          <option value="0" data-s="自动">自动码率</option>
+          <option value="4000" data-s="4M">流畅 4M</option>
+          <option value="10000" data-s="10M" selected>高清 10M</option>
+          <option value="25000" data-s="25M">超清 25M</option>
+          <option value="50000" data-s="50M">原画 50M</option>
         </select>
-        </label>
-        <label><span>帧率</span>
-        <select id="r-fps" title="帧率">
-          <option value="30">30 帧</option>
-          <option value="60" selected>60 帧</option>
-          <option value="120">120 帧</option>
+        </div>
+        <div class="tb-line tier-row"><span><svg class="mi" viewBox="0 0 24 24"><rect x="3" y="5.5" width="18" height="13" rx="2"/><path d="M8 5.5v13M16 5.5v13M3 10h5M3 14h5M16 10h5M16 14h5"/></svg>帧率</span>
+        <select id="r-fps" title="帧率" hidden>
+          <option value="30" data-s="30">30 帧</option>
+          <option value="60" data-s="60" selected>60 帧</option>
+          <option value="120" data-s="120">120 帧</option>
         </select>
-        </label>
-        <label><span>画面分辨率</span>
-        <select id="r-res" title="分辨率上限">
-          <option value="0">原生分辨率</option>
-          <option value="2160">最高 4K</option>
-          <option value="1440" selected>最高 2K</option>
-          <option value="1080">最高 1080p</option>
-          <option value="720">最高 720p</option>
+        </div>
+        <div class="tb-line tier-row"><span><svg class="mi" viewBox="0 0 24 24"><rect x="3" y="4.5" width="18" height="12.5" rx="2"/><path d="M8.5 20.5h7M12 17v3.5"/></svg>画面分辨率</span>
+        <select id="r-res" title="分辨率上限" hidden>
+          <option value="0" data-s="原生">原生分辨率</option>
+          <option value="2160" data-s="4K">最高 4K</option>
+          <option value="1440" data-s="2K" selected>最高 2K</option>
+          <option value="1080" data-s="1080p">最高 1080p</option>
+          <option value="720" data-s="720p">最高 720p</option>
         </select>
-        </label>
+        </div>
+        </div>
+        <div class="tb-sec"><div class="tb-cap">显示</div>
         <!-- 色彩：标准 / 真彩两段单选（图标 + 文字）。真彩 = 4:4:4 编码，小字、红字、细线边缘不发虚（被控端要有 NVIDIA 显卡，或 Apple 芯片的 Mac）。
              用不了时“真彩”置灰，旁边的 ⓘ 悬停（手机上点）看原因；开着时“画质”按钮描七彩流光边。#r-c444 仍是“真彩”那个输入框（checked = 开） -->
         <div id="r-c444-row" class="tb-line">
-          <span>色彩</span>
+          <span><svg class="mi" viewBox="0 0 24 24"><path d="M12 3.5c3 3.6 5.5 6.6 5.5 10a5.5 5.5 0 0 1-11 0c0-3.4 2.5-6.4 5.5-10z"/><path d="M9.3 14.2a2.8 2.8 0 0 0 2.2 2.6"/></svg>色彩</span>
           <span id="r-c444-seg" class="tb-seg c444-seg" role="radiogroup" aria-label="色彩">
             <label title="普通画质（4:2:0）：码率省，适合游戏和视频"><input type="radio" name="r-c444-seg" id="r-c444-std" value="std" checked><span><svg class="c4-i" viewBox="0 0 16 16"><circle cx="8" cy="8" r="5.5"/><path d="M8 2.5v11"/></svg>标准</span></label>
             <label id="r-c444-lab" title="4:4:4 真彩：文字、表格、细线的颜色边缘不发虚，适合办公和设计；码率略高。切换时会重连一次，本机记住"><input type="radio" name="r-c444-seg" id="r-c444" value="c444"><span><svg class="c4-i" viewBox="0 0 16 16"><path d="M8 2.2 13.5 12H2.5Z"/><path d="M10.6 7.3 14 6M11.6 9.2l2.8.4M12 11.2l2 1.2"/></svg>真彩</span></label>
@@ -200,27 +213,33 @@
           </span>
         </div>
         <!-- 画面在本机怎么摆：适应窗口（等比缩放铺满，对方分辨率低时放大）/ 原始大小（一个像素对一个像素，放不下才缩小）。只改本机显示，不动对方 -->
-        <label id="r-scale-row"><span>本机显示</span>
+        <label id="r-scale-row"><span><svg class="mi" viewBox="0 0 24 24"><rect x="3" y="4.5" width="18" height="15" rx="2"/><path d="M13.5 8.5H17V12M10.5 15.5H7V12"/></svg>本机显示</span>
           <button id="r-scale" type="button" title="适应窗口"><svg class="i-fit" viewBox="0 0 16 16"><path d="M9.5 2.5h4v4M13.5 2.5l-4.5 4.5M6.5 13.5h-4v-4M2.5 13.5 7 9"/></svg><b class="i-one">1:1</b><span class="t-fit">适应窗口</span><span class="t-one">原始大小</span></button>
         </label>
-      </div>
-    </span>
-    <!-- 输入：键盘鼠标相关的都在这里。按钮上显示当前模式（办公 / 游戏），游戏模式时描金边 -->
-    <span class="tb-more">
-      <button id="r-in" data-pop="r-in-pop" aria-haspopup="true" aria-expanded="false" title="输入：办公 / 游戏模式、组合键、锁鼠、屏幕键盘、键位互换"><svg class="tb-i" viewBox="0 0 24 24"><rect x="2.5" y="6" width="19" height="12" rx="2"/><path d="M6 10h.01M9.5 10h.01M13 10h.01M16.5 10h.01M8 14h8"/></svg><span id="r-in-sum">办公</span> ▾</button>
-      <div id="r-in-pop" class="tb-pop set right" hidden>
-        <div class="tb-cap">输入</div>
-        <!-- 模式：办公 / 游戏，两段的单选开关。下拉框 #r-mode 留着不显示，脚本照旧读写它，开关跟着它走 -->
-        <div class="tb-line"><span>模式</span>
-          <span id="r-mode-seg" class="tb-seg" role="radiogroup" aria-label="模式" title="办公：键位照本机习惯；游戏：按键一律发远端、鼠标可锁定">
-            <label><input type="radio" name="r-mode-seg" value="office" checked><span>办公</span></label>
-            <label><input type="radio" name="r-mode-seg" value="game"><span>游戏</span></label>
+        </div>
+        <!-- 按键鼠标：只在“自定义”下显示（办公、游戏两个预设跟着模式走）。#r-mode 只有 office / game 两个值，由这一行决定；
+             下拉框 #r-mode 留着不显示，脚本照旧读写它 -->
+        <div class="tb-sec" id="r-km-sec" hidden><div class="tb-cap">按键鼠标</div>
+        <div class="tb-line"><span><svg class="mi" viewBox="0 0 24 24"><rect x="2.5" y="6" width="19" height="12" rx="2"/><path d="M6 10h.01M9.5 10h.01M13 10h.01M16.5 10h.01M8 14h8"/></svg>快捷键</span>
+          <span id="r-mode-seg" class="tb-seg" role="radiogroup" aria-label="按键鼠标">
+            <label title="键位照本机习惯，系统快捷键留给本机"><input type="radio" name="r-mode-seg" value="office" checked><span>本机保留</span></label>
+            <label title="按键一律发给远端（含系统快捷键），鼠标可锁定"><input type="radio" name="r-mode-seg" value="game"><span>全部发给远端</span></label>
             <select id="r-mode" title="模式" hidden>
               <option value="office">办公</option>
               <option value="game">游戏</option>
             </select>
           </span>
         </div>
+        </div>
+        <!-- 最底下一行：实际跑到多少、卡在哪（连上并收到统计后才有） -->
+        <div id="r-live" class="q-live" hidden></div>
+      </div>
+    </span>
+    <!-- 输入：组合键、锁鼠、屏幕键盘等。办公 / 游戏模式搬到“画质”面板里了，按钮上不再显示模式（#r-in-sum 留着不显示） -->
+    <span class="tb-more">
+      <button id="r-in" data-pop="r-in-pop" aria-haspopup="true" aria-expanded="false" title="输入：组合键、锁鼠、屏幕键盘、键位互换（办公 / 游戏模式在“画质”面板最上面）"><svg class="tb-i" viewBox="0 0 24 24"><rect x="2.5" y="6" width="19" height="12" rx="2"/><path d="M6 10h.01M9.5 10h.01M13 10h.01M16.5 10h.01M8 14h8"/></svg><span id="r-in-sum" hidden>办公</span>输入 ▾</button>
+      <div id="r-in-pop" class="tb-pop set right" hidden>
+        <div class="tb-cap">输入</div>
         <label><span>发送组合键</span>
         <select id="r-keys" title="发送组合键">
           <option value="">选一个发送…</option>
@@ -285,9 +304,10 @@
     <button id="r-spk" class="ico" hidden></button>
     <button id="r-mic" class="ico" hidden></button>
     <button id="r-full" class="ico" title="全屏"><svg viewBox="0 0 24 24"><path d="M4 9V5a1 1 0 0 1 1-1h4M15 4h4a1 1 0 0 1 1 1v4M20 15v4a1 1 0 0 1-1 1h-4M9 20H5a1 1 0 0 1-1-1v-4"/></svg></button>
-    <!-- 连接状态：信号图标 + 直连/中继 + 延迟；鼠标移上去展开详情，点一下可以钉住 -->
+    <!-- 连接状态：信号图标 + 直连/中继 + 延迟（宽度固定，延时位数变了不挤动左边的按钮）；点一下展开详情，点别处收起。
+         手机上 mobile.js 把这一块从标题栏里拿出来，单独浮在画面上方 -->
     <div id="hudw" hidden>
-    <div id="hud-ico" title="连接质量（悬停看详情，点击钉住）"><svg width="18" height="14" viewBox="0 0 20 16"><rect x="0" y="11" width="3.5" height="5" rx="1"/><rect x="5.5" y="7.5" width="3.5" height="8.5" rx="1"/><rect x="11" y="4" width="3.5" height="12" rx="1"/><rect x="16.5" y="0" width="3.5" height="16" rx="1"/></svg><span id="hud-tag"></span></div>
+    <div id="hud-ico" title="连接质量（点击看详情）"><svg width="18" height="14" viewBox="0 0 20 16"><rect x="0" y="11" width="3.5" height="5" rx="1"/><rect x="5.5" y="7.5" width="3.5" height="8.5" rx="1"/><rect x="11" y="4" width="3.5" height="12" rx="1"/><rect x="16.5" y="0" width="3.5" height="16" rx="1"/></svg><span id="hud-tag"></span></div>
     <div id="hud"></div>
   </div>
     <button id="r-close" class="danger">断开</button>

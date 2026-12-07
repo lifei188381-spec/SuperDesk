@@ -255,6 +255,8 @@ pub struct RateCtl {
     nc_level: f64,
     /// 最近几秒实际发出去的码率（kbps）里最高的那个；0 = 调用方没给（按老规矩走）。见 `set_sent`
     sent: f64,
+    /// 现在这个分辨率跑满目标帧率要多少码率（kbps）；0 = 调用方没给（快车道按老的固定门槛走）。见 `set_need`
+    need: f64,
 }
 
 /// 判定“丢包与码率无关”后，这么多份报告（约每秒一份）里不因丢包降码率
@@ -262,7 +264,7 @@ const NC_REPORTS: u32 = 30;
 
 impl RateCtl {
     pub fn new(start: f64) -> Self {
-        Self { cur: start, ceiling: f64::MAX, min_rtt: f64::MAX, clean: 0, over: 0, recent: VecDeque::new(), loss_avg: 0.0, probe: None, nc: 0, nc_level: 0.0, sent: 0.0 }
+        Self { cur: start, ceiling: f64::MAX, min_rtt: f64::MAX, clean: 0, over: 0, recent: VecDeque::new(), loss_avg: 0.0, probe: None, nc: 0, nc_level: 0.0, sent: 0.0, need: 0.0 }
     }
 
     /// 告诉它最近实际发了多少（kbps，取最近几秒的峰值）。目标码率只是上限，画面不怎么动时编码器用不到：
@@ -271,6 +273,22 @@ impl RateCtl {
     /// 所以：往上加不超过实际用到的两倍（没被用到的码率等于没验证过）；往下降从实际在发的码率算起
     pub fn set_sent(&mut self, kbps: f64) {
         self.sent = kbps.max(0.0);
+    }
+
+    /// 告诉它现在这个分辨率跑满目标帧率要多少码率（kbps，用 `need_kbps` 算）。快车道的门槛据此放宽：
+    /// 固定的 12M 是按 2K 定的，4K 每帧要的码率是 2K 的两倍多，画面不动时目标停在 12M，帧率上限只有 48
+    pub fn set_need(&mut self, kbps: f64) {
+        self.need = kbps.max(0.0);
+    }
+
+    /// 快车道里“没用到也允许加到”的码率：一般是 FAST_FREE_KBPS；往返极短（局域网）而这个分辨率跑满帧率要得更多时，
+    /// 放到够跑满帧率为止（封顶 FAST_FREE_MAX_KBPS）。同城公网（十几到几十毫秒）上行未必有这么多，仍用老门槛
+    fn fast_free(&self, rtt: f64) -> f64 {
+        if rtt < FAST_LAN_RTT && self.need > FAST_FREE_KBPS {
+            self.need.min(FAST_FREE_MAX_KBPS)
+        } else {
+            FAST_FREE_KBPS
+        }
     }
 
     /// 降码率的起点：目标比实际发的高出一截时，从实际发的算
@@ -400,14 +418,17 @@ impl RateCtl {
             };
             // 快车道：往返很短、一个包没丢、从没出过问题（同城直连、局域网）。这种线路几乎总扛得住十几兆，
             // 却要从 2.5M 起步、画面不动时还不许加，实测连上后 60 秒帧率上限才从 22 爬到 120（2K 每帧要的码率高），
-            // 一重连又从头来。快车道直接跳到 FAST_START_KBPS、每份报告都加，“没用到不加”的门槛也放到 FAST_FREE_KBPS；
+            // 一重连又从头来。快车道直接跳到 FAST_START_KBPS、每份报告都加，“没用到不加”的门槛也放到 FAST_FREE_KBPS
+            // （局域网上按分辨率再放宽，见 fast_free）；
             // 真冲过了线路容量会丢包，上面的分支照常降下来
             let fast = self.ceiling >= f64::MAX && loss == 0.0 && rtt > 0.0 && rtt < FAST_RTT;
-            let free = if fast { FAST_FREE_KBPS } else { START_KBPS };
+            let free = if fast { self.fast_free(rtt) } else { START_KBPS };
+            // 第一份报告跳到门槛的一半（老门槛下就是 FAST_START_KBPS）
+            let start = (free / 2.0).max(FAST_START_KBPS);
             // 目标已经是实际用到的两倍以上：再加也没人用，先停在这儿，等画面动起来、真用上了再接着加
             let unused = self.sent > 0.0 && cur > (self.sent * 2.0).max(free);
-            if fast && cur < FAST_START_KBPS {
-                FAST_START_KBPS
+            if fast && cur < start {
+                start
             } else if (self.clean > 2 || fast) && !unused {
                 cur * step
             } else {
@@ -427,11 +448,22 @@ const FAST_RTT: f64 = 0.04;
 const FAST_START_KBPS: f64 = 6000.0;
 /// 快车道里“没用到也允许加到”的码率（kbps）：2K 下帧率上限约 108，画面一动就有足够的码率，不用再等爬升
 const FAST_FREE_KBPS: f64 = 12000.0;
+/// 往返低于这个（秒）算局域网：快车道的门槛按分辨率放宽到够跑满目标帧率（4K 60 帧约 15M，4K 120 帧约 30M）
+const FAST_LAN_RTT: f64 = 0.01;
+/// 按分辨率放宽后的封顶（kbps）
+const FAST_FREE_MAX_KBPS: f64 = 30000.0;
 
-/// 码率太低时降帧率保清晰度：每帧至少分到这么多比特每像素（屏幕内容，经验值）。
+/// 每帧至少分到这么多比特每像素（屏幕内容，经验值）：帧率上限和快车道门槛都按它算
+const BPP: f64 = 0.03;
+
+/// 这个分辨率跑满 fps 帧要多少码率（kbps）：再低 `fps_cap` 就会限帧率
+pub fn need_kbps(w: u32, h: u32, fps: u32) -> f64 {
+    (w.max(1) * h.max(1)) as f64 * BPP * fps as f64 / 1000.0
+}
+
+/// 码率太低时降帧率保清晰度：每帧至少分到 BPP 这么多比特每像素。
 /// 例：1080p、2Mbps → 约 32 帧；1Mbps → 约 16 帧；1440p、2.5Mbps → 约 22 帧。丢包很重时再压到 20 帧以内，给纠错和重传腾出带宽
 pub fn fps_cap(kbps: u32, w: u32, h: u32, want: u32, loss: f64) -> u32 {
-    const BPP: f64 = 0.03;
     let px = (w.max(1) * h.max(1)) as f64;
     let by_rate = (kbps as f64 * 1000.0 / (px * BPP)) as u32;
     let mut fps = by_rate.clamp(10, want.max(10));
@@ -465,6 +497,39 @@ mod tests {
         far.set_sent(500.0);
         far.on_report(0.0, 0.06, 300.0, 50_000.0);
         assert_eq!(far.cur, 2500.0);
+    }
+
+    #[test]
+    fn fast_lane_scales_with_resolution_on_lan() {
+        // 4K 60 帧、局域网（往返 3 毫秒）、画面不怎么动：门槛放到够跑满 60 帧，不再停在 12M（帧率上限 48）
+        let need = need_kbps(3840, 2160, 60);
+        let run = |need: f64, rtt: f64| {
+            let mut rc = RateCtl::new(2500.0);
+            rc.set_sent(500.0);
+            rc.set_need(need);
+            let first = rc.on_report(0.0, rtt, 300.0, 50_000.0);
+            for _ in 0..9 {
+                rc.on_report(0.0, rtt, 300.0, 50_000.0);
+            }
+            (first, rc.cur)
+        };
+        let (first, cur) = run(need, 0.003);
+        assert_eq!(first, need / 2.0);
+        assert!(cur >= need && cur <= need * 1.2, "4K 局域网 10 份报告后 {cur}");
+        assert_eq!(fps_cap(cur as u32, 3840, 2160, 60, 0.0), 60);
+        // 4K 120 帧要 30M 左右：封顶 FAST_FREE_MAX_KBPS
+        let (_, cur) = run(need_kbps(3840, 2160, 120), 0.003);
+        assert!(cur >= 25_000.0 && cur <= FAST_FREE_MAX_KBPS * 1.2, "4K 120 帧 {cur}");
+        // 同城公网（往返 20 毫秒）：4K 也还是老门槛
+        let (first, cur) = run(need, 0.02);
+        assert_eq!(first, FAST_START_KBPS);
+        assert!(cur <= FAST_FREE_KBPS * 1.2, "同城 4K {cur}");
+        // 2K 60 帧、1080p：要的不到 12M，局域网上和以前一样
+        for n in [need_kbps(2560, 1440, 60), need_kbps(1920, 1080, 120)] {
+            let (first, cur) = run(n, 0.003);
+            assert_eq!(first, FAST_START_KBPS);
+            assert!(cur >= 10_000.0 && cur <= FAST_FREE_KBPS * 1.2, "2K 及以下 {cur}");
+        }
     }
 
     #[test]

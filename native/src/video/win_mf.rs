@@ -135,7 +135,9 @@ struct WgcCapture {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     pool: Direct3D11CaptureFramePool,
-    _session: GraphicsCaptureSession,
+    session: GraphicsCaptureSession,
+    /// 上次按哪一版“指针怎么画”（cursor::generation）设的“画面里带不带指针”
+    cursor_gen: u32,
     staging: Option<(ID3D11Texture2D, u32, u32)>,
     out: (usize, usize),
 }
@@ -195,15 +197,24 @@ impl WgcCapture {
             item.Size()?,
         )?;
         let session = pool.CreateCaptureSession(&item)?;
-        let _ = session.SetIsCursorCaptureEnabled(true);
+        // 画面里带不带指针跟着 cursor::need_baked 走：控制端自己画指针时还带着，就会看到两个指针。
+        // 这个开关 Windows 10 2004 起才有，旧系统设不了就忽略（画面里一直带指针）
+        let cursor_gen = crate::cursor::generation();
+        let _ = session.SetIsCursorCaptureEnabled(crate::cursor::need_baked());
         // Windows 11 起可以去掉采集时屏幕四周的黄框；旧系统不支持就忽略
         let _ = session.SetIsBorderRequired(false);
         session.StartCapture()?;
-        Ok(Self { device, context, pool, _session: session, staging: None, out: (out_w, out_h) })
+        Ok(Self { device, context, pool, session, cursor_gen, staging: None, out: (out_w, out_h) })
     }
 
     /// 取下一帧并转成目标尺寸的 NV12；只在画面有变化时才有新帧
     fn next(&mut self, timeout: Duration) -> Option<Vec<u8>> {
+        // “指针怎么画”变了（控制端改成自己画，或反过来）：跟着开关画面里的指针
+        let gen = crate::cursor::generation();
+        if gen != self.cursor_gen {
+            self.cursor_gen = gen;
+            let _ = self.session.SetIsCursorCaptureEnabled(crate::cursor::need_baked());
+        }
         let deadline = Instant::now() + timeout;
         let frame = loop {
             if let Ok(f) = self.pool.TryGetNextFrame() {

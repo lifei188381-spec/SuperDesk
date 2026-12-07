@@ -438,7 +438,9 @@ fn expand_wildcard(wildcard: SocketAddr, out: &mut Vec<BindAddr>) {
             continue;
         }
         let ip = addr.ip();
-        if ip.is_loopback() || ip.is_unspecified() || is_link_local(&ip) {
+        // SuperDesk：198.18.0.0/15 是 Clash / Surge 等代理软件 TUN 虚拟网卡的假地址，绑上去发包只会
+        // “No route to host”，候选也只在本机有意义（对端那边已经忽略这种候选，见 tunnel::is_fake_candidate）
+        if ip.is_loopback() || ip.is_unspecified() || is_link_local(&ip) || matches!(ip, IpAddr::V4(v) if v.octets()[0] == 198 && (v.octets()[1] & 0xfe) == 18) {
             continue;
         }
         usable += 1;

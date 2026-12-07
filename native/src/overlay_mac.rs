@@ -1260,8 +1260,10 @@ fn layout_indicator() {
                 if let Some(subl) = subl {
                     let cnt: usize = msg_send![&subl, count];
                     let tag = nsstring("sd");
-                    for k in 0..cnt {
-                        let l: Retained<AnyObject> = msg_send![&subl, objectAtIndex: k];
+                    // 先把图层都取出来再摘：sublayers 给的是“活”的数组，边摘边按下标取会越界，
+                    // 系统直接 abort 整个浮窗进程（点折叠、连接数变化时卡片整张消失）
+                    let all: Vec<Retained<AnyObject>> = (0..cnt).map(|k| msg_send![&subl, objectAtIndex: k]).collect();
+                    for l in all {
                         let name: Option<Retained<AnyObject>> = msg_send![&l, name];
                         let mine: bool = name.is_some_and(|nm| msg_send![&nm, isEqualToString: &*tag]);
                         if mine {
@@ -1285,8 +1287,8 @@ fn layout_indicator() {
                 let _: () = msg_send![&p, setBackgroundColor: &*color("clear")];
                 let _: () = msg_send![&p, setHasShadow: true];
                 let _: () = msg_send![&p, setMovableByWindowBackground: true];
-                // 不进远控画面（控制端看不到这个浮窗）
-                let _: () = msg_send![&p, setSharingType: 0usize];
+                // 浮窗照常进远控画面（不设 sharingType = none）：藏起来的话控制端看不见它，可它还盖在那儿，
+                // 点那一片点到的是这张看不见的卡片；有的系统版本上那块还会采成黑的
                 let content: Retained<AnyObject> = msg_send![&p, contentView];
                 let _: () = msg_send![&content, setWantsLayer: true];
                 IND.with(|i| i.borrow_mut().panel = Some(p.clone()));

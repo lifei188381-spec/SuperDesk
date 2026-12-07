@@ -904,9 +904,26 @@
     orientBtn.hidden = !(F && F.phone);
     if (F) orientBtn.querySelector('span').textContent = F.orient === 'p' ? '切到横屏' : '切到竖屏';
   }
+  // 标题栏（工具栏）显示 / 隐藏：长按悬浮球，或悬浮球菜单里的“工具栏”；展开后点画面等别处收起。via 只是记录用
+  const barOn = () => document.documentElement.classList.contains('bar-open');
+  function setBar(on, via) {
+    if (barOn() === !!on) return;
+    document.documentElement.classList.toggle('bar-open', !!on);
+    // 标题栏收起时，开着的下拉也一起收（以前下拉会留在画面上，只能再把标题栏叫出来关）
+    if (!on && window.sdBar) window.sdBar.closePops();
+    if (menu) { const b = menu.querySelector('[data-act="bar"]'); if (b) b.classList.toggle('on', !!on); }
+    sdt('log', 'ui.bar', { on: on ? 1 : 0, via: via || '' });
+  }
+  // 连接质量小胶囊（信号格 + 延时）单独显示 / 隐藏，记在本机
+  function setHud(on, via) {
+    document.documentElement.classList.toggle('hud-off', !on);
+    if (!on && window.sdBar && window.sdBar.hud) window.sdBar.hud(false);
+    if (menu) { const b = menu.querySelector('[data-act="hud"]'); if (b) b.classList.toggle('on', !!on); }
+    if (via) { store.hud = !!on; save(); sdt('log', 'ui.hud-show', { on: on ? 1 : 0, via }); }
+  }
   function closeMenus() {
     if (menu) menu.hidden = true;
-    document.documentElement.classList.remove('bar-open');
+    setBar(false, 'away');
   }
   function placeBall() {
     if (!ball) return;
@@ -951,10 +968,14 @@
         <button data-act="stage">▣<span>调度模式</span></button>
         <button data-act="zoom" hidden>1:1<span>还原缩放</span></button>
         <button data-act="bar">☰<span>工具栏</span></button>
+        <button data-act="hud"><svg viewBox="0 0 20 16"><rect x="0" y="11" width="3.5" height="5" rx="1"/><rect x="5.5" y="7.5" width="3.5" height="8.5" rx="1"/><rect x="11" y="4" width="3.5" height="12" rx="1"/><rect x="16.5" y="0" width="3.5" height="16" rx="1"/></svg><span>连接质量</span></button>
         <button data-act="report">!<span>报告问题</span></button>
         <button data-act="close" class="danger">✕<span>断开</span></button>
       </div>`;
     $('#v-remote').append(ball, menu);
+    // 连接质量从标题栏里拿出来，单独浮在画面上（标题栏平时是收着的）；id 不变，app.js 照旧按 id 找它
+    { const hw = $('#hudw'); if (hw) $('#v-remote').append(hw); }
+    setHud(store.hud !== false);
     zoomBtn = menu.querySelector('[data-act="zoom"]');
     orientBtn = menu.querySelector('[data-act="orient"]');
     paintOrient();
@@ -979,16 +1000,27 @@
       }
       else if (act === 'orient') { closeMenus(); const F = window.vdFit; if (F) F.setOrient(F.orient === 'p' ? 'l' : 'p', true); }
       else if (act === 'zoom') { resetView(); closeMenus(); }
-      else if (act === 'bar') { menu.hidden = true; document.documentElement.classList.add('bar-open'); }
+      else if (act === 'bar') { const on = !barOn(); menu.hidden = true; setBar(on, 'menu'); }
+      else if (act === 'hud') { setHud(document.documentElement.classList.contains('hud-off'), 'menu'); }
       else if (act === 'report') { closeMenus(); const r = $('#r-report'); if (r) r.click(); }
       else if (act === 'close') { closeMenus(); $('#r-close').click(); }
     });
     // 拖动悬浮球；轻点打开 / 收起菜单
-    let drag = null;
+    let drag = null, longT = 0;
     ball.addEventListener('pointerdown', (e) => {
       e.preventDefault();
       ball.setPointerCapture(e.pointerId);
-      drag = { id: e.pointerId, x: e.clientX, y: e.clientY, bx: ball._x, by: ball._y, moved: false };
+      drag = { id: e.pointerId, x: e.clientX, y: e.clientY, bx: ball._x, by: ball._y, moved: false, long: false };
+      // 长按（没拖动）：直接显示 / 隐藏标题栏，不用先开菜单
+      clearTimeout(longT);
+      const d = drag;
+      longT = setTimeout(() => {
+        if (drag !== d || d.moved) return;
+        d.long = true;
+        menu.hidden = true;
+        setBar(!barOn(), 'hold');
+        try { navigator.vibrate && navigator.vibrate(12); } catch (e2) {}
+      }, 480);
     });
     ball.addEventListener('pointermove', (e) => {
       if (!drag || e.pointerId !== drag.id) return;
@@ -1002,8 +1034,10 @@
     });
     const up = (e) => {
       if (!drag || e.pointerId !== drag.id) return;
+      clearTimeout(longT);
       ball.classList.remove('drag');
-      if (drag.moved) {
+      if (drag.long) { /* 长按已经处理过了 */ }
+      else if (drag.moved) {
         store.bx = (ball._x) / RT.W(); store.by = ball._y / RT.H(); save();
         placeBall(); placeMenu();
       } else if (e.type === 'pointerup') {

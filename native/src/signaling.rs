@@ -163,6 +163,12 @@ async fn connect_once(cfg: &mut Config, via: Option<crate::bridge::Found>) -> Re
     let mut caps: Vec<&str> = if cfg.no_telemetry { vec![] } else { vec!["tele1"] };
     caps.push("pair1");
     caps.push("scope1");
+    // gpake1 = 访客的验证码 / 访问密码可以不经服务器核对（access::pake，协议第 3.6 节）
+    caps.push("gpake1");
+    // norelay = 不接受“经服务器转发”的端口隧道（见下面的 tunnel-relay）：控制端看到就不去试，直接等点对点
+    if cfg.auth_mode == "locked" {
+        caps.push("norelay");
+    }
     log::info!("设备身份指纹 {}", crate::identity::fingerprint(&cfg.sk).unwrap_or_default());
     out_tx.send(
         json!({ "type": "host", "key": cfg.key, "id": cfg.id, "secret": cfg.secret, "name": cfg.name, "platform": platform, "version": crate::update::VERSION,
@@ -311,14 +317,26 @@ async fn connect_once(cfg: &mut Config, via: Option<crate::bridge::Found>) -> Re
             }
             // 短码配对：服务器转来的控制端消息，算完原路回给它（pair.rs）
             Some("pair") => {
-                let reply = crate::pair::handle(cfg, m["who"].as_str().unwrap_or_default(), &m["data"]);
+                // 同一条转交通道上还走访客的密码核对（data.k = "guest"，access.rs）
+                let who = m["who"].as_str().unwrap_or_default();
+                let reply = if m["data"]["k"] == "guest" { crate::access::pake(cfg, who, &m["data"]) } else { crate::pair::handle(cfg, who, &m["data"]) };
                 let _ = out_tx.send(json!({ "type": "pair", "to": m["from"], "data": reply }).to_string());
             }
             Some("session") => {
                 let sid = m["sid"].as_str().unwrap_or_default().to_string();
-                // 不是同账号的人凭设备码来访：先核对验证码 / 访问密码，不对就当场回绝
+                // 不是同账号的人凭设备码来访：验证码 / 访问密码由本机核对。
+                // gp：控制端说密码已经和本机核对过了（不经服务器，access::pake），回 answer 时凭身份签名兑通行票（identity::check_answer）；
+                // 没有 gp 的是老控制端，密码明文经服务器带过来，当场核对——锁定模式不认这种（服务器看得到密码，就能冒充访客）
+                let gp = m["guest"] == true && m["gp"] == true;
                 if m["guest"] == true {
-                    if let Err(why) = crate::access::check(cfg, m["pass"].as_str().unwrap_or_default()) {
+                    let pass_ok = if gp {
+                        crate::access::disabled(cfg)
+                    } else if crate::config::read().auth_mode == "locked" {
+                        Err("这台设备开了锁定模式，凭验证码访问需要新版的控制端（验证码不再经过服务器）。请升级后再试".to_string())
+                    } else {
+                        crate::access::check(cfg, m["pass"].as_str().unwrap_or_default())
+                    };
+                    if let Err(why) = pass_ok {
                         log::warn!("拒绝会话 {sid}（{}）：{why}", m["from"].as_str().unwrap_or("未知"));
                         let _ = out_tx.send(json!({ "type": "signal", "sid": sid, "data": { "denied": why } }).to_string());
                         let _ = out_tx.send(json!({ "type": "end", "sid": sid }).to_string());
@@ -344,7 +362,7 @@ async fn connect_once(cfg: &mut Config, via: Option<crate::bridge::Found>) -> Re
                         match crate::consent::check(&cfg2, &from, guest).await {
                             crate::consent::Decision::Allow(until) => {
                                 say(json!({ "consent": "granted", "until": until }));
-                                crate::tunnel::host_session(sid, from.clone(), guest, ice2, out2.clone(), rx).await;
+                                crate::tunnel::host_session(sid, from.clone(), guest, gp, ice2, out2.clone(), rx).await;
                             }
                             crate::consent::Decision::Deny(why) => {
                                 log::warn!("拒绝隧道会话 {sid}：{why}");
@@ -357,16 +375,21 @@ async fn connect_once(cfg: &mut Config, via: Option<crate::bridge::Found>) -> Re
                 } else {
                     log::info!("新会话 {sid}");
                     // 来访者是不是同账号、是谁：以服务器的说法为准，盖掉控制端自己可能带的同名字段（远程终端据此判断要不要弹同意）
-                    let mut opts = m["opts"].clone();
-                    if opts.is_object() {
-                        opts["_guest"] = json!(m["guest"] == true);
-                        opts["_from"] = m["from"].clone();
-                    }
+                    // opts 不是对象（控制端乱填）时当成空的：不能因此漏掉下面这几个字段，把访客当成同账号
+                    let mut opts = if m["opts"].is_object() { m["opts"].clone() } else { json!({}) };
+                    opts["_guest"] = json!(m["guest"] == true);
+                    opts["_gp"] = json!(gp);
+                    opts["_from"] = m["from"].clone();
                     tokio::spawn(session::run(sid, opts, ice.clone(), out_tx.clone(), rx));
                 }
             }
             Some("tunnel-relay") => {
-                if m["guest"] == true && crate::access::check(cfg, m["pass"].as_str().unwrap_or_default()).is_err() {
+                // 这条路上的数据经服务器转发、没有端到端加密，也不带控制端身份（查不了授权名单和权限范围）：
+                // 锁定模式下不接受，端口隧道只走点对点（协议第 8.1 节）
+                if crate::config::read().auth_mode == "locked" {
+                    log::warn!("拒绝隧道中继（{}）：锁定模式下端口隧道只走点对点", m["from"].as_str().unwrap_or("未知"));
+                    let _ = out_tx.send(json!({ "type": "tunnel-relay-deny", "rid": m["rid"], "message": "对方开了锁定模式，端口隧道只走点对点" }).to_string());
+                } else if m["guest"] == true && crate::access::check(cfg, m["pass"].as_str().unwrap_or_default()).is_err() {
                     log::warn!("拒绝隧道中继（{}）：访问密码不对", m["from"].as_str().unwrap_or("未知"));
                 } else if let Some(rid) = m["rid"].as_str() {
                     let from = m["from"].as_str().unwrap_or("未知").to_string();

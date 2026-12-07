@@ -70,6 +70,8 @@ struct Inner {
     user: Value,
     /// 发给服务器、等回执的请求
     replies: HashMap<String, oneshot::Sender<Result<Value, String>>>,
+    /// 等设备回话的访客密码核对（按这一轮的编号认，见 guest_proof）
+    pair_wait: HashMap<String, oneshot::Sender<Value>>,
 }
 
 struct Client {
@@ -248,6 +250,11 @@ async fn signaling_once(server: &str, token: &str) -> Result<(), String> {
             "session" => {
                 if let (Some(w), Some(sid)) = (g.pending_session.take(), m["sid"].as_str()) {
                     let _ = w.send(Ok(sid.to_string()));
+                }
+            }
+            "pair" => {
+                if let Some(w) = m["data"]["sid"].as_str().and_then(|s| g.pair_wait.remove(s)) {
+                    let _ = w.send(m["data"].clone());
                 }
             }
             "error" => {
@@ -591,7 +598,9 @@ pub async fn open_session(
         let _one = c.connect_lock.lock().await;
         let (stx, srx) = oneshot::channel();
         c.inner.lock().unwrap().pending_session = Some(stx);
-        out.send(json!({ "type": "connect", "device": device, "opts": opts, "pass": saved_pass(device) }).to_string()).map_err(|_| "还没有连上服务器")?;
+        let mut msg = json!({ "type": "connect", "device": device, "opts": opts });
+        guest_proof(device, &out).await?.put(&mut msg);
+        out.send(msg.to_string()).map_err(|_| "还没有连上服务器")?;
         tokio::time::timeout(Duration::from_secs(8), srx).await.map_err(|_| "服务器没有回应")?.map_err(|_| "已取消")??
     };
     let (sig_tx, sig_rx) = mpsc::unbounded_channel();
@@ -624,7 +633,9 @@ async fn p2p_inner(device: &str, wait: Duration) -> Result<Link, String> {
         let _one = c.connect_lock.lock().await;
         let (stx, srx) = oneshot::channel();
         c.inner.lock().unwrap().pending_session = Some(stx);
-        out.send(json!({ "type": "connect", "device": device, "opts": { "tunnel": true }, "pass": saved_pass(device) }).to_string()).map_err(|_| "还没有连上服务器")?;
+        let mut msg = json!({ "type": "connect", "device": device, "opts": { "tunnel": true } });
+        guest_proof(device, &out).await?.put(&mut msg);
+        out.send(msg.to_string()).map_err(|_| "还没有连上服务器")?;
         tokio::time::timeout(Duration::from_secs(8), srx).await.map_err(|_| "服务器没有回应")?.map_err(|_| "已取消")??
     };
     let (sig_tx, mut sig_rx) = mpsc::unbounded_channel();
@@ -754,6 +765,19 @@ async fn p2p_inner(device: &str, wait: Duration) -> Result<Link, String> {
 }
 
 async fn relay(device: &str) -> Result<Link, String> {
+    // 这条路上的数据经服务器转发、没有端到端加密：对方锁定时不接受（设备列表里的 norelay），不去试；
+    // 凭密码访问、而对方能不经服务器核对密码的设备也不走——走的话密码得写在地址里交给服务器
+    let (norelay, mine) = {
+        let g = client().inner.lock().unwrap();
+        let d = g.devices.iter().find(|d| d["id"] == device);
+        (d.is_some_and(|d| d["norelay"] == true), d.is_some_and(|d| d["acc"] == true || d["mine"] == true || d["admin"] == true))
+    };
+    if norelay {
+        return Err("对方开了锁定模式，端口隧道只走点对点".into());
+    }
+    if !mine && !saved_pass(device).is_empty() && gp_seen(device) {
+        return Err("凭密码访问的设备只走点对点（不把密码交给服务器）".into());
+    }
     let token = client().inner.lock().unwrap().token.clone();
     let server = config::read().server;
     let pass: String = saved_pass(device).bytes().map(|b| format!("%{b:02X}")).collect();
@@ -953,9 +977,113 @@ pub fn book_remove(id: &str) {
     save_book(&b);
 }
 
-/// 连别人的设备时带上记住的访问密码（自己账号的设备不需要，服务器会忽略）
+/// 连别人的设备时用的、记住的访问密码（自己账号的设备不需要）
 fn saved_pass(device: &str) -> String {
     book()[device]["pass"].as_str().unwrap_or_default().to_string()
+}
+
+/// 连别人的设备前怎么证明自己知道密码
+enum GuestProof {
+    /// 自己账号的设备，或者没记密码：什么都不带
+    None,
+    /// 密码已经和对方直接核对过（不经服务器），connect 里只带个标记
+    Proved,
+    /// 对方版本太旧，只会让服务器把密码带过去
+    Plain(String),
+}
+impl GuestProof {
+    fn put(self, msg: &mut Value) {
+        match self {
+            Self::None => {}
+            Self::Proved => msg["gp"] = json!(true),
+            Self::Plain(p) => msg["pass"] = json!(p),
+        }
+    }
+}
+
+/// 核对过一次“不经服务器”的设备记在本机（不跟着账号同步）：之后服务器再说“这台设备太旧、把密码明文发来”就不信了
+fn gp_seen(device: &str) -> bool {
+    std::fs::read(file("gp-seen.json")).ok().and_then(|b| serde_json::from_slice::<Vec<String>>(&b).ok()).is_some_and(|v| v.iter().any(|d| d == device))
+}
+fn gp_mark(device: &str) {
+    if gp_seen(device) {
+        return;
+    }
+    let mut v: Vec<String> = std::fs::read(file("gp-seen.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    v.push(device.to_string());
+    let _ = std::fs::write(file("gp-seen.json"), json!(v).to_string());
+}
+
+/// 访客密码核对里的一问一答：经服务器转给设备，按这一轮的编号等应答
+async fn pair_ask(device: &str, out: &mpsc::UnboundedSender<String>, data: Value) -> Result<Value, String> {
+    let sid = data["sid"].as_str().unwrap_or_default().to_string();
+    let (tx, rx) = oneshot::channel();
+    client().inner.lock().unwrap().pair_wait.insert(sid.clone(), tx);
+    let sent = out.send(json!({ "type": "pair", "device": device, "data": data }).to_string());
+    let r = match sent {
+        Ok(()) => tokio::time::timeout(Duration::from_secs(10), rx).await.map_err(|_| "对方设备没有回应".to_string()).and_then(|r| r.map_err(|_| "已取消".to_string())),
+        Err(_) => Err("还没有连上服务器".to_string()),
+    };
+    client().inner.lock().unwrap().pair_wait.remove(&sid);
+    r
+}
+
+/// 连别人的设备前：拿记住的验证码 / 访问密码和对方跑一轮 CPace（协议第 3.6 节），密码不经过服务器。
+/// 对方核对通过后给本机的公钥记一张通行票，随后的会话凭 answer 上的身份签名兑掉
+async fn guest_proof(device: &str, out: &mpsc::UnboundedSender<String>) -> Result<GuestProof, String> {
+    let pass = saved_pass(device).trim().to_string();
+    let mine = client().inner.lock().unwrap().devices.iter().any(|d| d["id"] == device && (d["acc"] == true || d["mine"] == true || d["admin"] == true));
+    if pass.is_empty() || mine {
+        return Ok(GuestProof::None);
+    }
+    let Some(ctl) = crate::identity::public(&config::read().sk) else { return Ok(GuestProof::Plain(pass)) };
+    let sid = crate::pake::new_sid();
+    let hello = pair_ask(device, out, json!({ "v": 1, "k": "guest", "step": 0, "sid": sid })).await?;
+    if hello["code"] == "nogp" {
+        if gp_seen(device) {
+            return Err("这台设备以前是不经服务器核对密码的，现在服务器却说它不支持：为了不把密码交给服务器，已中止".into());
+        }
+        return Ok(GuestProof::Plain(pass));
+    }
+    if let Some(e) = hello["err"].as_str() {
+        return Err(e.to_string());
+    }
+    let has = |k: &str| hello["kinds"].as_array().is_some_and(|a| a.iter().any(|x| x == k));
+    let digits: String = pass.chars().filter(|c| !c.is_whitespace()).collect();
+    let looks_temp = digits.len() == 6 && digits.bytes().all(|b| b.is_ascii_digit());
+    // 6 位数字先当验证码试；对方两种都认时不对再当固定密码试一次
+    let mut tries: Vec<(&str, String)> = Vec::new();
+    if has("temp") && looks_temp {
+        tries.push(("temp", format!("t:{digits}")));
+    }
+    if has("fixed") {
+        tries.push(("fixed", format!("f:{}", crate::access::hash(hello["salt"].as_str().unwrap_or_default(), &pass))));
+    }
+    if tries.is_empty() {
+        return Err(if has("temp") { "对方只认 6 位数字的验证码" } else { "对方不接受凭设备码访问" }.into());
+    }
+    let mut last = String::from("验证码或访问密码不对");
+    for (kind, secret) in tries {
+        let sid = crate::pake::new_sid();
+        let b = crate::pake::begin_as("guest", &secret, device, &sid, &ctl, &crate::pake::random_scalar());
+        let r = pair_ask(device, out, json!({ "v": 1, "k": "guest", "step": 1, "sid": sid, "ctl": ctl, "kind": kind, "y": b.y })).await?;
+        if let Some(e) = r["err"].as_str() {
+            return Err(e.to_string());
+        }
+        let dev = r["dev"].as_str().unwrap_or_default();
+        let Some(mac) = crate::pake::finish_as("guest", &b, &sid, &ctl, dev, r["y"].as_str().unwrap_or_default(), r["mac"].as_str().unwrap_or_default()) else {
+            continue;
+        };
+        let done = pair_ask(device, out, json!({ "v": 1, "k": "guest", "step": 3, "sid": sid, "mac": mac })).await?;
+        if done["ok"] == true {
+            gp_mark(device);
+            return Ok(GuestProof::Proved);
+        }
+        if let Some(e) = done["err"].as_str() {
+            last = e.to_string();
+        }
+    }
+    Err(last)
 }
 
 pub fn state() -> Value {

@@ -1,5 +1,6 @@
 //! 原生解码的 Windows 部分：Media Foundation 的 HEVC 解码器 + D3D11 视频处理器 + DirectComposition 显示（见 mod.rs）
 use super::hevc;
+use super::Msg;
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::json;
 use std::mem::ManuallyDrop;
@@ -17,12 +18,6 @@ use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, COINIT_MULTITHREADED};
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 
-pub enum Msg {
-    Au { key: bool, data: Vec<u8> },
-    Rect { x: f64, y: f64, w: f64, h: f64 },
-    Vis(bool),
-    Close,
-}
 
 // ---------------- 用到时才加载的系统函数 ----------------
 //
@@ -718,7 +713,7 @@ fn session(hwnd: HWND, rx: &Receiver<Msg>, tx: &tokio::sync::mpsc::UnboundedSend
         let mut redraw = false;
         for m in batch {
             match m {
-                Msg::Au { key, data } => {
+                Msg::Au { key, data, .. } => {
                     if need_key && !key {
                         dropped += 1;
                         continue;
@@ -765,7 +760,7 @@ fn session(hwnd: HWND, rx: &Receiver<Msg>, tx: &tokio::sync::mpsc::UnboundedSend
                     }
                     dec_ms = dec_ms * 0.9 + t0.elapsed().as_secs_f64() * 1000.0 * 0.1;
                 }
-                Msg::Rect { x, y, w, h } => {
+                Msg::Rect { x, y, w, h, .. } => {
                     rect = (w >= 1.0 && h >= 1.0).then_some((x, y, w, h));
                     redraw = true;
                 }

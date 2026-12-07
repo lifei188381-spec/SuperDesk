@@ -27,7 +27,7 @@ mod ft;
 mod input;
 mod keymap;
 mod mux;
-#[cfg(all(windows, feature = "ui"))]
+#[cfg(all(any(windows, target_os = "macos"), feature = "ui"))]
 mod ndec;
 mod netdiag;
 mod overlay;
@@ -192,6 +192,20 @@ fn main() -> anyhow::Result<()> {
             "handshake": identity::handshake_proof(&sk, &after(2), &sdp), "fingerprints": identity::dtls_fingerprints(&sdp) }));
         return Ok(());
     }
+    // --pair-code [范围]：生成一个配对码并打印出来（10 分钟内有效、只能用一次）。给没人坐在跟前的机器用：
+    // 新装默认锁定，头一个控制端要凭它加进授权名单。范围同协议第 3.5 节，如 view,control；不写是全部
+    if has("--pair-code") {
+        let scope = args.iter().position(|a| a == "--pair-code").and_then(|i| args.get(i + 1)).filter(|v| !v.starts_with("--"));
+        let scope = scope.map(|v| authz::Scope::parse(v)).unwrap_or(authz::Scope::ALL);
+        match pair::new_code_at(&config::effective_path(), scope) {
+            Ok(v) => println!("配对码 {}（10 分钟内有效，只能用一次；权限 {}）", v["code"].as_str().unwrap_or_default(), v["scope"]),
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+        }
+        return Ok(());
+    }
     // 自检：--ident-verify 会话号 信令数据文件 —— 按开放协议验一份 offer / answer 的身份签名（只验签，不查授权名单、不碰配置）
     if has("--ident-verify") {
         let after = |n: usize| args.iter().position(|a| a == "--ident-verify").and_then(|i| args.get(i + n)).cloned().unwrap_or_default();
@@ -333,6 +347,12 @@ fn main() -> anyhow::Result<()> {
     // 自检：--c444-test [秒数] [输出文件] [画面高度上限] —— 不开会话，按真彩方式（H.265 4:4:4）建视频流水线编几秒，
     // 码流（Annex-B）写进文件，报告本机支不支持、实际是不是 4:4:4、帧数和码率。设 SUPERDESK_TEST_MOTION=1 用合成画面（不要录屏权限）
     #[cfg(not(all(windows, feature = "win7")))]
+    // 自测：Mac 客户端的原生解码（VideoToolbox → BGRA）能不能保住 4:4:4。--ndec-test 码流文件（.h265 / .h264）
+    #[cfg(all(target_os = "macos", feature = "ui"))]
+    if has("--ndec-test") {
+        let path = args.iter().skip_while(|a| *a != "--ndec-test").nth(1).cloned().unwrap_or_default();
+        return ndec::selftest(&path);
+    }
     if has("--c444-test") {
         let after = |n: usize| args.iter().position(|a| a == "--c444-test").and_then(|i| args.get(i + n)).cloned().unwrap_or_default();
         let secs: u64 = after(1).parse().unwrap_or(5);

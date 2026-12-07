@@ -141,7 +141,7 @@ html.extend #bar, html.extend #bar-handle { display: none !important; }
 }
 .bar::-webkit-scrollbar { display: none; }
 /* 展开连接详情时要让面板伸到标题栏外面 */
-.bar:has(#hudw:hover), .bar:has(#hudw.pin) { overflow: visible; }
+.bar:has(#hudw.open) { overflow: visible; }
 .bar > * { flex: none; }
 .bar .tb-more { position: relative; }
 .bar .tb-pop { position: absolute; top: calc(100% + 8px); left: 0; z-index: 8; display: flex; flex-direction: column; gap: 5px; padding: 7px;
@@ -237,27 +237,41 @@ html.extend #bar, html.extend #bar-handle { display: none !important; }
 
 /* 连接监测：固定在右上角的半透明卡片，不拦截鼠标（点击会穿过去落到远端画面上） */
 #hudw { position: relative; z-index: 7; }
+/* 还没有数据 / 重连中：标题栏里照样占着位置，只是看不见，免得它一出一没把左边的按钮（和开着的下拉）挤来挤去 */
+.bar > #hudw[hidden] { display: block !important; visibility: hidden; }
 #hud-ico { margin-left: auto; width: max-content; display: flex; align-items: center; gap: 6px; padding: 5px 8px; border-radius: 9px; background: rgba(12, 16, 22, 0.5);
-  color: #e6edf3; font: 11.5px/1 ui-monospace, Menlo, Consolas, monospace; cursor: default; opacity: .72; transition: opacity .15s; backdrop-filter: blur(6px); -webkit-backdrop-filter: blur(6px); }
-#hudw:hover #hud-ico, #hudw.pin #hud-ico { opacity: 1; }
+  color: #e6edf3; font: 11.5px/1 ui-monospace, Menlo, Consolas, monospace; cursor: pointer; opacity: .72; transition: opacity .15s; backdrop-filter: blur(6px); -webkit-backdrop-filter: blur(6px); }
+#hud-ico:hover, #hudw.open #hud-ico { opacity: 1; }
+/* 延时那段字给固定宽度（按“中继 999ms”留）：1ms → 120ms 位数变了，左边的工具按钮不跟着挪 */
+#hud-tag { display: inline-block; min-width: calc(2em + 6ch); text-align: left; white-space: nowrap; }
 #hud-ico rect { fill: rgba(255,255,255,.28); }
 #hud-ico[data-l="4"] rect { fill: #4cd9a0; }
 #hud-ico[data-l="3"] rect:nth-child(-n+3) { fill: #a9e34b; }
 #hud-ico[data-l="2"] rect:nth-child(-n+2) { fill: #ffb340; }
 #hud-ico[data-l="1"] rect:nth-child(-n+1) { fill: #ff6b6b; }
 #hud-ico .relay { color: #ffb340; }
-#hud { display: none; position: absolute; top: calc(100% + 8px); right: 0; min-width: 220px;
+/* 详情面板：宽度固定，不随内容变；只在点了图标（#hudw.open）时显示，不再悬停弹出 */
+#hud { display: none; position: absolute; top: calc(100% + 8px); right: 0; box-sizing: border-box; width: 300px; max-width: calc(100vw - 16px);
   padding: 10px 14px; border-radius: 12px; background: rgba(12, 16, 22, 0.86); color: #e6edf3;
   font: 12.5px/1.8 system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; font-variant-numeric: tabular-nums;
   backdrop-filter: blur(6px); -webkit-backdrop-filter: blur(6px); }
-#hudw:hover #hud, #hudw.pin #hud { display: block; }
-/* 图标和面板之间留一小段看不见的连接区，鼠标从图标移到面板上时不会中途收起 */
-#hud::before { content: ""; position: absolute; left: 0; right: 0; top: -8px; height: 8px; }
+#hudw.open #hud { display: block; }
 #hud-legacy { position: absolute; top: 12px; right: 12px; z-index: 5; pointer-events: none; min-width: 168px;
   padding: 9px 12px; border-radius: 10px; background: rgba(12, 16, 22, 0.62); color: #e6edf3;
   font: 12px/1.65 ui-monospace, Menlo, Consolas, monospace; backdrop-filter: blur(6px); -webkit-backdrop-filter: blur(6px); }
 #hud div { display: flex; justify-content: space-between; gap: 18px; white-space: nowrap; }
 #hud span:first-child { color: #9aa7b4; }
+/* 每行：名称不缩，值放不下就截断成省略号（完整内容在悬停提示里），面板不会被哪一行撑宽 */
+#hud .sec > div > span:first-child, #hud .diag > span:first-child { flex: none; }
+#hud .sec > div > span:last-child, #hud .diag > span:last-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; text-align: right; }
+/* 帧率后面的感叹号：帧率被限住时才有，悬停（手机上点一下）看是谁限的 */
+#hud .has-tip { position: relative; }
+#hud .hud-i { display: inline-grid; place-items: center; width: 18px; height: 18px; margin-left: 5px; vertical-align: -4px; border-radius: 50%; color: #ffb340; cursor: help; }
+#hud .hud-i svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; pointer-events: none; }
+#hud .has-tip.show .hud-i { background: rgba(255,179,64,.16); }
+#hud .hud-why { display: none; position: absolute; right: 0; top: calc(100% + 2px); z-index: 2; box-sizing: border-box; max-width: 100%; padding: 6px 10px; border-radius: 8px;
+  background: #232a34; border: 1px solid rgba(255,179,64,.4); color: #e6edf3; font-size: 12px; line-height: 1.5; white-space: normal; text-align: left; box-shadow: 0 6px 18px rgba(0,0,0,.45); }
+#hud .has-tip.show .hud-why { display: block; }
 /* 连接信息面板：顶上一行网络延时，下面按“画面 / 连接 / 编码”分段，段之间一条细线 */
 #hud .head { justify-content: flex-start; align-items: center; gap: 8px; padding: 2px 0 6px; font: 600 14px/1.4 system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; }
 #hud .head rect { fill: rgba(255,255,255,.28); }
@@ -270,7 +284,7 @@ html.extend #bar, html.extend #bar-handle { display: none !important; }
 #r-stats { display: none; }
 #hud .diag { margin-top: 4px; padding-top: 4px; border-top: 1px solid rgba(255,255,255,.15); pointer-events: auto; cursor: pointer; }
 #hud .diag:hover span { color: #fff; }
-#hud .note { display: block; margin-top: 4px; padding-top: 4px; border-top: 1px solid rgba(255,255,255,.15); color: #9aa7b4; font-size: 11px; white-space: pre-line; max-width: 280px; }
+#hud .note { display: block; margin-top: 4px; padding-top: 4px; border-top: 1px solid rgba(255,255,255,.15); color: #9aa7b4; font-size: 11px; line-height: 1.5; white-space: pre-line; overflow-wrap: anywhere; }
 /* 声音按钮：远端声音关掉时变暗，麦克风打开时变绿（web/audio.js） */
 .bar button.ico.off { opacity: .55; }
 .bar button.ico.live { color: #4ade80; }
@@ -486,7 +500,9 @@ html:not(.mobile) .bar:has(#r-tabs:not([hidden])) { border-bottom: 2px solid var
 .bar .tb-i, .bar .tb-pop .mi { flex: none; width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
 .bar .tb-i { vertical-align: -3px; margin-right: 5px; }
 /* 输入：游戏模式时按钮描金边，一眼看出按键会全部发给远端 */
+/* 游戏模式的金边：模式合到“画质”按钮上了，挂在 #r-set 上（#r-in 那条留着，老页面缓存还会用到） */
 .bar #r-in.game { border-color: rgba(201,164,106,.6); color: #ecd3a0; }
+.bar #r-set.game { border-color: rgba(201,164,106,.7); color: #ecd3a0; box-shadow: 0 0 7px 0 rgba(201,164,106,.22); }
 /* 菜单式的下拉（更多）：分段，每段一个小标题，段里是一行一项 */
 .bar .tb-pop.menu { min-width: 210px; gap: 0; padding: 6px; }
 .bar .tb-pop.menu .tb-sec { display: flex; flex-direction: column; gap: 1px; }
@@ -500,3 +516,37 @@ html:not(.mobile) .bar:has(#r-tabs:not([hidden])) { border-bottom: 2px solid var
 .bar #r-clip-pop > #r-ft { border: 1px solid var(--line); background: #1e242d; }
 /* 键盘操作时看得见焦点在哪 */
 .bar button:focus-visible, .bar select:focus-visible, .bar input:focus-visible { outline: 2px solid var(--gold); outline-offset: 1px; }
+/* “画质”“输入”这类设置下拉里分段：和“更多”菜单一个样子（段名 + 段间细线），每一项的名称前带图标 */
+.bar .tb-pop.set .tb-sec { display: flex; flex-direction: column; gap: 7px; }
+.bar .tb-pop.set .tb-sec + .tb-sec { margin-top: 2px; padding-top: 8px; border-top: 1px solid var(--line); }
+.bar .tb-pop.set .tb-sec > .tb-cap { padding: 0 2px 1px; }
+.bar .tb-pop.set .tb-sec label > span:first-child, .bar .tb-pop.set .tb-sec .tb-line > span:first-child { display: flex; align-items: center; gap: 9px; width: 108px; color: var(--text); }
+.bar .tb-pop.set .tb-sec .mi { color: var(--muted); }
+/* 画质 + 模式一体化面板 */
+.bar #r-set-pop.tb-pop.set.right { width: 380px; max-width: calc(100vw - 16px); box-sizing: border-box; gap: 8px; }
+/* 设置下拉里的 label 默认是“名称 + 控件”的横排弹性盒；档位条里的 label 只是一个档位，要整块可点、文字居中 */
+.bar .tb-pop.set .tb-seg label { display: block; gap: 0; }
+/* 最上面的模式三选一：拉满一行，选中的那段亮一些；游戏那段选中时用金色 */
+.bar .prof-seg { display: flex; padding: 3px; gap: 3px; }
+.bar .prof-seg[hidden] { display: none; }
+.bar .prof-seg label { flex: 1 1 0; }
+.bar .prof-seg span { height: 28px; line-height: 22px; font-size: 13px; text-align: center; }
+.bar .prof-seg input:checked + span { background: #323a47; }
+.bar .prof-seg input[value=game]:checked + span { background: rgba(201,164,106,.2); color: #ecd3a0; }
+.bar .prof-note { margin: -2px 2px 2px; font-size: 11.5px; line-height: 1.5; color: var(--muted); white-space: normal; }
+.bar .prof-note[hidden] { display: none; }
+/* 档位条：占满这一行剩下的宽度，各档等分；到不了的档位置灰，原因写在这一行下面 */
+.bar .tb-pop.set .tier-row { flex-wrap: wrap; row-gap: 3px; }
+.bar .tiers { flex: 1 1 0; min-width: 0; display: flex; }
+.bar .tiers label { flex: 1 1 0; min-width: 0; }
+.bar .tiers span { padding: 3px 2px; text-align: center; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.tb-seg label.off { cursor: not-allowed; }
+.tb-seg label.off span, .tb-seg label.off:hover input:not(:checked) + span { color: #5b6370; opacity: .55; text-decoration: line-through; }
+.tb-seg label.off input:checked + span { background: rgba(255,179,64,.12); color: #c9a46a; opacity: .9; }
+.bar .tier-why { flex: 1 1 100%; padding-left: 117px; font-size: 11px; line-height: 1.4; color: #c9a46a; white-space: normal; }
+.bar .tier-why[hidden] { display: none; }
+.bar .tb-pop.set .tb-sec[hidden] { display: none; }
+/* 最底下一行：实际值，和卡在哪 */
+.bar .q-live { display: flex; flex-direction: column; gap: 2px; margin-top: 1px; padding: 8px 2px 1px; border-top: 1px solid var(--line); font-size: 12px; line-height: 1.5; color: var(--muted); white-space: normal; font-variant-numeric: tabular-nums; }
+.bar .q-live[hidden] { display: none; }
+.bar .q-live .warn { color: #ffb340; }

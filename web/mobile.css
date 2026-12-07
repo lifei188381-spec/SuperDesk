@@ -15,6 +15,15 @@
 .mobile #v-remote .bar .tb-more { position: static; }
 .mobile #v-remote .bar .tb-pop, .mobile #v-remote .bar .tb-pop.right { left: 8px; right: 8px; top: calc(100% + 6px); min-width: 0; max-width: none; max-height: 60vh; overflow-y: auto; }
 .mobile #v-remote .bar .tb-pop.set label > span:first-child, .mobile #v-remote .bar .tb-pop.set .tb-line > span:first-child { width: 88px; }
+.mobile #v-remote .bar .tb-pop.set .tb-sec label > span:first-child, .mobile #v-remote .bar .tb-pop.set .tb-sec .tb-line > span:first-child { width: 108px; }
+/* 连接质量：手机上从标题栏里拿出来（mobile.js 挪的），单独一个小胶囊浮在画面顶部正中，标题栏收着也看得到；
+   点一下展开详情，点别处收起；悬浮球菜单里的“连接质量”可以把它整个藏起来（html.hud-off）。标题栏滑下来时盖在它上面 */
+.mobile #v-remote > #hudw { position: fixed; z-index: 5; left: 50%; top: calc(5px + env(safe-area-inset-top)); transform: translateX(-50%); }
+.mobile #v-remote > #hudw.open { z-index: 12; }
+.mobile #v-remote > #hudw #hud-ico { margin: 0; padding: 6px 9px; }
+.mobile #v-remote > #hudw #hud { right: auto; left: 50%; transform: translateX(-50%); width: min(300px, calc(100vw - 16px)); max-height: 70vh; overflow-y: auto; background: rgba(12, 16, 22, 0.94); }
+html.rot #v-remote > #hudw #hud { width: min(300px, calc(var(--rw) - 16px)); max-height: calc(var(--rh) * 0.7); }
+.mobile.hud-off #hudw { display: none; }
 /* 画面在 transform 下缩放，不要过渡动画（跟手） */
 .mobile #screen { transition: none; will-change: transform; }
 
@@ -40,8 +49,9 @@
 #m-menu .seg button.on { background: #262d38; color: var(--text); }
 #m-menu .seg.size i { font-style: normal; font-size: 12.5px; color: var(--muted); align-self: center; padding: 0 8px 0 7px; }
 #m-menu .seg[hidden] { display: none; }
-#m-menu .grid { display: flex; gap: 7px; }
-#m-menu .grid button { flex: 1 1 0; min-width: 0; }
+#m-menu .grid { display: flex; flex-wrap: wrap; gap: 7px; }
+#m-menu .grid button { flex: 1 1 28%; min-width: 0; }
+#m-menu .grid button svg { width: 19px; height: 19px; margin: 2px 0; fill: currentColor; }
 #m-menu .grid button[hidden] { display: none; }
 #m-menu .grid button { display: flex; flex-direction: column; align-items: center; gap: 2px; padding: 8px 2px; font-size: 17px; line-height: 1.2; border-radius: 10px; }
 #m-menu .grid button span { font-size: 11.5px; color: var(--muted); }
@@ -141,3 +151,9 @@ html.rot #v-remote .bar .tb-pop, html.rot #v-remote .bar .tb-pop.right { max-hei
 @media (orientation: landscape) {
   .mobile #v-remote .bar .tb-pop, .mobile #v-remote .bar .tb-pop.right { left: auto; width: min(420px, calc(100% - 16px)); box-sizing: border-box; }
 }
+/* 手机上“画质”面板：名称一栏窄一些，档位条才排得开 */
+.mobile #v-remote .bar #r-set-pop.tb-pop.set.right { width: auto; max-width: none; }
+.mobile #v-remote .bar #r-set-pop .tier-row > span:first-child { width: 96px; }
+.mobile #v-remote .bar #r-set-pop .tier-why { padding-left: 105px; }
+.mobile .bar .tiers span, .mobile .bar .prof-seg span { height: 30px; line-height: 24px; }
+@media (orientation: landscape) { .mobile #v-remote .bar #r-set-pop.tb-pop.set.right { width: min(420px, calc(100% - 16px)); } }

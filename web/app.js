@@ -466,12 +466,7 @@ function connectSignal() {
     } else if (m.type === 'end') {
       remote.peerEnded(m.sid);
     } else if (m.type === 'error') {
-      tele('incident', 'sess.refused', { type: 'error', msg: String(m.message || '').slice(0, 300), device: (remote.dev && remote.dev.id) || '' });
-      if (EMBED) return embedMsg(m.message, true);
-      // 控制台启动的：先记下要说的话再收尾（收尾里的 leave 不会盖掉它）
-      if (LAUNCH) { leave(m.message); remote.close(); return; }
-      toast(m.message);
-      remote.close();
+      sigRefused(m.message);
     }
   };
   sig.onclose = () => {
@@ -483,6 +478,15 @@ function connectSignal() {
   };
 }
 const sigSend = (o) => sig && sig.readyState === 1 && sig.send(JSON.stringify(o));
+// 连接请求被回绝（服务器说的，或者访客密码和对方没核对上）
+function sigRefused(message) {
+  tele('incident', 'sess.refused', { type: 'error', msg: String(message || '').slice(0, 300), device: (remote.dev && remote.dev.id) || '' });
+  if (EMBED) return embedMsg(message, true);
+  // 控制台启动的：先记下要说的话再收尾（收尾里的 leave 不会盖掉它）
+  if (LAUNCH) { leave(message); remote.close(); return; }
+  toast(message);
+  remote.close();
+}
 // 带回执的请求（服务器按 rid 回 reply）
 const sigPending = new Map();
 // 短码配对（web/pair.js，协议第 3.4 节）：一问一答经服务器转给设备，按这一轮的编号认应答
@@ -493,6 +497,23 @@ const pairAsk = (device, data) => new Promise((ok, fail) => {
   pairWait = { sid: data.sid, ok: (d) => { clearTimeout(t); pairWait = null; ok(d); } };
   sigSend({ type: 'pair', device, data });
 });
+// 凭验证码 / 访问密码连别人的设备（协议第 3.6 节）：和对方直接核对密码，服务器只转交、看不到密码。
+// 返回 'ok'（核对通过）或 'plain'（对方版本太旧，只能让服务器把密码带过去）；密码不对时抛错。
+// 核对过一次的设备记在本机（sd_gp）：之后服务器再说“它太旧、把密码明文发来”就不信了
+async function guestProve(device, pass) {
+  const ctl = window.SDPAIR && window.SDID && (await SDID.myPub());
+  if (!ctl) return 'plain';
+  let seen = [];
+  try { seen = JSON.parse(localStorage.getItem('sd_gp') || '[]'); } catch {}
+  const how = await SDPAIR.guest(device, pass, ctl, (data) => pairAsk(device, data));
+  if (how === 'nogp') {
+    if (seen.includes(device)) throw new Error('这台设备以前是不经服务器核对密码的，现在服务器却说它不支持：为了不把密码交给服务器，已中止');
+    tele('log', 'guest.plain', { device });
+    return 'plain';
+  }
+  if (!seen.includes(device)) { seen.push(device); try { localStorage.setItem('sd_gp', JSON.stringify(seen.slice(-200))); } catch {} }
+  return 'ok';
+}
 // 问配对码的小窗（不用 prompt：有的内核不支持，调用直接抛错）。取消返回 null
 function askPairCode(why) {
   if (!document.getElementById('pair-ask-css')) {
@@ -721,18 +742,19 @@ const remote = (() => {
   // Windows 上的 Edge 内核：WebRTC 不认 H.265，但能用 WebCodecs 硬解时，请被控端把 H.265 装进 H.264 外壳发来（见 h265wc.js）。
   // sd_wc=0 可关掉；某台设备解出问题时本次打开期间对它不再用（sd_nowc_<设备>）
   let wcOk = false, wcWant = false, wcRx = null;
-  // 原生解码（Windows 客户端试验功能，见 native/src/ndec/）：客户端注入了本机服务的地址，就由客户端程序解码、显示，
+  // 原生解码（客户端：Mac 默认开，Windows 是试验功能，见 native/src/ndec/）：客户端注入了本机服务的地址，就由客户端程序解码、显示，
   // 这条路只要编码帧变换、不要 WebCodecs
   const ndec = EMBED && EMBED.ndec && window.SDWC && SDWC.canTransform && SDWC.canTransform() ? EMBED.ndec : null;
   if (window.SDWC && SDWC.probe) SDWC.probe().then((v) => { wcOk = v; });
   // 真彩（4:4:4）：本端实测能解哪几种 4:4:4（见 h265wc.js 的 probe444），用户在“画质”里打开（sd_c444=1，本机记住）时请被控端编 4:4:4。
-  // 被控端要能硬件编 4:4:4（Windows 的 NVIDIA 显卡；Apple 芯片的 Mac，只编 H.265 4:4:4）才会真的启用；码流装在 H.264 外壳里，由 WebCodecs 解。
-  // 原生解码（客户端）、页内预览、无线副屏不用；某台设备解出问题时本次打开期间对它不再用（sd_noc444_<设备>）
-  // c444Ok：undefined = 还在检测；null = 测过了，哪种 4:4:4 都解不了；{h265, h264} = 能解的格式
+  // 被控端要能硬件编 4:4:4（Windows 的 NVIDIA 显卡；Apple 芯片的 Mac，只编 H.265 4:4:4）才会真的启用；码流装在 H.264 外壳里，
+  // 由 WebCodecs（能保住色度时）、客户端自带的解码器或网页内置的软件解码器（WebAssembly）解，画面都由页面 / 客户端自己画。
+  // 页内预览、无线副屏不用；某台设备解出问题时本次打开期间对它不再用（sd_noc444_<设备>）
+  // c444Ok：undefined = 还在检测；null = 测过了，哪种 4:4:4 都解不了；{h265, h264, prefer} = 能解的格式（prefer：请被控端优先编哪种）
   let c444Ok, c444Want = false, c444Told = false;
   const c444On = () => { try { return localStorage.getItem('sd_c444') === '1'; } catch { return false; } };
   const canC444 = (id) => {
-    try { return !!c444Ok && c444On() && !ndec && !PREVIEW && !EXTEND && !sessionStorage.getItem('sd_noc444_' + id); } catch { return false; }
+    try { return !!c444Ok && c444On() && (!ndec || ndec.c444) && !PREVIEW && !EXTEND && !sessionStorage.getItem('sd_noc444_' + id); } catch { return false; }
   };
   // 被控端报来的真彩情况（连上时的 "host" 消息、之后变了才发的 "state" 里的 c444 = {can 能不能编, on 画面是不是 4:4:4, why 用不了的原因}）；
   // null = 还没收到，'old' = 被控端版本太旧不报
@@ -741,12 +763,15 @@ const remote = (() => {
   const c444Why = () => {
     if (PREVIEW) return '页内预览不用真彩';
     if (EXTEND) return '无线副屏不用真彩';
-    if (ndec) return '客户端现在用自带的解码器显示画面，暂不支持真彩';
+    // 客户端自己解码：mac 客户端（VideoToolbox）能解 4:4:4，Windows 客户端（Media Foundation）还不能
+    if (ndec && !ndec.c444) return '客户端现在用自带的解码器显示画面，暂不支持真彩';
+    // http:// 打开时浏览器根本不提供 WebCodecs（只在 https 下有）：说清楚换地址就行，不是浏览器不行
+    if (!window.isSecureContext && location.protocol === 'http:') return `当前用 http:// 打开，浏览器只在 https:// 下提供解码接口；改用 https://${location.host} 打开就能用（从控制台进来会自动切换）`;
     if (!window.SDWC || !SDWC.probe444) return '本机浏览器不支持 WebCodecs，解不了真彩画面';
     if (c444Ok === undefined) return '正在检测本机能不能解真彩画面…';
     // 缺接口（c444detail 没有）和实测解不出 4:4:4 分开说：手机浏览器大多是后者，硬件解码器只解 4:2:0
     if (!c444Ok) return SDWC.c444detail
-      ? '本机浏览器解不了 4:4:4 画面（普通 H.264 / H.265 能解，4:4:4 是另一档；手机的硬件解码器一般不支持，电脑上用较新版本的 Chrome / Edge）'
+      ? '本机浏览器解不了 4:4:4 画面，也跑不了网页内置的软件解码器（要支持 WebAssembly SIMD 的浏览器：Chrome 91、Safari 16.4、Firefox 89 及以上）'
       : '本机浏览器缺少解真彩要用的接口（WebCodecs 或编码帧变换），解不了 4:4:4 画面';
     try { if (lastDev && sessionStorage.getItem('sd_noc444_' + lastDev.id)) return '真彩画面在这台设备上解码出过问题，这次已停用；关掉远控窗口重新打开可以再试'; } catch {}
     if (hostC444 === 'old') return '对方的被控端版本太旧，升级后才能用真彩';
@@ -758,14 +783,40 @@ const remote = (() => {
     }
     return '';
   };
+  // 各台设备能编哪几种 4:4:4（上次连上时被控端说的），用来提前判断这次真彩由谁解
+  const hostEnc444 = {};
+  // 这次真彩会由页面里的软件解码器（WebAssembly）解吗：按被控端会挑的格式（优先 H.265，控制端说了偏向 H.264 且对方能编时用 H.264）看检测结果
+  const c444Soft = (id) => {
+    if (!c444Ok || ndec || !window.SDWC || !SDWC.c444via) return false;
+    const enc = hostEnc444[id] || { h264: true, h265: true };
+    const ok265 = c444Ok.h265 && enc.h265, ok264 = c444Ok.h264 && enc.h264;
+    const fmt = ok265 && !(ok264 && c444Ok.prefer === 'h264') ? 'h265' : ok264 ? 'h264' : '';
+    return !!fmt && SDWC.c444via[fmt] === 'wasm';
+  };
+  // 软件解码吃 CPU：限制分辨率和帧率（手机 1080p / 30 帧，电脑 2K / 60 帧）。实测 Apple 芯片上 2K 4:4:4 动态画面 H.265 每帧约 7 毫秒，手机慢 3～5 倍
+  const softCap = () => (document.documentElement.classList.contains('mobile') ? { res: 1080, fps: 30 } : { res: 1440, fps: 60 });
   // 真彩正在用（或者正在请求、对方还没回话）：“画质”按钮描七彩边
   const c444Active = () => c444On() && !c444Why() && !(hostC444 && hostC444.on === false && sid);
+  // 开 / 关真彩（要换编码方式，连着的话重连一次）。user：是人点的（会把模式带到“自定义”），预设切换时不算
+  function setC444(on, user) {
+    if (on === c444On()) return false;
+    try { localStorage.setItem('sd_c444', on ? '1' : '0'); } catch {}
+    tele('log', 'c444.toggle', { on });
+    c444UI();
+    if (user) profEdited();
+    if (pc && sid && lastDev) reconnect(on ? '正在切换到真彩画质…' : '正在切换到普通画质…', undefined, 'manual');
+    return true;
+  }
   // 按当前情况刷新“色彩”开关：用不了时“真彩”置灰、ⓘ 显示原因；能用但这一路没开成（画面太大等）时也给 ⓘ 说明
   function c444UI() {
     const c4 = $('#r-c444'), std = $('#r-c444-std'), lab = $('#r-c444-lab'), tip = $('#r-c444-tip'), why = $('#r-c444-why');
     if (!c4) return;
     const no = c444Why();
-    const note = no || (c444On() && hostC444 && hostC444.on === false && sid && hostC444.why) || '';
+    let note = no || (c444On() && hostC444 && hostC444.on === false && sid && hostC444.why) || '';
+    if (!note && lastDev && c444Soft(lastDev.id)) {
+      const cap = softCap();
+      note = `本机浏览器的解码器保不住 4:4:4 的色度，真彩改由网页内置的软件解码器解（WebAssembly，占 CPU 较多，画面最高 ${cap.res}p、${cap.fps} 帧）`;
+    }
     c4.disabled = !!no;
     c4.checked = !no && c444On();
     std.checked = !c4.checked;
@@ -776,14 +827,17 @@ const remote = (() => {
     const btn = $('#r-set');
     if (btn) btn.classList.toggle('c444', c444Active());
   }
-  if (window.SDWC && SDWC.probe444) SDWC.probe444().then((v) => {
+  // 客户端自带的解码器能解 4:4:4：不用让网页内核再测（Mac 客户端的 WKWebView 测出来一定是不行；画面由客户端用 VideoToolbox 硬解）
+  if (ndec && ndec.c444) c444Ok = { h265: true, h264: true };
+  else if (window.SDWC && SDWC.probe444) SDWC.probe444().then((v) => {
     c444Ok = v;
     tele('log', 'c444.probe', SDWC.c444detail || {});
     c444UI();
   });
   const canWc = (id) => {
     try {
-      if ((!wcOk && !ndec) || canH265(id)) return false;
+      // 客户端自己解码时一律走外壳（帧要经页面转交给客户端）：Mac 的 WKWebView 自己也能解 H.265，但那样就不经过客户端了
+      if (!ndec && (!wcOk || canH265(id))) return false;
       if (localStorage.getItem('sd_wc') === '0' || localStorage.getItem('sd_h265') === '0' || sessionStorage.getItem('sd_nowc_' + id)) return false;
       return true;
     } catch { return false; }
@@ -858,9 +912,18 @@ const remote = (() => {
     msg.hidden = !t;
   };
 
+  let probeWait = null;
+  // 正在和对方核对访客密码（还没发 connect）
+  let proving = false, proveTok = 0;
   function request(device, m) {
-    if (sid || pc) return;
-    mode = m === 'extend' ? 'office' : m;
+    if (sid || pc || proving) return;
+    // 开着真彩、本机还在检测能不能解 4:4:4（最多 3 秒）：等检测完再连，免得头一次连接用不上真彩
+    if (c444On() && c444Ok === undefined && window.SDWC && SDWC.probe444 && !PREVIEW && !EXTEND) {
+      if (!probeWait) probeWait = SDWC.probe444().catch(() => {}).then(() => { probeWait = null; request(device, m); });
+      return;
+    }
+    // 模式由“画质”面板最上面的 办公 / 游戏 / 自定义 决定（本机记住）；发起方明确要游戏模式的，头一次连接按游戏来
+    mode = m === 'extend' ? 'office' : profMode(m);
     lastDev = device;
     forceRelay = !LAN_ONLY && relayPinned(device.id);
     lossStreak = 0;
@@ -875,6 +938,7 @@ const remote = (() => {
     $('#r-mode').value = mode;
     syncModeSeg();
     if (window.__sdGkSync) window.__sdGkSync();
+    // 客户端自己解码时不说“能直接收 H.265”：否则被控端直接发普通 H.265、不装外壳，帧就被网页内核自己解掉，不经过客户端
     wcWant = canWc(device.id);
     c444Want = canC444(device.id);
     c444Told = false;
@@ -882,17 +946,48 @@ const remote = (() => {
     hostInfo = null;
     decSeen = '';
     c444UI();
-    sigSend({ type: 'connect', device: device.id, opts: { ...cfg(), clip2: true, h265: canH265(device.id), h265wc: wcWant, c444: c444Want ? c444Ok : undefined, view: !!(PREVIEW || VIEW), extend: EXTEND }, pass: device.pass || (EMBED && EMBED.device === device.id && EMBED.pass) || (LAUNCH && LAUNCH.device === device.id && LAUNCH.pass) || '' });
+    // 真彩由软件解码器解：分辨率、帧率压到它解得过来的范围（见 cfg）
+    softFps = c444Want && c444Soft(device.id) ? softCap().fps : 0;
+    softSlow = softFast = 0;
+    if (softFps) tele('log', 'c444.soft', { fps: softFps, res: softCap().res });
+    const connectOpts = { ...cfg(), clip2: true, h265: !ndec && canH265(device.id), h265wc: wcWant, c444: c444Want ? c444Ok : undefined, view: !!(PREVIEW || VIEW), extend: EXTEND };
+    const pass = device.pass || (EMBED && EMBED.device === device.id && EMBED.pass) || (LAUNCH && LAUNCH.device === device.id && LAUNCH.pass) || '';
+    // 连别人的设备：验证码 / 访问密码先和对方直接核对（guestProve），密码不经过服务器；核对通过后 connect 里只带个标记
+    if (!pass || device.acc || device.mine || device.admin) return void sigSend({ type: 'connect', device: device.id, opts: connectOpts, pass });
+    if (proving) return;
+    proving = true;
+    const tok = ++proveTok;
+    guestProve(device.id, pass).then((how) => {
+      if (tok !== proveTok) return;
+      proving = false;
+      if (sid || pc || lastDev !== device) return;
+      sigSend({ type: 'connect', device: device.id, opts: connectOpts, ...(how === 'ok' ? { gp: true } : { pass }) });
+    }, (e) => {
+      if (tok !== proveTok) return;
+      proving = false;
+      if (lastDev === device) sigRefused(String((e && e.message) || e));
+    });
   }
   // 页内预览：只看不操作
   const PREVIEW = !!(EMBED && EMBED.preview);
   // 声音：远端系统声音 + 本机麦克风（web/audio.js）；无线副屏默认静音
   const audio = sdAudio({ video, send, toast, view: VIEW, preview: PREVIEW, extend: EXTEND });
   // 预览框实际有一千多像素宽，720p 放大后发糊：用 1080p、4M、20 帧（码率仍会按线路自动往下调）
-  const cfg = () => (PREVIEW ? { mode: 'office', fps: 20, kbps: 4000, res: 1080, diag: false } : {
+  // 真彩由软件解码器（WebAssembly）解时的帧率上限（0 = 不在软件解码）：连上时按设备类型给，解不过来时按实测的每帧耗时往下调
+  let softFps = 0, softSlow = 0, softFast = 0;
+  const cfg = () => {
+    const c = cfg0();
+    if (softFps && !PREVIEW) {
+      const cap = softCap();
+      c.res = Math.min(c.res || cap.res, cap.res);
+      c.fps = Math.min(c.fps || softFps, softFps);
+    }
+    return c;
+  };
+  const cfg0 = () => (PREVIEW ? { mode: 'office', fps: 20, kbps: 4000, res: 1080, diag: false } : {
     mode,
     fps: EXTEND ? Math.min(+$('#r-fps').value || 60, 60) : +$('#r-fps').value,
-    kbps: EXTEND ? Math.min(+$('#r-quality').value || 10000, 12000) : +$('#r-quality').value,
+    kbps: EXTEND ? Math.min(+$('#r-quality').value || 10000, 12000) : +$('#r-quality').value || autoKbps(),
     res: +$('#r-res').value,
     diag: diagging(),
     // 远程终端：在普通浏览器里请被控端多开一条 term 通道（SuperDesk 自己的窗口另开独立终端窗口，不需要）
@@ -906,7 +1001,8 @@ const remote = (() => {
       for (const [w, q] of [[1280, 0.75], [960, 0.7], [640, 0.6]]) {
         const c = document.createElement('canvas');
         c.width = Math.min(w, video.videoWidth); c.height = Math.round((c.width * video.videoHeight) / video.videoWidth);
-        c.getContext('2d').drawImage(video, 0, 0, c.width, c.height);
+        // 自己画画面时 <video> 里只有黑的占位画面，从画布取
+        c.getContext('2d').drawImage((wcRx && wcRx.source && wcRx.source()) || video, 0, 0, c.width, c.height);
         const data = c.toDataURL('image/jpeg', q);
         if (data.length < 230 * 1024) { sigSend({ type: 'thumb', sid, data }); break; }
       }
@@ -1288,7 +1384,12 @@ const remote = (() => {
       // 被控端的属性和状态：连上时 "host" 一次说清（版本、编码格式、硬件编码、刷新率、真彩），之后真变了才发 "state"
       hostInfo = { ...(m.t === 'host' ? {} : hostInfo), ...m };
       delete hostInfo.t;
-      if (m.c444 && typeof m.c444 === 'object') { hostC444 = m.c444; c444UI(); }
+      profHost();
+      if (m.c444 && typeof m.c444 === 'object') {
+        hostC444 = m.c444;
+        if (lastDev && typeof m.c444.h265 === 'boolean') hostEnc444[lastDev.id] = { h264: !!m.c444.h264, h265: !!m.c444.h265 };
+        c444UI();
+      }
     } else if (m.t === 'hstat') {
       // 被控端自己报的发送情况：比浏览器这边的统计可靠（有的内核取不到），也能看出问题出在哪一头
       hstat = { ...m, at: Date.now() };
@@ -1348,6 +1449,9 @@ const remote = (() => {
   // kind：这次结束属于哪一类（只用于记录）：sig-lost 信令断了、failed 线路打不通、denied 对方拒绝
   function close(reason, onlySid, kind) {
     if (onlySid && onlySid !== sid) return;
+    // 还在和对方核对访客密码时人走了：核对完也不再发起连接
+    proveTok++;
+    proving = false;
     if (!sid && !pc) {
       // 正等着自动恢复时人点了“断开”：不等了，直接走（以前这一下什么都不做，要等它自己连回来再点一次）
       if (!reason && resume) { resume = null; tele('log', 'sess.resume-cancel', {}); }
@@ -1386,6 +1490,7 @@ const remote = (() => {
     pc = dc = sid = last = hstat = lastDecoded = wcRx = null;
     if (window.vdFit) vdFit.detach();
     $('#hudw').hidden = true;
+    { const l = $('#r-live'); if (l) l.hidden = true; }
     down.clear();
     video.srcObject = null;
     remoteCursor.reset();
@@ -1452,9 +1557,27 @@ const remote = (() => {
       const s = wcRx.stats();
       decoded = s.decoded;
       w = s.w; h = s.h;
-      // H.264 4:4:4（真彩）显卡解不了，是浏览器软解的
-      hwDec = s.codec !== 'H264';
-      extra = { ...extra, codec: s.codec || 'H265', c444: s.c444 ? 1 : 0, wc: s.native ? 2 : 1, ndMs: s.decMs, keys: s.keys, wcGaps: s.gaps, wcErr: s.errors, wcDrop: s.dropped };
+      // 客户端自己解码：以它报的为准；浏览器里 H.264 4:4:4（真彩）显卡解不了，是软解的
+      hwDec = s.native && typeof s.hw === 'boolean' ? s.hw : s.dec !== 'wasm' && s.codec !== 'H264';
+      // 软件解码跟不上（每帧耗时 × 1.3 超过帧间隔）：请被控端降帧率，不压的话解码排队越积越长。
+      // 连着两次（4 秒）跟不上才降，免得别的程序一时占满 CPU 就压下去；之后连着 10 秒有富余，每次升 10 帧，最高到上限
+      if (s.dec === 'wasm' && s.decMs > 0 && s.decoded > 60) {
+        const cap = softCap().fps;
+        if (!softFps) softFps = cap;
+        const can = Math.max(15, Math.min(cap, Math.floor(1000 / (s.decMs * 1.3))));
+        softSlow = can < softFps - 2 ? softSlow + 1 : 0;
+        softFast = softFps < cap && can >= softFps + 10 ? softFast + 1 : 0;
+        let to = 0;
+        if (softSlow >= 2) to = can;
+        else if (softFast >= 5) to = Math.min(cap, softFps + 10);
+        if (to) {
+          softFps = to;
+          softSlow = softFast = 0;
+          tele('log', 'c444.softfps', { fps: softFps, ms: Math.round(s.decMs * 10) / 10 });
+          send({ t: 'cfg', ...cfg() });
+        }
+      }
+      extra = { ...extra, codec: s.codec || 'H265', c444: s.c444 ? 1 : 0, wc: s.native ? 2 : s.dec === 'wasm' ? 3 : 1, ndMs: s.decMs, keys: s.keys, wcGaps: s.gaps, wcErr: s.errors, wcDrop: s.dropped };
     }
     // 要了真彩、连上 8 秒还没收到 4:4:4 画面：对方电脑编不了（没有 NVIDIA 显卡 / 不是 Apple 芯片的 Mac、版本太老），提示一次
     if (c444Want && !c444Told && connectedAt && Date.now() - connectedAt > 8000 && decoded) {
@@ -1537,22 +1660,20 @@ const remote = (() => {
     const os = lastDev && (lastDev.os || plat[lastDev.platform]);
     if (os) link.push(['对方系统', os]);
     const codec = [];
+    let fpsWhy = '';
     if (hs) {
       codec.push(['编解码器', `${hs.hw ? '硬编' : '软编'}${hwDec == null ? '' : hwDec ? '/硬解' : '/软解'}`]);
       if (hs.codec) {
-        // 帧率到不了所选的：说清楚是谁限住的——屏幕刷新率（hz，0.12.78 起的被控端才报），还是码率低 / 丢包重时被控端主动降的
-        const want = +$('#r-fps').value, hz = +hs.hz || 0, cap = +hs.fpsCap || 0;
-        let why = '';
-        if (hz && hz < want && (!cap || hz <= cap)) why = `（屏幕 ${hz}Hz，最多 ${hz} 帧）`;
-        // 老版本被控端最高只给 60 帧（也不报 hz）
-        else if (hs.hz === undefined && cap === 60 && want > 60) why = '（被控端版本最高 60 帧，升级后可到 120）';
-        else if (cap && cap < want) why = `（码率还低，限 ${cap} 帧）`;
+        // 帧率到不了所选的：说清楚是谁限住的（编码跟不上 / 屏幕刷新率 / 老版本 / 码率低时被控端主动降的），见 fpsLimit。
+        // 说明挂在“帧率”那一行的感叹号上，悬停 / 点按才看；“画质”面板底部一行也用它
+        fpsWhy = fpsLimit(hs, Math.round(fps || hs.fps || 0)).text;
         const c444Tag = wcRx && wcRx.active && wcRx.stats().c444 ? ' · 4:4:4 真彩' : '';
-        codec.push(['编码格式', (c444Tag && wcRx.stats().codec === 'H264' ? 'H.264' : hs.codec) + c444Tag + why]);
+        codec.push(['编码格式', (c444Tag && wcRx.stats().codec === 'H264' ? 'H.264' : hs.codec) + c444Tag]);
       }
       if (hs.fec) codec.push(['纠错', `${hs.fec}%${extra.fecFix ? `，补回 ${extra.fecFix} 包` : ''}`]);
     } else if (extra.codec) codec.push(['编码格式', extra.codec.replace(/^H26/, 'H.26')]);
     curRelay = relay;
+    qualLive(hs, Math.round(fps || (hs ? hs.fps : 0)), hs ? hs.kbps : mbps * 1000);
     // 各环节耗时这类排障细节不再占面板：放到“编码格式”那一行的悬停提示里
     const pipeTip = hs && hs.pipe ? hs.pipe : '';
     hudNote = '';
@@ -1590,8 +1711,19 @@ const remote = (() => {
       for (const [k, v, c] of list) {
         const d = document.createElement('div'), a = document.createElement('span'), b2 = document.createElement('span');
         a.textContent = k; b2.textContent = v; if (c) b2.className = c;
-        if (k === '编码格式' && pipeTip) d.title = pipeTip;
+        // 面板宽度固定，值放不下会截断：完整内容放在悬停提示里
+        d.title = k === '编码格式' && pipeTip ? pipeTip : String(v).length > 14 ? String(v) : '';
         d.append(a, b2); g.append(d);
+        if (k === '帧率' && fpsWhy) {
+          // 帧率被限住：值后面一个感叹号，说明在悬停 / 点按时才出来（开合状态记在 hudTip 里，面板每秒重画不会闪）
+          const i = document.createElement('i'), w = document.createElement('span');
+          i.className = 'hud-i'; i.setAttribute('role', 'button'); i.setAttribute('aria-label', '帧率为什么上不去');
+          i.innerHTML = '<svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="6.5"/><path d="M8 4.6v4.2M8 11.3v.1"/></svg>';
+          w.className = 'hud-why'; w.setAttribute('role', 'tooltip'); w.textContent = fpsWhy;
+          b2.append(i); d.append(w);
+          d.title = '';
+          d.classList.add('has-tip'); d.classList.toggle('show', hudTip.on);
+        }
       }
       return g;
     };
@@ -1960,11 +2092,34 @@ const remote = (() => {
       p.hidden = true;
     }
   };
-  window.sdBar = { closePops };
   const uiLog = (ev, d) => { try { window.SDT && window.SDT.log(ev, d); } catch {} };
+  // 连接质量的详情面板：和下拉一样只在点击时开，同一时间和下拉只开一个
+  function hudOpen(on) {
+    const w = $('#hudw');
+    if (w.classList.contains('open') === !!on) return;
+    w.classList.toggle('open', !!on);
+    if (!on) hudTip.on = false;
+    uiLog('ui.hud', { open: on ? 1 : 0 });
+  }
+  window.sdBar = { closePops, hud: hudOpen };
+  // 所有弹出统一“点别处就收起”。在 pointerdown（捕获阶段）上判断，而不是 click：
+  // 手机上 mobile.js 在画面的 touchstart 里 preventDefault 了，点画面根本不产生 click，以前靠 document 的 click 收起的下拉就关不掉；
+  // 悬浮球、功能键条等也各自拦了事件。pointerdown 在这些之前、且一定会到
+  document.addEventListener('pointerdown', (e) => {
+    const t = e.target;
+    if (!t || !t.closest) return;
+    if (!t.closest('#bar')) {
+      const p = openPop();
+      if (p) { uiLog('ui.pop-away', { p: p.id === 'r-pop' ? 'more' : p.id.replace(/^r-|-pop$/g, '') }); closePops(); }
+    }
+    if (!t.closest('#hudw')) hudOpen(false);
+  }, true);
   bar.addEventListener('click', (e) => {
     const t = e.target.closest && e.target.closest('[data-pop]');
     if (t) closePops(document.getElementById(t.dataset.pop));   // 别的下拉先收起，自己的由按钮的处理函数去开关
+    // 点标题栏上别的按钮 / 空白处：也收起（有的按钮自己拦了冒泡，document 上的 click 等不到）。
+    // 屏幕标签页上的分辨率菜单（#r-tabs）自己管开关
+    else if (e.target.closest && !e.target.closest('.tb-pop, #r-tabs')) closePops();
     const it = e.target.closest && e.target.closest('.tb-pop button[id]');
     if (it && !t) uiLog('ui.tb', { id: it.id });
     if (e.target.closest && e.target.closest('.tb-pop [data-shut]')) {
@@ -2032,21 +2187,206 @@ const remote = (() => {
   function syncModeSeg() {
     const v = $('#r-mode').value;
     document.querySelectorAll('#r-mode-seg input').forEach((r) => { r.checked = r.value === v; });
-    // “输入”按钮上显示当前模式，游戏模式描金边（按键会全部发给远端）
+    // “输入”按钮上不再显示模式（合到“画质”那个按钮上了）；#r-in-sum 留着不显示，文字照旧跟着
     const sum = $('#r-in-sum');
     if (sum) sum.textContent = v === 'game' ? '游戏' : '办公';
-    $('#r-in').classList.toggle('game', v === 'game');
   }
+
+  // ---------- 画质 + 模式一体化面板 ----------
+  // 最上面 办公 / 游戏 / 自定义：办公、游戏各是一组默认值，点一下整组切换；手动改了任何一档就跳到“自定义”。
+  // 码率 / 帧率 / 分辨率在界面上是档位条，背后还是原来的三个下拉框（藏着）：档位条改下拉框的值并派发 change，
+  // 下拉框变了档位条跟着变。#r-mode 只有 office / game：预设下跟着模式走，自定义下由“按键鼠标”一行决定。
+  // 记在本机 sd_profile：{ p: 'office' | 'game' | 'custom', custom: { q, fps, res, c444, keys } }
+  const TIERS = ['r-quality', 'r-fps', 'r-res'];
+  const PROF_OFF = PREVIEW || EXTEND;   // 页内预览、无线副屏不走这一套
+  const prof = (() => { try { const v = JSON.parse(localStorage.getItem('sd_profile') || '{}'); return v && typeof v === 'object' ? v : {}; } catch { return {}; } })();
+  const profCur = () => ({ q: $('#r-quality').value, fps: $('#r-fps').value, res: $('#r-res').value, c444: c444On(), keys: $('#r-mode').value === 'game' ? 'game' : 'office' });
+  // 以前存过码率 / 帧率 / 分辨率的老用户：原样当作“自定义”，不替人改成预设；新用户默认办公
+  if (!['office', 'game', 'custom'].includes(prof.p)) prof.p = TIERS.some((id) => prefs[id]) ? 'custom' : 'office';
+  if (!prof.custom || typeof prof.custom !== 'object') prof.custom = profCur();
+  const profSave = () => { try { localStorage.setItem('sd_profile', JSON.stringify({ p: prof.p, custom: prof.custom })); } catch {} };
+  let profBusy = false, profAsked = false;
+  // 对方屏幕的刷新率：这次连接报的优先，没报过用上次记下的（游戏预设一连上就能用对帧率，不用先 60 再跳）
+  const hostHz = () => {
+    const hz = +(hostInfo && hostInfo.hz) || +(hstat && hstat.hz) || 0;
+    if (hz || !lastDev) return hz;
+    try { return +localStorage.getItem('sd_hz_' + lastDev.id) || 0; } catch { return 0; }
+  };
+  const fpsOpts = () => [...$('#r-fps').options].map((o) => +o.value).sort((a, b) => a - b);
+  // 游戏预设的帧率：对方屏幕刷新率能到的最高一档（不知道刷新率时按 60）
+  const gameFps = () => { const hz = hostHz() || 60; const ok = fpsOpts().filter((v) => v <= hz); return ok.length ? ok[ok.length - 1] : fpsOpts()[0]; };
+  const profWant = () => (prof.p === 'office' ? { q: '0', fps: '60', res: '0', c444: true, keys: 'office' }
+    : prof.p === 'game' ? { q: '0', fps: String(gameFps()), res: '1440', c444: false, keys: 'game' } : prof.custom);
+  // 连接时用哪个模式。m：发起方（控制台 / 客户端）给的；它明确要游戏模式的，头一次连接切到游戏预设（不改记住的选择）
+  function profMode(m) {
+    if (PROF_OFF) return m;
+    if (!profAsked) { profAsked = true; if (m === 'game' && prof.p !== 'game') { prof.p = 'game'; profApply(true); } }
+    return profWant().keys === 'game' ? 'game' : 'office';
+  }
+  // 自动码率：协议里码率是个上限，被控端在上限内按线路自己调。“自动”就是按分辨率和帧率给一个够用的上限
+  function autoKbps() {
+    const cap = +$('#r-res').value, src = (video && video.videoHeight) || 0;
+    const h = cap && src ? Math.min(cap, src) : cap || src || 1440;
+    let k = h <= 720 ? 6000 : h <= 1080 ? 10000 : h <= 1440 ? 16000 : 25000;
+    if (+$('#r-fps').value > 60) k *= 1.5;
+    if (c444On() && !c444Why()) k *= 1.3;
+    return Math.min(50000, Math.round(k / 500) * 500);
+  }
+  // 把当前模式的一组值写进下拉框（quiet：页面刚打开、还没连接，只改值不派发 change）
+  function profApply(quiet) {
+    if (PROF_OFF) return;
+    const w = profWant();
+    profBusy = true;
+    try {
+      for (const [id, v] of [['r-quality', w.q], ['r-fps', w.fps], ['r-res', w.res]]) {
+        const el = $('#' + id);
+        if (el.value === String(v) || ![...el.options].some((o) => o.value === String(v))) continue;
+        el.value = String(v);
+        if (!quiet) el.dispatchEvent(new Event('change', { bubbles: true }));
+      }
+      const km = w.keys === 'game' ? 'game' : 'office';
+      if ($('#r-mode').value !== km) {
+        $('#r-mode').value = km;
+        if (!quiet) $('#r-mode').dispatchEvent(new Event('change', { bubbles: true }));
+      }
+      if (quiet) { try { localStorage.setItem('sd_c444', w.c444 ? '1' : '0'); } catch {} c444UI(); }
+      else setC444(!!w.c444, false);
+    } finally { profBusy = false; }
+    profUI();
+    setSummary();
+  }
+  // 人手动改了某一档：记成自定义的值；原来在预设上的跳到“自定义”
+  function profEdited() {
+    if (PROF_OFF || profBusy) return;
+    prof.custom = profCur();
+    if (prof.p !== 'custom') { prof.p = 'custom'; tele('log', 'ui.mode', { p: 'custom', via: 'edit' }); }
+    profSave();
+    profUI();
+    setSummary();
+  }
+  function profUI() {
+    document.querySelectorAll('#r-prof input').forEach((r) => { r.checked = r.value === prof.p; });
+    const note = $('#r-prof-note');
+    if (note) note.textContent = prof.p === 'office' ? '清晰优先：文字、细线不发虚；本机快捷键保留'
+      : prof.p === 'game' ? '流畅优先：帧率拉到对方屏幕的上限；按键全部发给远端，鼠标可锁定' : '每一档自己选，本机记住';
+    const km = $('#r-km-sec');
+    if (km) km.hidden = prof.p !== 'custom';
+    $('#r-set-pop').dataset.p = prof.p;
+  }
+  // 档位条：按下拉框的选项生成一排单选（从低到高；码率的“自动”排最前，分辨率的“原生”排最后）
+  const tierRank = (id, v) => (id === 'r-res' && v === 0 ? Infinity : v);
+  const tierSync = () => TIERS.forEach((id) => {
+    const v = $('#' + id).value;
+    document.querySelectorAll(`.tiers[data-for="${id}"] input`).forEach((r) => { r.checked = r.value === v; });
+  });
+  TIERS.forEach((id) => {
+    const sel = $('#' + id);
+    if (PROF_OFF) { sel.hidden = false; return; }
+    const seg = document.createElement('span'), why = document.createElement('small');
+    seg.className = 'tb-seg tiers'; seg.dataset.for = id; seg.setAttribute('role', 'radiogroup'); seg.setAttribute('aria-label', sel.title);
+    why.className = 'tier-why'; why.hidden = true;
+    [...sel.options].sort((a, b) => tierRank(id, +a.value) - tierRank(id, +b.value)).forEach((o) => {
+      const l = document.createElement('label'), r = document.createElement('input'), t = document.createElement('span');
+      r.type = 'radio'; r.name = id + '-seg'; r.value = o.value;
+      t.textContent = o.dataset.s || o.textContent;
+      l.title = o.textContent;
+      l.append(r, t); seg.append(l);
+    });
+    sel.after(seg, why);
+    seg.addEventListener('change', (e) => {
+      const r = e.target;
+      if (!r.checked || sel.value === r.value) return;
+      sel.value = r.value;
+      sel.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    sel.addEventListener('change', () => { tierSync(); profEdited(); });
+  });
+  // 到不了的档位置灰，并在那一行下面写明原因（对方屏幕刷新率 / 老版本 / 真彩软解）
+  function tierLimit() {
+    if (PROF_OFF) return;
+    const hs = hstat && Date.now() - hstat.at < 6000 ? { ...hostInfo, ...hstat } : hostInfo;
+    const hz = hostHz(), old = !!(sid && hs && hs.hz === undefined && +hs.fpsCap === 60 && hstat);
+    const soft = softFps ? softCap() : null;
+    const why = { 'r-fps': (v) => (hz && v > hz ? `对方屏幕 ${hz}Hz` : old && v > 60 ? '对方版本最高 60 帧，升级后可到 120' : softFps && v > softFps ? `真彩由软件解码，最高 ${softFps} 帧` : ''),
+      'r-res': (v) => (soft && v && v > soft.res ? `真彩由软件解码，最高 ${soft.res}p` : '') };
+    for (const id of ['r-fps', 'r-res']) {
+      const seg = document.querySelector(`.tiers[data-for="${id}"]`);
+      if (!seg) continue;
+      const notes = [];
+      seg.querySelectorAll('input').forEach((r) => {
+        const t = why[id](+r.value);
+        r.disabled = !!t;
+        r.parentNode.classList.toggle('off', !!t);
+        if (t && !notes.includes(t)) notes.push(t);
+      });
+      const note = seg.nextElementSibling;
+      note.textContent = notes.join('；');
+      note.hidden = !notes.length;
+    }
+  }
+  // 被控端报了属性（刷新率等）：记下刷新率，档位重新置灰；游戏预设的帧率跟着走
+  function profHost() {
+    const hz = +(hostInfo && hostInfo.hz) || 0;
+    if (hz && lastDev) { try { localStorage.setItem('sd_hz_' + lastDev.id, String(hz)); } catch {} }
+    tierLimit();
+    if (!PROF_OFF && prof.p === 'game' && $('#r-fps').value !== String(gameFps())) profApply(false);
+  }
+  // 帧率被什么限住了。靠估计：实际帧数明显低于上限、而“编码每帧耗时 × 实际帧数”已经占满一秒，就是编码跟不上，
+  // 优先于屏幕刷新率 / 码率的解释。k：enc 编码 / hz 屏幕 / old 老版本 / cap 码率低时被控端主动降的 / '' 没被限
+  let limitSeen = '';
+  function fpsLimit(hs, fpsNow) {
+    if (!hs) return { k: '', text: '' };
+    const want = +$('#r-fps').value, hz = +hs.hz || 0, cap = +hs.fpsCap || 0, enc = +hs.encMs || 0;
+    const top = Math.min(want, hz || Infinity, cap || Infinity);
+    let k = '', text = '';
+    if (enc > 0 && fpsNow > 5 && fpsNow < top * 0.92 && enc * fpsNow >= 900) {
+      k = 'enc';
+      text = `编码跟不上：每帧 ${enc} ms，最多约 ${Math.floor(1000 / enc)} 帧。可以降低分辨率${c444Active() ? '或关掉真彩' : ''}`;
+    } else if (hz && hz < want && (!cap || hz <= cap)) { k = 'hz'; text = `对方屏幕 ${hz}Hz，最多 ${hz} 帧`; }
+    else if (hs.hz === undefined && cap === 60 && want > 60) { k = 'old'; text = '被控端版本最高 60 帧，升级后可到 120'; }
+    else if (cap && cap < want) { k = 'cap'; text = `线路码率还低，暂时限 ${cap} 帧`; }
+    if (k !== limitSeen) {
+      limitSeen = k;
+      tele('log', 'quality.limit', { k, fps: fpsNow, want, hz, cap, encMs: enc });
+      if (k === 'enc') tele('snap', 'fps.enc-bound');
+    }
+    return { k, text };
+  }
+  // 面板最底下一行：实际跑到多少；被编码 / 码率限住时再说一句卡在哪（屏幕刷新率的原因写在置灰的档位旁边，这里不重复）
+  function qualLive(hs, fpsNow, kbps) {
+    const el = $('#r-live');
+    if (!el || PROF_OFF) return;
+    tierLimit();
+    if (!hs && !fpsNow) { el.hidden = true; return; }   // 还没出画面
+    const bw = kbps >= 1000 ? (kbps / 1000).toFixed(1) + ' Mbps' : Math.round(kbps || 0) + ' Kbps';
+    const parts = [`实际 ${fpsNow} 帧`, bw];
+    if (hs && hs.encMs != null) parts.push(`编码每帧 ${hs.encMs} ms`);
+    const lim = fpsLimit(hs, fpsNow);
+    const a = document.createElement('span');
+    a.textContent = parts.join(' · ');
+    el.replaceChildren(a);
+    if (lim.k === 'enc' || lim.k === 'cap') { const b = document.createElement('span'); b.className = 'warn'; b.textContent = lim.text; el.append(b); }
+    el.hidden = false;
+    // 游戏预设的按钮上带着帧数：刷新率变了要跟着改
+    if (prof.p === 'game') setSummary();
+  }
+  // 标题栏上“画质”按钮：办公显示“办公 · 清晰优先”；游戏显示“游戏 · 流畅优先 · N 帧”并描金边（按键会全部发给远端）；
+  // 自定义才显示码率 · 帧率 · 分辨率三个具体值。自定义下三项都拉到最高档时那一段换成暗金色并带流光（q-max）
   const setSummary = () => {
     const txt = (id) => { const e = $(id); return e.options[e.selectedIndex] ? e.options[e.selectedIndex].textContent : ''; };
     const btn = $('#r-set');
-    const max = Q_KEYS.every(atTop);
+    const p = PROF_OFF ? 'custom' : prof.p;
+    const max = p === 'custom' && Q_KEYS.every(atTop);
     const sum = $('#r-set-sum');
-    const q = Q_KEYS.map(txt).filter(Boolean).join(' · ') || '画质';
-    sum.textContent = '';
-    if (max) { const s = document.createElement('span'); s.className = 'q-gem'; s.textContent = q; sum.append(s); }
-    else sum.textContent = q;
+    const q = p === 'office' ? '办公 · 清晰优先' : p === 'game' ? `游戏 · 流畅优先 · ${$('#r-fps').value} 帧` : Q_KEYS.map(txt).filter(Boolean).join(' · ') || '画质';
+    if (sum.textContent !== q || !!sum.querySelector('.q-gem') !== max) {
+      sum.textContent = '';
+      if (max) { const s = document.createElement('span'); s.className = 'q-gem'; s.textContent = q; sum.append(s); }
+      else sum.textContent = q;
+    }
     syncModeSeg();
+    tierSync();
+    btn.classList.toggle('game', p === 'game');
     btn.classList.toggle('q-max', max);
     Q_KEYS.forEach((id) => $(id).classList.toggle('q-max', max));
     if (max && qMax === false) {
@@ -2057,6 +2397,20 @@ const remote = (() => {
     }
     qMax = max;
   };
+  if (!PROF_OFF) {
+    document.querySelectorAll('#r-prof input').forEach((r) => {
+      r.onchange = () => {
+        if (!r.checked || prof.p === r.value) return;
+        prof.p = r.value;
+        profAsked = true;
+        profSave();
+        tele('log', 'ui.mode', { p: prof.p, via: 'pick' });
+        profApply(false);
+      };
+    });
+    $('#r-mode').addEventListener('change', profEdited);
+    profApply(true);
+  } else { const p = $('#r-prof'); if (p) { p.hidden = true; $('#r-prof-note').hidden = true; } }
   const pushCfg = () => { setSummary(); send({ t: 'cfg', ...cfg() }); };
   $('#r-set').onclick = (e) => { e.stopPropagation(); $('#r-pop').hidden = true; $('#r-clip-pop').hidden = true; $('#r-set-pop').hidden = !$('#r-set-pop').hidden; };
   $('#r-set-pop').onclick = (e) => e.stopPropagation();
@@ -2128,14 +2482,7 @@ const remote = (() => {
     const c4 = $('#r-c444'), c4std = $('#r-c444-std'), c4tip = $('#r-c444-tip');
     if (c4) {
       c444UI();
-      const pick = () => {
-        const on = c4.checked;
-        if (on === c444On()) return;
-        try { localStorage.setItem('sd_c444', on ? '1' : '0'); } catch {}
-        tele('log', 'c444.toggle', { on });
-        c444UI();
-        if (pc && sid && lastDev) reconnect(on ? '正在切换到真彩画质…' : '正在切换到普通画质…', undefined, 'manual');
-      };
+      const pick = () => { setC444(c4.checked, true); };
       c4.onchange = pick;
       c4std.onchange = pick;
       // ⓘ：鼠标悬停就显示原因；手机上没有悬停，点一下开 / 关
@@ -2560,10 +2907,29 @@ const remote = (() => {
     return { on };
   })();
   let hudOn = localStorage.getItem('sd_hud') !== '0';
+  const hudTip = { on: false };   // 帧率说明（感叹号）是不是开着
   $('#r-hud').classList.toggle('on', hudOn);
-  // 点图标把详情钉住 / 取消（记住这个选择）
-  if (localStorage.getItem('sd_hudpin') === '1') $('#hudw').classList.add('pin');
-  $('#hud-ico').onclick = () => { const on = $('#hudw').classList.toggle('pin'); localStorage.setItem('sd_hudpin', on ? '1' : '0'); };
+  // 点图标展开 / 收起详情；点别处收起（见上面“点别处就收起”）。不再悬停弹出，也不再记“钉住”
+  $('#hud-ico').onclick = () => { const on = !$('#hudw').classList.contains('open'); if (on) closePops(); hudOpen(on); };
+  // 帧率后面的感叹号：鼠标悬停显示说明，触屏点一下开 / 关。面板每秒重画，所以事件挂在面板上、状态记在 hudTip 里
+  {
+    const hud = $('#hud');
+    let touchAt = 0;
+    const set = (on) => {
+      if (hudTip.on === on) return;
+      hudTip.on = on;
+      const row = hud.querySelector('.has-tip');
+      if (row) row.classList.toggle('show', on);
+      if (on) uiLog('ui.hud-tip', { k: 'fps' });
+    };
+    hud.addEventListener('mouseover', (e) => { if (Date.now() - touchAt > 1000) set(!!e.target.closest('.hud-i')); });
+    hud.addEventListener('mouseleave', () => { if (Date.now() - touchAt > 1000) set(false); });
+    hud.addEventListener('pointerdown', (e) => {
+      if (e.pointerType === 'mouse') return;
+      touchAt = Date.now();
+      set(e.target.closest('.hud-i') ? !hudTip.on : false);
+    });
+  }
   $('#r-hud').onclick = () => { hudOn = !hudOn; localStorage.setItem('sd_hud', hudOn ? '1' : '0'); $('#r-hud').classList.toggle('on', hudOn); $('#hud').hidden = !hudOn; };
   // 手动开关：固定走中继 / 恢复自动
   $('#r-relay').onclick = () => {

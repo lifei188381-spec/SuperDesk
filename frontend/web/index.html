@@ -3,6 +3,8 @@
 <head>
 <meta charset="utf-8">
 <!-- 飞行记录仪：最先加载，这样后面任何脚本报错都记得到。服务器没有这个文件（旧版本）时页面照常工作 -->
+<!-- http:// 打开时带上本机存储换到 https://（浏览器只在 https 下提供 WebCodecs，真彩要用），见 web/https-up.js；要排在最前面 -->
+<script src="../https-up.js" vite-ignore></script>
 <script src="../telemetry.js" data-src="console" vite-ignore></script>
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="color-scheme" content="dark light">

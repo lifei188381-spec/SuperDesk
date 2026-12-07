@@ -584,11 +584,12 @@ async fn open_remote(app: tauri::AppHandle, device: String, name: String, mode: 
     }
     let label = format!("{prefix}{kind}{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0));
     let title = format!("{name}{}", if view { "（观看）" } else { "" });
-    // 原生解码（试验，Windows）：H.265 画面由本机程序硬解、画在窗口上，页面盖在上面（见 ndec/）。
-    // 要用时窗口建成透明的（不带重定向位图，画面才能从 WebView2 下面透出来），并把本机服务的端口和令牌交给页面
-    #[cfg(windows)]
+    // 原生解码：画面由本机程序用系统解码器（显卡）解、画在窗口上，页面盖在上面（见 ndec/）。Windows 上还是试验功能（H.265）。
+    // Windows：窗口建成透明的（不带重定向位图，画面才能从 WebView2 下面透出来），并把本机服务的端口和令牌交给页面
+    // macOS：画面由 VideoToolbox 解、垫在 WKWebView 下面（窗口本身不用透明，WKWebView 不画底色就行），真彩只能走这条路
+    #[cfg(any(windows, target_os = "macos"))]
     let ndec = crate::ndec::register(&app, &label);
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     let ndec: Option<serde_json::Value> = None;
     if let Some(v) = &ndec {
         init.push_str(&format!("window.__SD_EMBED.ndec = {v};"));
@@ -603,8 +604,8 @@ async fn open_remote(app: tauri::AppHandle, device: String, name: String, mode: 
         .initialization_script(&init)
         .inner_size(1280.0, 800.0)
         .min_inner_size(640.0, 400.0)
-        .transparent(ndec.is_some())
-        .no_redirection_bitmap(ndec.is_some())
+        .transparent(cfg!(windows) && ndec.is_some())
+        .no_redirection_bitmap(cfg!(windows) && ndec.is_some())
         .on_navigation(move |url| {
             if url.scheme() != "sdapp" {
                 return true;
@@ -1090,7 +1091,7 @@ async fn auth_set(op: String, value: String) -> R<()> {
         match op.as_str() {
             "mode" => {
                 let mut cfg = config::load().map_err(es)?;
-                cfg.auth_mode = if value == "locked" { value } else { String::new() };
+                cfg.auth_mode = if value == "locked" { value } else { "auto".into() };
                 cfg.save().map_err(es)
             }
             "allow" => Ok(crate::authz::allow_at(&p, &value)),

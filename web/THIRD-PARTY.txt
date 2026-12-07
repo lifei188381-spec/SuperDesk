@@ -1,0 +1,20 @@
+SuperDesk 网页端用到的第三方软件
+================================
+
+FFmpeg（sddec.wasm）
+--------------------
+网页端的软件视频解码器 sddec.wasm 由 FFmpeg 9.1 编译而来，只包含 H.264 和 H.265 两个解码器。
+编译时没有开启 --enable-gpl 和 --enable-nonfree，用到的代码按 GNU 宽通用公共许可证
+（LGPL）2.1 或更新版本授权。FFmpeg 是 Fabrice Bellard 及 FFmpeg 项目贡献者的作品，
+版权归各自作者所有。
+
+- FFmpeg 源码：https://ffmpeg.org/releases/ffmpeg-9.1.tar.xz
+- 许可全文：https://www.gnu.org/licenses/old-licenses/lgpl-2.1.html
+  （FFmpeg 源码包里的 COPYING.LGPLv2.1 是同一份）
+- 编译脚本和接口代码：SuperDesk 源码的 wasm/ 目录（build.sh、sddec.c），
+  照它可以用自己改过的 FFmpeg 重新编出 sddec.wasm，替换掉同名文件即可生效。
+
+sddec.wasm 是独立的文件，由 sddec.js / sddec-worker.js 在运行时加载，没有和 SuperDesk
+的其余代码合并在一起。
+
+本软件按“原样”提供，不附带任何担保，详见上面的许可全文。
