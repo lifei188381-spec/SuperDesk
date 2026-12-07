@@ -728,7 +728,8 @@ const remote = (() => {
   // 真彩（4:4:4）：本端实测能解哪几种 4:4:4（见 h265wc.js 的 probe444），用户在“画质”里打开（sd_c444=1，本机记住）时请被控端编 4:4:4。
   // 被控端要能硬件编 4:4:4（Windows 的 NVIDIA 显卡；Apple 芯片的 Mac，只编 H.265 4:4:4）才会真的启用；码流装在 H.264 外壳里，由 WebCodecs 解。
   // 原生解码（客户端）、页内预览、无线副屏不用；某台设备解出问题时本次打开期间对它不再用（sd_noc444_<设备>）
-  let c444Ok = null, c444Want = false, c444Told = false;
+  // c444Ok：undefined = 还在检测；null = 测过了，哪种 4:4:4 都解不了；{h265, h264} = 能解的格式
+  let c444Ok, c444Want = false, c444Told = false;
   const c444On = () => { try { return localStorage.getItem('sd_c444') === '1'; } catch { return false; } };
   const canC444 = (id) => {
     try { return !!c444Ok && c444On() && !ndec && !PREVIEW && !EXTEND && !sessionStorage.getItem('sd_noc444_' + id); } catch { return false; }
@@ -742,11 +743,19 @@ const remote = (() => {
     if (EXTEND) return '无线副屏不用真彩';
     if (ndec) return '客户端现在用自带的解码器显示画面，暂不支持真彩';
     if (!window.SDWC || !SDWC.probe444) return '本机浏览器不支持 WebCodecs，解不了真彩画面';
-    if (c444Ok === null) return '正在检测本机能不能解真彩画面…';
-    if (!c444Ok) return '本机浏览器解不了 4:4:4 画面（需要较新版本的 Chrome / Edge，Safari 暂不支持）';
+    if (c444Ok === undefined) return '正在检测本机能不能解真彩画面…';
+    // 缺接口（c444detail 没有）和实测解不出 4:4:4 分开说：手机浏览器大多是后者，硬件解码器只解 4:2:0
+    if (!c444Ok) return SDWC.c444detail
+      ? '本机浏览器解不了 4:4:4 画面（普通 H.264 / H.265 能解，4:4:4 是另一档；手机的硬件解码器一般不支持，电脑上用较新版本的 Chrome / Edge）'
+      : '本机浏览器缺少解真彩要用的接口（WebCodecs 或编码帧变换），解不了 4:4:4 画面';
     try { if (lastDev && sessionStorage.getItem('sd_noc444_' + lastDev.id)) return '真彩画面在这台设备上解码出过问题，这次已停用；关掉远控窗口重新打开可以再试'; } catch {}
     if (hostC444 === 'old') return '对方的被控端版本太旧，升级后才能用真彩';
     if (hostC444 && !hostC444.can) return hostC444.why || '对方电脑不支持真彩';
+    // 对方能编的 4:4:4 格式本机都解不了（例如 Mac 只编 H.265 4:4:4、手机只能软解 H.264 4:4:4）：置灰，不用等打开后再提示
+    if (hostC444 && typeof hostC444.h265 === 'boolean' && !((hostC444.h265 && c444Ok.h265) || (hostC444.h264 && c444Ok.h264))) {
+      const enc = hostC444.h264 && hostC444.h265 ? 'H.264 / H.265' : hostC444.h264 ? 'H.264' : 'H.265';
+      return `对方电脑只能编 ${enc} 的 4:4:4，本机浏览器只能解 ${c444Ok.h264 ? 'H.264' : 'H.265'} 的 4:4:4（普通 H.265 能解，4:4:4 是另一档）`;
+    }
     return '';
   };
   // 真彩正在用（或者正在请求、对方还没回话）：“画质”按钮描七彩边
@@ -1452,7 +1461,7 @@ const remote = (() => {
       c444Told = true;
       if (!extra.c444) {
         const why = c444Why() || (hostC444 && hostC444.why) || '';
-        tele('log', 'c444.unavail', { wc: extra.wc || 0, codec: extra.codec || '', why });
+        tele('log', 'c444.unavail', { wc: extra.wc || 0, codec: extra.codec || '', why, probe: (window.SDWC && SDWC.c444detail) || null });
         toast(`这次用不了真彩${why ? '：' + why : ''}，已用普通画质`, 6000);
       }
     }

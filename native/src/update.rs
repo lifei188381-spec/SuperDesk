@@ -150,7 +150,7 @@ fn bundle_of(exe: &Path) -> Result<PathBuf> {
         .context("不是从 .app 应用包里运行的，跳过自动升级")
 }
 
-/// macOS：升级包是整个 SuperDesk.app 的 zip。解开、确认签名完好、和旧的互换，然后以失败码退出让系统重新拉起
+/// macOS：升级包是整个 SuperDesk.app 的 zip。解开、确认签名完好、和旧的互换，然后请 launchd 重启被控端
 #[cfg(target_os = "macos")]
 fn apply(exe: &Path, pkg: &Path, _version: &str) -> Result<()> {
     use std::process::Command;
@@ -172,8 +172,12 @@ fn apply(exe: &Path, pkg: &Path, _version: &str) -> Result<()> {
     }
     let _ = std::fs::remove_dir_all(tmp);
     log::info!("新版本已就位，重启被控端");
-    // 以非零码退出，登录自启项会在几秒后用新程序把它拉起来。这是主动退出：拿掉运行标记，下次启动不算“非正常退出”
+    // 这是主动退出：拿掉运行标记，下次启动不算“非正常退出”
     crate::flight::clear_run_marker();
+    // 请 launchd 直接换一份新的；它不肯时才以非零码退出、指望登录自启项的 KeepAlive 拉起来
+    if let Err(e) = crate::service::mac::kickstart_self() {
+        log::warn!("让 launchd 重启被控端没成功（{e}），退出等登录自启项拉起");
+    }
     std::process::exit(75);
 }
 

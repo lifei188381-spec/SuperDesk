@@ -362,10 +362,12 @@ async fn run_inner(
     let c444_why = match (&c444_caps, c444_codec) {
         (Err(why), _) => why.clone(),
         (Ok(_), Some(_)) => String::new(),
-        (Ok((h264, h265)), None) if c444_want => format!(
-            "对方电脑只能编{}的 4:4:4，本机浏览器解不了",
-            match (h264, h265) { (true, true) => "H.264 / H.265", (true, false) => "H.264", _ => "H.265" }
-        ),
+        // 控制端常常能解普通 H.265、却解不了 H.265 4:4:4（另一档，手机硬件解码器大多不支持），要说清楚是“4:4:4”那一档
+        (Ok((h264, h265)), None) if c444_want => {
+            let enc = match (h264, h265) { (true, true) => "H.264 / H.265", (true, false) => "H.264", _ => "H.265" };
+            let dec = match (opts["c444"]["h264"] == true, opts["c444"]["h265"] == true) { (true, _) => "（只能解 H.264 4:4:4）", (_, true) => "（只能解 H.265 4:4:4）", _ => "" };
+            format!("对方电脑只能编 {enc} 的 4:4:4，本机浏览器解不了这一档{dec}；普通 H.264 / H.265 画面不受影响")
+        }
         (Ok(_), None) => String::new(),
     };
     if c444_want {
@@ -505,6 +507,7 @@ async fn run_inner(
         wrap,
         c444: c444_codec.is_some(),
         c444_can: c444_caps.is_ok(),
+        c444_fmt: c444_caps.as_ref().ok().copied().unwrap_or_default(),
         c444_on: AtomicBool::new(c444_codec.is_some()),
         c444_why: std::sync::Mutex::new(c444_why),
         fec,
@@ -723,6 +726,8 @@ struct Live {
     c444: bool,
     /// 本机能不能编真彩；画面实际是不是 4:4:4；不能用真彩的原因（都发给控制端，开关上显示）
     c444_can: bool,
+    /// 本机能编哪几种 4:4:4（H.264, H.265）：控制端拿去和自己能解的比，对不上就把开关置灰
+    c444_fmt: (bool, bool),
     c444_on: AtomicBool,
     c444_why: std::sync::Mutex<String>,
     /// 前向纠错的保护比例（自动码率按丢包率调）
@@ -754,6 +759,7 @@ impl Default for Live {
             wrap: false,
             c444: false,
             c444_can: false,
+            c444_fmt: (false, false),
             c444_on: AtomicBool::new(false),
             c444_why: Default::default(),
             fec: Default::default(),
@@ -926,7 +932,10 @@ fn host_state(live: &Live) -> Value {
     json!({
         "hw": live.hardware.load(Ordering::Relaxed),
         "hz": live.screen_hz.load(Ordering::Relaxed),
-        "c444": { "can": live.c444_can, "on": live.c444_on.load(Ordering::Relaxed), "why": *live.c444_why.lock().unwrap() },
+        "c444": {
+            "can": live.c444_can, "on": live.c444_on.load(Ordering::Relaxed), "why": *live.c444_why.lock().unwrap(),
+            "h264": live.c444_fmt.0, "h265": live.c444_fmt.1,
+        },
     })
 }
 

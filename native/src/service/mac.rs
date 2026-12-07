@@ -102,6 +102,12 @@ pub fn install() -> Result<()> {
     if !last.is_empty() {
         bail!("launchctl 加载失败：{last}");
     }
+    // 加载了不等于启动了：用户的 gui 域处在“只按需启动”（on-demand-only）状态时，launchd 不理 RunAtLoad / KeepAlive，
+    // 只记一句 “pending spawn”。实测锁屏远控后会进这种状态、一直不出来。显式 kickstart 不受它影响
+    let out = Command::new("launchctl").args(["kickstart", &format!("{domain}/{LABEL}")]).output()?;
+    if !out.status.success() {
+        bail!("启动被控端失败：{}", String::from_utf8_lossy(&out.stderr).trim());
+    }
     println!("已安装为登录自启：{}", plist.display());
     println!("日志：{}", log.display());
     Ok(())
@@ -112,6 +118,19 @@ pub fn installed_program() -> Option<String> {
     let text = std::fs::read_to_string(plist_path().ok()?).ok()?;
     let rest = text.split("<key>ProgramArguments</key><array><string>").nth(1)?;
     Some(rest.split("</string>").next()?.replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">"))
+}
+
+/// 被控端自己重启自己（升级换好程序之后）：请 launchd 杀掉当前这一份、马上用新程序起一份。
+/// 不能靠“非零码退出、等 KeepAlive 拉起”：gui 域处在 on-demand-only 状态时 launchd 不会拉（0.12.87 升级时实测停在那里一个小时）。
+/// 返回就说明请求没成功，调用方再退回老办法
+pub fn kickstart_self() -> Result<()> {
+    let out = Command::new("launchctl").args(["kickstart", "-k", &format!("gui/{}/{LABEL}", uid()?)]).output()?;
+    if !out.status.success() {
+        bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    // launchd 正在发 SIGTERM 过来，等着被结束
+    std::thread::sleep(std::time::Duration::from_secs(10));
+    bail!("launchd 没有结束本进程")
 }
 
 /// 重启被控端（改了设置之后）
