@@ -52,7 +52,8 @@ unsafe-libopus = "0.2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 core-foundation = "0.10"
-screencapturekit = "12"
+# macos_14_0：单张截图（SCScreenshotManager），取桌面壁纸用（src/wallpaper.rs）
+screencapturekit = { version = "12", features = ["macos_14_0"] }
 # 远程开机取网卡 MAC（getifaddrs）、常用软件取图标（NSWorkspace）、远程终端的伪终端（openpty / setsid / ioctl，见 src/pty.rs）
 libc = "0.2"
 # 隐私屏 / 画笔的遮罩窗口（src/overlay_mac.rs）直接发 Objective-C 消息用；版本和 Tauri 已经引入的一致
