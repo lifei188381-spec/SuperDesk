@@ -17,7 +17,11 @@
 //! `{"t":"rect",x,y,w,h,d}` 画面元素在窗口里的位置（物理像素；d = 页面的缩放比例）；`{"t":"vis","on":bool}` 画面区域是否可见。
 //! 这里 → 页面：`{"t":"ready",dec,hw}`、`{"t":"size",w,h}` 画面尺寸、`{"t":"kf"}` 要关键帧、`{"t":"stats",…}`、`{"t":"fail",why}`。
 //!
-//! Windows 上是试验功能：环境变量 SUPERDESK_NDEC=1 或配置目录里有名为 `ndec` 的文件才开；macOS 上默认开（真彩只能走这里）。
+//! Windows + NVIDIA 显卡：H.265 4:4:4（真彩）由显卡驱动的 NVDEC 硬解（nvdec.rs；系统的解码接口和 WebView2 在 NVIDIA 上都只能硬解 4:2:0）。
+//! 这条路不用开试验开关：启动时在单独的进程里问一次显卡能不能解（warm），能的话远控窗口登记时带上 `only444`，
+//! 页面只在真彩会话里把帧交过来，普通画质照旧由网页内核解。
+//!
+//! Windows 上其余的（普通 H.265 也交给本机解）是试验功能：环境变量 SUPERDESK_NDEC=1 或配置目录里有名为 `ndec` 的文件才开；macOS 上默认开（真彩只能走这里）。
 //! SUPERDESK_NDEC=0 两边都强制关。
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
@@ -26,8 +30,12 @@ use std::time::Duration;
 use tauri::Manager;
 use tokio_tungstenite::tungstenite::Message;
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
 mod hevc;
+#[cfg(any(all(windows, target_pointer_width = "64"), test))]
+#[cfg_attr(not(windows), allow(dead_code))]
+mod nvdec;
 #[cfg(target_os = "macos")]
 mod mac;
 #[cfg(windows)]
@@ -48,6 +56,95 @@ pub enum Msg {
 
 #[cfg(target_os = "macos")]
 pub use mac::selftest;
+#[cfg(all(windows, target_pointer_width = "64"))]
+pub use win::selftest;
+
+/// 本机能不能用 NVDEC 解真彩（warm 在后台问出来的；还没问完当作不能）
+#[cfg(windows)]
+static NV444: OnceLock<bool> = OnceLock::new();
+
+/// 客户端启动时调用：后台问一次“NVIDIA 显卡能不能硬解 H.265 4:4:4”。问的过程要加载显卡驱动的库、建 CUDA 上下文
+/// （占一百多兆内存，驱动有毛病时还可能崩），所以放在单独的进程里（--nvdec-probe），本进程只看它说了什么
+pub fn warm() {
+    #[cfg(all(windows, target_pointer_width = "64"))]
+    {
+        if std::env::var("SUPERDESK_NDEC").as_deref() == Ok("0") {
+            return;
+        }
+        std::thread::Builder::new()
+            .name("nvdec-probe".into())
+            .spawn(|| {
+                let ok = nv_probe_child();
+                let _ = NV444.set(ok);
+            })
+            .ok();
+    }
+}
+
+#[cfg(all(windows, target_pointer_width = "64"))]
+fn nv_probe_child() -> bool {
+    use std::os::windows::process::CommandExt;
+    // 没装 NVIDIA 驱动的机器：不用起进程
+    let sys = std::env::var_os("SystemRoot").map(std::path::PathBuf::from).unwrap_or_else(|| "C:\\Windows".into()).join("System32");
+    if !sys.join("nvcuvid.dll").exists() || !sys.join("nvcuda.dll").exists() {
+        return false;
+    }
+    let Ok(exe) = std::env::current_exe() else { return false };
+    let child = std::process::Command::new(exe)
+        .arg("--nvdec-probe")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+        .spawn();
+    let mut child = match child {
+        Ok(c) => c,
+        Err(e) => {
+            log::info!("NVDEC 真彩硬解：起不了检测进程（{e}）");
+            return false;
+        }
+    };
+    // 最多等 20 秒（驱动卡住时不能让它一直挂着）
+    let t0 = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if t0.elapsed() < Duration::from_secs(20) => std::thread::sleep(Duration::from_millis(100)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                log::warn!("NVDEC 真彩硬解：检测进程 20 秒没有结果，按不可用处理");
+                return false;
+            }
+        }
+    }
+    let mut out = String::new();
+    if let Some(mut o) = child.stdout.take() {
+        use std::io::Read;
+        let _ = o.read_to_string(&mut out);
+    }
+    let out = out.trim();
+    match out.strip_prefix("OK ") {
+        Some(desc) => {
+            log::info!("NVDEC 真彩硬解可用：{desc}");
+            true
+        }
+        None => {
+            // 检测进程崩了的话什么都没输出
+            log::info!("NVDEC 真彩硬解不可用：{}", if out.is_empty() { "检测进程没有输出（可能崩溃了）" } else { out.trim_start_matches("NO ") });
+            false
+        }
+    }
+}
+
+/// --nvdec-probe：在这个进程里真的问一次，结果打到标准输出（"OK 说明" / "NO 原因"）
+#[cfg(all(windows, target_pointer_width = "64"))]
+pub fn nv_probe_print() {
+    match nvdec::probe() {
+        Ok(d) => println!("OK {d}"),
+        Err(e) => println!("NO {e:#}"),
+    }
+}
 
 static APP: OnceLock<tauri::AppHandle> = OnceLock::new();
 static PORT: OnceLock<Option<u16>> = OnceLock::new();
@@ -66,10 +163,13 @@ fn enabled() -> bool {
 /// 给一个将要打开的远控窗口登记原生解码：开关打开、本机有 HEVC 解码器时返回交给页面的 `{port, token}`，否则 None
 /// （页面就走原来的路：WebCodecs 或普通 H.264）
 pub fn register(app: &tauri::AppHandle, label: &str) -> Option<Value> {
-    if !enabled() {
-        return None;
-    }
-    if !plat::available() {
+    // all：所有画面都交给本机解（Mac 默认；Windows 是试验开关）。nv：只有真彩交给本机（Windows + NVIDIA）
+    let all = enabled() && plat::available();
+    #[cfg(windows)]
+    let nv = std::env::var("SUPERDESK_NDEC").as_deref() != Ok("0") && NV444.get().copied().unwrap_or(false);
+    #[cfg(not(windows))]
+    let nv = false;
+    if !all && !nv {
         return None;
     }
     let _ = APP.set(app.clone());
@@ -79,8 +179,9 @@ pub fn register(app: &tauri::AppHandle, label: &str) -> Option<Value> {
     // 关掉的窗口留下的令牌顺手清掉
     t.retain(|(_, l)| app.get_webview_window(l).is_some());
     t.push((token.clone(), label.to_string()));
-    // c444：这边的解码器能解 4:4:4（真彩），页面就不用自己再检测（mac 上 H.265 / H.264 的 4:4:4 都解得了）
-    Some(json!({ "port": port, "token": token, "c444": cfg!(target_os = "macos") }))
+    // c444：这边的解码器能解 4:4:4（真彩），页面就不用自己再检测；c444h264：H.264 的 4:4:4 也能解（Mac 两种都行，NVDEC 只有 H.265）；
+    // only444：只有真彩会话才把帧交过来，普通画质页面照旧自己解
+    Some(json!({ "port": port, "token": token, "c444": cfg!(target_os = "macos") || nv, "c444h264": cfg!(target_os = "macos"), "only444": !all }))
 }
 
 /// 起本机 WebSocket 服务，返回端口

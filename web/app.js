@@ -745,6 +745,9 @@ const remote = (() => {
   // 原生解码（客户端：Mac 默认开，Windows 是试验功能，见 native/src/ndec/）：客户端注入了本机服务的地址，就由客户端程序解码、显示，
   // 这条路只要编码帧变换、不要 WebCodecs
   const ndec = EMBED && EMBED.ndec && window.SDWC && SDWC.canTransform && SDWC.canTransform() ? EMBED.ndec : null;
+  // only444（Windows 客户端 + NVIDIA 显卡）：客户端只接真彩会话的画面（NVDEC 硬解 H.265 4:4:4），普通画质照旧由网页内核解。
+  // ndecAll：所有画面都交给客户端解的情况
+  const ndecAll = ndec && !ndec.only444 ? ndec : null;
   if (window.SDWC && SDWC.probe) SDWC.probe().then((v) => { wcOk = v; });
   // 真彩（4:4:4）：本端实测能解哪几种 4:4:4（见 h265wc.js 的 probe444），用户在“画质”里打开（sd_c444=1，本机记住）时请被控端编 4:4:4。
   // 被控端要能硬件编 4:4:4（Windows 的 NVIDIA 显卡；Apple 芯片的 Mac，只编 H.265 4:4:4）才会真的启用；码流装在 H.264 外壳里，
@@ -850,7 +853,7 @@ const remote = (() => {
     if (btn) btn.classList.toggle('c444', c444Active());
   }
   // 客户端自带的解码器能解 4:4:4：不用让网页内核再测（Mac 客户端的 WKWebView 测出来一定是不行；画面由客户端用 VideoToolbox 硬解）
-  if (ndec && ndec.c444) c444Ok = { h265: true, h264: true };
+  if (ndec && ndec.c444) c444Ok = { h265: true, h264: ndec.c444h264 !== false };
   else if (window.SDWC && SDWC.probe444) SDWC.probe444().then((v) => {
     c444Ok = v;
     tele('log', 'c444.probe', SDWC.c444detail || {});
@@ -859,7 +862,7 @@ const remote = (() => {
   const canWc = (id) => {
     try {
       // 客户端自己解码时一律走外壳（帧要经页面转交给客户端）：Mac 的 WKWebView 自己也能解 H.265，但那样就不经过客户端了
-      if (!ndec && (!wcOk || canH265(id))) return false;
+      if (!ndecAll && (!wcOk || canH265(id))) return false;
       if (localStorage.getItem('sd_wc') === '0' || localStorage.getItem('sd_h265') === '0' || sessionStorage.getItem('sd_nowc_' + id)) return false;
       return true;
     } catch { return false; }
@@ -975,7 +978,7 @@ const remote = (() => {
     softFps = c444Want && c444Soft(device.id) ? softCap().fps : 0;
     softSlow = softFast = 0;
     if (softFps) tele('log', 'c444.soft', { fps: softFps, res: softCap().res });
-    const connectOpts = { ...cfg(), clip2: true, h265: !ndec && canH265(device.id), h265wc: wcWant, c444: c444Want ? c444Ok : undefined, view: !!(PREVIEW || VIEW), extend: EXTEND };
+    const connectOpts = { ...cfg(), clip2: true, h265: !ndecAll && canH265(device.id), h265wc: wcWant, c444: c444Want ? c444Ok : undefined, view: !!(PREVIEW || VIEW), extend: EXTEND };
     const pass = device.pass || (EMBED && EMBED.device === device.id && EMBED.pass) || (LAUNCH && LAUNCH.device === device.id && LAUNCH.pass) || '';
     // 连别人的设备：验证码 / 访问密码先和对方直接核对（guestProve），密码不经过服务器；核对通过后 connect 里只带个标记
     if (!pass || device.acc || device.mine || device.admin) return void sigSend({ type: 'connect', device: device.id, opts: connectOpts, pass });
@@ -1117,7 +1120,7 @@ const remote = (() => {
         try {
           wcRx = SDWC.attach(e.receiver, {
             video,
-            ndec,
+            ndec: ndecAll || (c444 ? ndec : null),
             send,
             log: (ev, d) => { tele('log', ev, d); diag(ev, d); },
             // 外壳模式解不好：本次打开期间对这台设备改回普通 H.264

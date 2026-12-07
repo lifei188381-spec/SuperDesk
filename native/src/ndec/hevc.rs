@@ -9,6 +9,8 @@ pub struct Size {
     pub top: u32,
     pub right: u32,
     pub bottom: u32,
+    /// 色度格式：1 = 4:2:0，2 = 4:2:2，3 = 4:4:4
+    pub chroma: u32,
 }
 
 /// 在一帧 Annex-B 里找 SPS（NAL 类型 33）并解析
@@ -31,6 +33,46 @@ pub fn sps_size(au: &[u8]) -> Option<Size> {
         }
     }
     None
+}
+
+/// 把一段 Annex-B 码流按“新一帧的第一个条带”切成一帧一帧（自测时读文件用）
+pub fn split_aus(data: &[u8]) -> Vec<Vec<u8>> {
+    let mut starts = Vec::new();
+    let mut i = 0;
+    while i + 3 <= data.len() {
+        if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
+            starts.push(i + 3);
+            i += 3;
+        } else {
+            i += 1;
+        }
+    }
+    let mut aus: Vec<Vec<u8>> = Vec::new();
+    let mut cur: Vec<u8> = Vec::new();
+    let mut cur_has_slice = false;
+    for (k, &s) in starts.iter().enumerate() {
+        let mut e = if k + 1 < starts.len() { starts[k + 1] - 3 } else { data.len() };
+        while e > s && data[e - 1] == 0 {
+            e -= 1;
+        }
+        if e < s + 3 {
+            continue;
+        }
+        let n = &data[s..e];
+        let is_slice = (n[0] >> 1) & 0x3f < 32;
+        let first = n[2] & 0x80 != 0;
+        if ((is_slice && first) || (!is_slice && cur_has_slice)) && cur_has_slice {
+            aus.push(std::mem::take(&mut cur));
+            cur_has_slice = false;
+        }
+        cur.extend_from_slice(&[0, 0, 0, 1]);
+        cur.extend_from_slice(n);
+        cur_has_slice |= is_slice;
+    }
+    if cur_has_slice {
+        aus.push(cur);
+    }
+    aus
 }
 
 fn unescape(b: &[u8]) -> Vec<u8> {
@@ -129,7 +171,7 @@ fn parse_sps(rbsp: &[u8]) -> Option<Size> {
     if w == 0 || h == 0 || w > 16384 || h > 16384 || left + right >= w || top + bottom >= h {
         return None;
     }
-    Some(Size { coded_w: w, coded_h: h, left, top, right: w - right, bottom: h - bottom })
+    Some(Size { coded_w: w, coded_h: h, left, top, right: w - right, bottom: h - bottom, chroma })
 }
 
 #[cfg(test)]
@@ -162,6 +204,29 @@ mod tests {
         ];
         let s = sps_size(&au(&sps)).expect("解析 SPS");
         assert_eq!((s.right - s.left, s.bottom - s.top), (1366, 768), "{s:?}");
+    }
+
+    // 页面探测真彩用的那段 64×64 的 H.265 4:4:4（web/h265wc.js 的 P444）开头的 VPS + SPS
+    #[test]
+    fn rext_444() {
+        let head = [
+            0x00, 0x00, 0x00, 0x01, 0x40, 0x01, 0x0c, 0x01, 0xff, 0xff, 0x04, 0x08, 0x00, 0x00, 0x03, 0x00, 0x9e, 0x28, 0x00, 0x00, 0x03, 0x00, 0x00, 0x1e, 0xba,
+            0x02, 0x40, 0x00, 0x00, 0x00, 0x01, 0x42, 0x01, 0x01, 0x04, 0x08, 0x00, 0x00, 0x03, 0x00, 0x9e, 0x28, 0x00, 0x00, 0x03, 0x00, 0x00, 0x1e, 0x90, 0x04,
+            0x10, 0x20, 0xb2, 0xdd, 0x49, 0x26, 0x57, 0x80, 0xb4, 0x04, 0x00, 0x00, 0x03, 0x00, 0x04, 0x00, 0x00, 0x03, 0x00, 0x64, 0x20, 0x00, 0x00, 0x00, 0x01,
+            0x44, 0x01, 0xc1,
+        ];
+        let s = sps_size(&head).expect("解析 SPS");
+        assert_eq!((s.right - s.left, s.bottom - s.top, s.chroma), (64, 64, 3), "{s:?}");
+    }
+
+    #[test]
+    fn split() {
+        // 参数集 + 关键帧条带，后面跟一帧普通条带
+        let mut d = vec![0, 0, 0, 1, 0x42, 0x01, 0x01, 0, 0, 1, 0x26, 0x01, 0x80, 0x55];
+        d.extend_from_slice(&[0, 0, 0, 1, 0x02, 0x01, 0x80, 0x66]);
+        let aus = split_aus(&d);
+        assert_eq!(aus.len(), 2);
+        assert_eq!(aus[1], vec![0, 0, 0, 1, 0x02, 0x01, 0x80, 0x66]);
     }
 
     #[test]

@@ -1252,6 +1252,9 @@ fn show_main(app: &tauri::AppHandle) {
 pub fn run() -> anyhow::Result<()> {
     // 自测时要和正在运行的正式版并存：设了这个环境变量就不做“只开一个”的检查
     let single = std::env::var_os("SUPERDESK_NO_SINGLE").is_none();
+    // 后台问一次显卡能不能硬解真彩（Windows + NVIDIA），开远控窗口时要用
+    #[cfg(any(windows, target_os = "macos"))]
+    crate::ndec::warm();
     let builder = tauri::Builder::default();
     let builder = if !single {
         builder

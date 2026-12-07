@@ -347,6 +347,22 @@ fn main() -> anyhow::Result<()> {
     // 自检：--c444-test [秒数] [输出文件] [画面高度上限] —— 不开会话，按真彩方式（H.265 4:4:4）建视频流水线编几秒，
     // 码流（Annex-B）写进文件，报告本机支不支持、实际是不是 4:4:4、帧数和码率。设 SUPERDESK_TEST_MOTION=1 用合成画面（不要录屏权限）
     #[cfg(not(all(windows, feature = "win7")))]
+    // 检测：NVIDIA 显卡能不能硬解 H.265 4:4:4（客户端启动时在后台起这个进程问，见 ndec/mod.rs 的 warm）
+    #[cfg(all(windows, target_pointer_width = "64", feature = "ui"))]
+    if has("--nvdec-probe") {
+        ndec::nv_probe_print();
+        return Ok(());
+    }
+    // 自测：Windows 客户端用 NVDEC 解一个 H.265 4:4:4 码流文件（可以在 Mac 被控端上用 --c444-test 录），报告帧数、每帧耗时和画面中心的颜色
+    #[cfg(all(windows, target_pointer_width = "64", feature = "ui"))]
+    if has("--ndec-test") {
+        let path = args.iter().skip_while(|a| *a != "--ndec-test").nth(1).cloned().unwrap_or_default();
+        match ndec::selftest(&path) {
+            Ok(s) => println!("{s}"),
+            Err(e) => println!("失败：{e:#}"),
+        }
+        return Ok(());
+    }
     // 自测：Mac 客户端的原生解码（VideoToolbox → BGRA）能不能保住 4:4:4。--ndec-test 码流文件（.h265 / .h264）
     #[cfg(all(target_os = "macos", feature = "ui"))]
     if has("--ndec-test") {

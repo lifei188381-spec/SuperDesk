@@ -1,4 +1,5 @@
-//! 原生解码的 Windows 部分：Media Foundation 的 HEVC 解码器 + D3D11 视频处理器 + DirectComposition 显示（见 mod.rs）
+//! 原生解码的 Windows 部分：Media Foundation 的 HEVC 解码器 + D3D11 视频处理器 + DirectComposition 显示（见 mod.rs）；
+//! 真彩（H.265 4:4:4）在 NVIDIA 显卡上由 NVDEC 解（nvdec.rs），三个平面各传成一张纹理，着色器转成 RGB 画出来
 use super::hevc;
 use super::Msg;
 use anyhow::{anyhow, bail, Context, Result};
@@ -9,7 +10,7 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 use windows::core::Interface;
 use windows::Win32::Foundation::{HMODULE, HWND, RECT};
-use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
+use windows::Win32::Graphics::Direct3D::{ID3DBlob, D3D_DRIVER_TYPE_HARDWARE, D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP};
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::DirectComposition::{IDCompositionDevice, IDCompositionTarget, IDCompositionVisual};
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -94,6 +95,21 @@ mod dynlib {
         windows::Win32::System::Com::CoTaskMemFree(Some(list as *const _));
         Ok(v)
     }
+    /// 编译着色器（d3dcompiler_47.dll，Windows 8.1 起系统自带）。失败时错误里带编译器的说明
+    pub unsafe fn compile(src: &str, entry: PCSTR, target: PCSTR) -> windows::core::Result<windows::Win32::Graphics::Direct3D::ID3DBlob> {
+        use windows::Win32::Graphics::Direct3D::ID3DBlob;
+        static FXC: OnceLock<usize> = OnceLock::new();
+        type F = unsafe extern "system" fn(*const c_void, usize, PCSTR, *const c_void, *mut c_void, PCSTR, PCSTR, u32, u32, *mut *mut c_void, *mut *mut c_void) -> HRESULT;
+        let f: F = std::mem::transmute(sym(&FXC, w!("d3dcompiler_47.dll"), s!("D3DCompile"))?);
+        let (mut code, mut errs) = (std::ptr::null_mut(), std::ptr::null_mut());
+        let hr = f(src.as_ptr() as *const c_void, src.len(), PCSTR::null(), std::ptr::null(), std::ptr::null_mut(), entry, target, 0, 0, &mut code, &mut errs);
+        let errs = (!errs.is_null()).then(|| ID3DBlob::from_raw(errs));
+        if hr.is_err() {
+            let msg = errs.map(|b| String::from_utf8_lossy(std::slice::from_raw_parts(b.GetBufferPointer() as *const u8, b.GetBufferSize())).trim().to_string()).unwrap_or_default();
+            return Err(windows::core::Error::new(hr, msg));
+        }
+        Ok(ID3DBlob::from_raw(code))
+    }
     pub unsafe fn DCompositionCreateDevice<T: Interface>(dxgi: &windows::Win32::Graphics::Dxgi::IDXGIDevice) -> windows::core::Result<T> {
         let f: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT =
             std::mem::transmute(sym(&DCOMP, w!("dcomp.dll"), s!("DCompositionCreateDevice"))?);
@@ -162,6 +178,156 @@ struct Frame {
     crop: RECT,
     /// 解码器给的样本：拿着它，纹理就不会被解码器拿去复用（窗口大小变了要重画这一帧）
     _sample: Option<IMFSample>,
+    /// 4:4:4：Y、U、V 三张纹理（这时 tex 是其中的 Y，不走视频处理器，用着色器画）
+    yuv: Option<Yuv>,
+}
+
+/// 4:4:4 画面的三张纹理和转 RGB 要用的参数
+#[derive(Clone)]
+struct Yuv {
+    srv: [ID3D11ShaderResourceView; 3],
+    depth: u32,
+    full: bool,
+    matrix: u8,
+}
+
+/// 把 NVDEC 读回内存的三个平面传到显卡上的三张纹理（R8 / R16）里；尺寸、位深不变时纹理一直复用
+struct Upload444 {
+    tex: Vec<ID3D11Texture2D>,
+    srv: Vec<ID3D11ShaderResourceView>,
+    key: (u32, u32, u32),
+}
+
+impl Upload444 {
+    fn new() -> Self {
+        Upload444 { tex: Vec::new(), srv: Vec::new(), key: (0, 0, 0) }
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    fn put(&mut self, device: &ID3D11Device, ctx: &ID3D11DeviceContext, pic: &super::nvdec::Pic, data: &[u8]) -> Result<Frame> {
+        let row = (pic.w * pic.bps) as usize;
+        let plane = row * pic.h as usize;
+        if data.len() < plane * 3 {
+            bail!("解码画面的数据不够（{} 字节，要 {}）", data.len(), plane * 3);
+        }
+        unsafe {
+            if self.key != (pic.w, pic.h, pic.bps) || self.tex.len() != 3 {
+                self.tex.clear();
+                self.srv.clear();
+                let desc = D3D11_TEXTURE2D_DESC {
+                    Width: pic.w,
+                    Height: pic.h,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: if pic.bps == 1 { DXGI_FORMAT_R8_UNORM } else { DXGI_FORMAT_R16_UNORM },
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Usage: D3D11_USAGE_DEFAULT,
+                    BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                    CPUAccessFlags: 0,
+                    MiscFlags: 0,
+                };
+                for _ in 0..3 {
+                    let mut t = None;
+                    device.CreateTexture2D(&desc, None, Some(&mut t)).context("建 4:4:4 纹理")?;
+                    let t = t.ok_or_else(|| anyhow!("建不了 4:4:4 纹理"))?;
+                    let mut v = None;
+                    device.CreateShaderResourceView(&t, None, Some(&mut v)).context("建 4:4:4 纹理视图")?;
+                    self.srv.push(v.ok_or_else(|| anyhow!("建不了 4:4:4 纹理视图"))?);
+                    self.tex.push(t);
+                }
+                self.key = (pic.w, pic.h, pic.bps);
+            }
+            for i in 0..3 {
+                ctx.UpdateSubresource(&self.tex[i], 0, None, data.as_ptr().add(plane * i) as *const _, row as u32, 0);
+            }
+        }
+        Ok(Frame {
+            tex: self.tex[0].clone(),
+            sub: 0,
+            w: pic.w,
+            h: pic.h,
+            crop: RECT { left: 0, top: 0, right: pic.w as i32, bottom: pic.h as i32 },
+            _sample: None,
+            yuv: Some(Yuv { srv: [self.srv[0].clone(), self.srv[1].clone(), self.srv[2].clone()], depth: pic.depth, full: pic.full, matrix: pic.matrix }),
+        })
+    }
+}
+
+/// YUV → RGB 的参数（着色器的常量）：[Y 减多少, 色度减多少, Y 乘多少, 色度乘多少] 和 [R 的 V 系数, G 的 U 系数, G 的 V 系数, B 的 U 系数]。
+/// 纹理采样出来是 0–1：8 位是 值/255；10 位以上的值靠高位对齐放在 16 位里，是 值×2^(16-位深)/65535
+fn yuv_consts(depth: u32, full: bool, matrix: u8) -> ([f32; 4], [f32; 4]) {
+    let d = depth.clamp(8, 16);
+    let n = |v: f64| if d == 8 { v / 255.0 } else { v * (1u32 << (16 - d)) as f64 / 65535.0 };
+    let up = (1u32 << (d - 8)) as f64;
+    let max = ((1u32 << d) - 1) as f64;
+    let (y0, y1, c_mid, c_span) = if full { (0.0, n(max), n(128.0 * up), n(max)) } else { (n(16.0 * up), n(235.0 * up), n(128.0 * up), n(224.0 * up)) };
+    // 亮度系数：BT.601（5 / 6）或 BT.709（其余，包括没写的——编码器按 709 编）
+    let (kr, kb) = if matrix == 5 || matrix == 6 { (0.299, 0.114) } else { (0.2126, 0.0722) };
+    let kg = 1.0 - kr - kb;
+    let off = [y0 as f32, c_mid as f32, (1.0 / (y1 - y0)) as f32, (1.0 / c_span) as f32];
+    let m = [(2.0 * (1.0 - kr)) as f32, (-2.0 * (1.0 - kb) * kb / kg) as f32, (-2.0 * (1.0 - kr) * kr / kg) as f32, (2.0 * (1.0 - kb)) as f32];
+    (off, m)
+}
+
+const YUV_HLSL: &str = r#"
+cbuffer C : register(b0) { float4 uv; float4 off; float4 m; };
+Texture2D ty : register(t0);
+Texture2D tu : register(t1);
+Texture2D tv : register(t2);
+SamplerState smp : register(s0);
+struct V { float4 pos : SV_Position; float2 t : TEXCOORD0; };
+V vs(uint id : SV_VertexID) {
+    V o;
+    float2 q = float2(id & 1, id >> 1);
+    o.pos = float4(q.x * 2.0 - 1.0, 1.0 - q.y * 2.0, 0.0, 1.0);
+    o.t = lerp(uv.xy, uv.zw, q);
+    return o;
+}
+float4 ps(V i) : SV_Target {
+    float y = (ty.Sample(smp, i.t).r - off.x) * off.z;
+    float u = (tu.Sample(smp, i.t).r - off.y) * off.w;
+    float v = (tv.Sample(smp, i.t).r - off.y) * off.w;
+    return float4(saturate(float3(y + m.x * v, y + m.y * u + m.z * v, y + m.w * u)), 1.0);
+}
+"#;
+
+/// 画 4:4:4 用的着色器那一套
+struct YuvPipe {
+    vs: ID3D11VertexShader,
+    ps: ID3D11PixelShader,
+    sampler: ID3D11SamplerState,
+    cbuf: ID3D11Buffer,
+    raster: ID3D11RasterizerState,
+}
+
+impl YuvPipe {
+    fn new(device: &ID3D11Device) -> Result<Self> {
+        use windows::core::s;
+        unsafe {
+            let bytes = |b: &ID3DBlob| std::slice::from_raw_parts(b.GetBufferPointer() as *const u8, b.GetBufferSize());
+            let vsb = dynlib::compile(YUV_HLSL, s!("vs"), s!("vs_4_0")).context("编译顶点着色器")?;
+            let psb = dynlib::compile(YUV_HLSL, s!("ps"), s!("ps_4_0")).context("编译像素着色器")?;
+            let (mut vs, mut ps, mut sampler, mut cbuf, mut raster) = (None, None, None, None, None);
+            device.CreateVertexShader(bytes(&vsb), None, Some(&mut vs)).context("建顶点着色器")?;
+            device.CreatePixelShader(bytes(&psb), None, Some(&mut ps)).context("建像素着色器")?;
+            let sd = D3D11_SAMPLER_DESC {
+                Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+                AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
+                AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
+                AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
+                ComparisonFunc: D3D11_COMPARISON_NEVER,
+                MaxLOD: f32::MAX,
+                ..Default::default()
+            };
+            device.CreateSamplerState(&sd, Some(&mut sampler)).context("建采样器")?;
+            let bd = D3D11_BUFFER_DESC { ByteWidth: 48, Usage: D3D11_USAGE_DEFAULT, BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32, ..Default::default() };
+            device.CreateBuffer(&bd, None, Some(&mut cbuf)).context("建常量缓冲")?;
+            let rd = D3D11_RASTERIZER_DESC { FillMode: D3D11_FILL_SOLID, CullMode: D3D11_CULL_NONE, DepthClipEnable: true.into(), ..Default::default() };
+            device.CreateRasterizerState(&rd, Some(&mut raster)).context("建光栅化状态")?;
+            let miss = || anyhow!("建不了着色器对象");
+            Ok(YuvPipe { vs: vs.ok_or_else(miss)?, ps: ps.ok_or_else(miss)?, sampler: sampler.ok_or_else(miss)?, cbuf: cbuf.ok_or_else(miss)?, raster: raster.ok_or_else(miss)? })
+        }
+    }
 }
 
 struct Decoder {
@@ -356,7 +522,7 @@ impl Decoder {
                 dx.GetResource(&ID3D11Texture2D::IID, &mut p)?;
                 let tex = ID3D11Texture2D::from_raw(p);
                 let sub = dx.GetSubresourceIndex()?;
-                return Ok(Frame { tex, sub, w: self.w, h: self.h, crop: self.crop, _sample: Some(sample) });
+                return Ok(Frame { tex, sub, w: self.w, h: self.h, crop: self.crop, _sample: Some(sample), yuv: None });
             }
             // 内存里的 NV12：传到自己的纹理里
             if self.upload.is_none() {
@@ -389,7 +555,7 @@ impl Decoder {
                 ctx.UpdateSubresource(&tex, 0, None, p as *const _, self.w, 0);
                 buf.Unlock()?;
             }
-            Ok(Frame { tex, sub: 0, w: self.w, h: self.h, crop: self.crop, _sample: None })
+            Ok(Frame { tex, sub: 0, w: self.w, h: self.h, crop: self.crop, _sample: None, yuv: None })
         }
     }
 
@@ -447,6 +613,8 @@ struct Presenter {
     sh: u32,
     /// 视频处理器和建它时的（输入宽高，输出宽高）
     vp: Option<(ID3D11VideoProcessorEnumerator, ID3D11VideoProcessor, (u32, u32, u32, u32))>,
+    /// 画 4:4:4 的着色器（第一次用到时建）
+    yuv: Option<YuvPipe>,
 }
 
 fn client_size(hwnd: HWND) -> (u32, u32) {
@@ -513,6 +681,7 @@ impl Presenter {
                 sw,
                 sh,
                 vp: None,
+                yuv: None,
             })
         }
     }
@@ -573,6 +742,9 @@ impl Presenter {
                 }
                 return self.present();
             };
+            if let Some(y) = &f.yuv {
+                return self.draw_yuv(&bb, f, y, rect);
+            }
             let (e, p) = self.processor(f.w, f.h)?;
             let mut ov = None;
             let od = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
@@ -600,6 +772,48 @@ impl Presenter {
             r.context("视频处理器画面转换")?;
             self.present()
         }
+    }
+
+    /// 4:4:4：三张平面纹理经着色器转成 RGB，画到页面给的位置（等比、周围黑底）
+    unsafe fn draw_yuv(&mut self, bb: &ID3D11Texture2D, f: &Frame, y: &Yuv, rect: Option<(f64, f64, f64, f64)>) -> Result<()> {
+        if self.yuv.is_none() {
+            self.yuv = Some(YuvPipe::new(&self.device)?);
+        }
+        let Some(pipe) = self.yuv.as_ref() else { return Ok(()) };
+        let mut rtv = None;
+        self.device.CreateRenderTargetView(bb, None, Some(&mut rtv)).context("建渲染目标")?;
+        let rtv = rtv.ok_or_else(|| anyhow!("建不了渲染目标"))?;
+        self.ctx.ClearRenderTargetView(&rtv, &[0.0, 0.0, 0.0, 1.0]);
+        if let Some((src, dst)) = place(f.crop, rect.unwrap_or((0.0, 0.0, self.sw as f64, self.sh as f64)), self.sw, self.sh) {
+            let (off, m) = yuv_consts(y.depth, y.full, y.matrix);
+            let (w, h) = (f.w as f32, f.h as f32);
+            let consts: [[f32; 4]; 3] = [[src.left as f32 / w, src.top as f32 / h, src.right as f32 / w, src.bottom as f32 / h], off, m];
+            self.ctx.UpdateSubresource(&pipe.cbuf, 0, None, consts.as_ptr() as *const _, 0, 0);
+            let vp = D3D11_VIEWPORT {
+                TopLeftX: dst.left as f32,
+                TopLeftY: dst.top as f32,
+                Width: (dst.right - dst.left) as f32,
+                Height: (dst.bottom - dst.top) as f32,
+                MinDepth: 0.0,
+                MaxDepth: 1.0,
+            };
+            self.ctx.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
+            self.ctx.RSSetViewports(Some(&[vp]));
+            self.ctx.RSSetState(&pipe.raster);
+            self.ctx.IASetInputLayout(None);
+            self.ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+            self.ctx.VSSetShader(&pipe.vs, None);
+            self.ctx.VSSetConstantBuffers(0, Some(&[Some(pipe.cbuf.clone())]));
+            self.ctx.PSSetShader(&pipe.ps, None);
+            self.ctx.PSSetConstantBuffers(0, Some(&[Some(pipe.cbuf.clone())]));
+            self.ctx.PSSetSamplers(0, Some(&[Some(pipe.sampler.clone())]));
+            self.ctx.PSSetShaderResources(0, Some(&[Some(y.srv[0].clone()), Some(y.srv[1].clone()), Some(y.srv[2].clone())]));
+            self.ctx.Draw(4, 0);
+            // 用完解绑：这几张纹理下一帧还要往里传数据，交换链的缓冲也要交出去
+            self.ctx.PSSetShaderResources(0, Some(&[None, None, None]));
+            self.ctx.OMSetRenderTargets(None, None);
+        }
+        self.present()
     }
 
     fn present(&self) -> Result<()> {
@@ -668,25 +882,49 @@ pub fn run(hwnd: isize, rx: Receiver<Msg>, tx: tokio::sync::mpsc::UnboundedSende
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
-    if let Err(e) = unsafe { MFStartup(MF_VERSION, MFSTARTUP_LITE) } {
-        let _ = tx.send(json!({ "t": "fail", "why": format!("Media Foundation 加载不了：{e}") }).to_string());
-        return;
-    }
-    if let Err(e) = session(HWND(hwnd as *mut _), &rx, &tx) {
+    // Media Foundation 加载不了也先往下走：真彩走 NVDEC，用不着它；轮到普通画面要它时再报
+    let mf = unsafe { MFStartup(MF_VERSION, MFSTARTUP_LITE) }.map_err(|e| e.to_string());
+    if let Err(e) = session(HWND(hwnd as *mut _), &rx, &tx, mf.as_ref().err().map(|s| s.as_str())) {
         log::warn!("原生解码出错：{e:#}");
         let _ = tx.send(json!({ "t": "fail", "why": format!("{e:#}") }).to_string());
     }
-    unsafe { MFShutdown() };
+    if mf.is_ok() {
+        unsafe { MFShutdown() };
+    }
 }
 
-fn session(hwnd: HWND, rx: &Receiver<Msg>, tx: &tokio::sync::mpsc::UnboundedSender<String>) -> Result<()> {
+/// 一路画面用的解码器：普通画面是 Media Foundation，真彩是 NVDEC
+enum Dec {
+    Mf(Decoder),
+    #[cfg(target_pointer_width = "64")]
+    Nv(Box<super::nvdec::Nvdec>, hevc::Size),
+}
+
+impl Dec {
+    fn sps(&self) -> Option<hevc::Size> {
+        match self {
+            Dec::Mf(d) => d.sps,
+            #[cfg(target_pointer_width = "64")]
+            Dec::Nv(_, s) => Some(*s),
+        }
+    }
+}
+
+fn session(hwnd: HWND, rx: &Receiver<Msg>, tx: &tokio::sync::mpsc::UnboundedSender<String>, mf_err: Option<&str>) -> Result<()> {
     let send = |v: serde_json::Value| {
         let _ = tx.send(v.to_string());
     };
     let (device, ctx) = create_device()?;
-    let (token, mgr) = unsafe { MFCreateDXGIDeviceManager() }.context("建设备管理器")?;
-    unsafe { mgr.ResetDevice(&device, token) }.context("设备管理器")?;
-    let mut dec: Option<Decoder> = None;
+    let mgr = match mf_err {
+        Some(_) => None,
+        None => {
+            let (token, mgr) = unsafe { MFCreateDXGIDeviceManager() }.context("建设备管理器")?;
+            unsafe { mgr.ResetDevice(&device, token) }.context("设备管理器")?;
+            Some(mgr)
+        }
+    };
+    let mut dec: Option<Dec> = None;
+    let mut up444 = Upload444::new();
     let mut pres: Option<Presenter> = None;
     let mut last: Option<Frame> = None;
     let mut rect = None;
@@ -713,7 +951,10 @@ fn session(hwnd: HWND, rx: &Receiver<Msg>, tx: &tokio::sync::mpsc::UnboundedSend
         let mut redraw = false;
         for m in batch {
             match m {
-                Msg::Au { key, data, .. } => {
+                Msg::Au { key, data, h264 } => {
+                    if h264 {
+                        bail!("Windows 客户端自带的解码器只解 H.265");
+                    }
                     if need_key && !key {
                         dropped += 1;
                         continue;
@@ -723,21 +964,46 @@ fn session(hwnd: HWND, rx: &Receiver<Msg>, tx: &tokio::sync::mpsc::UnboundedSend
                         // 第一次、或者分辨率变了：重建解码器
                         let rebuild = match (&dec, size) {
                             (None, _) => true,
-                            (Some(d), Some(s)) => d.sps.is_some_and(|o| o != s),
+                            (Some(d), Some(s)) => d.sps().is_some_and(|o| o != s),
                             _ => false,
                         };
                         if rebuild {
                             last = None;
                             drop(dec.take()); // 先放掉旧的解码器
-                            let d = Decoder::new(&device, &mgr, size)?;
-                            send(json!({ "t": "ready", "dec": d.name, "hw": d.d3d }));
-                            dec = Some(d);
+                            dec = Some(match size {
+                                // 真彩：系统的解码器在 NVIDIA 显卡上解不了 4:4:4，交给 NVDEC
+                                Some(s) if s.chroma == 3 => {
+                                    #[cfg(target_pointer_width = "64")]
+                                    {
+                                        let d = super::nvdec::Nvdec::new().context("真彩硬解（NVDEC）")?;
+                                        send(json!({ "t": "ready", "dec": format!("{} 4:4:4", d.name), "hw": true }));
+                                        Dec::Nv(Box::new(d), s)
+                                    }
+                                    #[cfg(not(target_pointer_width = "64"))]
+                                    bail!("32 位客户端不支持真彩硬解");
+                                }
+                                _ => {
+                                    let mgr = mgr.as_ref().ok_or_else(|| anyhow!("Media Foundation 加载不了：{}", mf_err.unwrap_or_default()))?;
+                                    let d = Decoder::new(&device, mgr, size)?;
+                                    send(json!({ "t": "ready", "dec": d.name, "hw": d.d3d }));
+                                    Dec::Mf(d)
+                                }
+                            });
                         }
                         need_key = false;
                     }
                     let Some(d) = dec.as_mut() else { continue };
                     let t0 = Instant::now();
-                    match d.decode(&data, key, &device, &ctx) {
+                    let r = match d {
+                        Dec::Mf(d) => d.decode(&data, key, &device, &ctx),
+                        #[cfg(target_pointer_width = "64")]
+                        Dec::Nv(d, _) => match d.decode(&data) {
+                            Ok(Some(pic)) => up444.put(&device, &ctx, &pic, d.data()).map(Some),
+                            Ok(None) => Ok(None),
+                            Err(e) => Err(e),
+                        },
+                    };
+                    match r {
                         Ok(Some(f)) => {
                             decoded += 1;
                             last = Some(f);
@@ -747,7 +1013,12 @@ fn session(hwnd: HWND, rx: &Receiver<Msg>, tx: &tokio::sync::mpsc::UnboundedSend
                         Err(e) => {
                             errors += 1;
                             log::warn!("原生解码：这一帧解不了：{e:#}");
-                            d.flush();
+                            match d {
+                                Dec::Mf(d) => d.flush(),
+                                // NVDEC 的解析器出过错就整个重建（下一个关键帧来时）
+                                #[cfg(target_pointer_width = "64")]
+                                Dec::Nv(..) => dec = None,
+                            }
                             need_key = true;
                             send(json!({ "t": "kf" }));
                             let now = Instant::now();
@@ -791,4 +1062,53 @@ fn session(hwnd: HWND, rx: &Receiver<Msg>, tx: &tokio::sync::mpsc::UnboundedSend
             send(json!({ "t": "stats", "decoded": decoded, "errors": errors, "dropped": dropped, "w": shown_size.0, "h": shown_size.1, "decMs": (dec_ms * 10.0).round() / 10.0 }));
         }
     }
+}
+
+/// 自测（--ndec-test 文件）：用 NVDEC 解一个 H.265 4:4:4 码流文件，报告帧数、每帧耗时和画面中心那个点的颜色
+#[cfg(target_pointer_width = "64")]
+pub fn selftest(path: &str) -> Result<String> {
+    use super::nvdec;
+    let probe = nvdec::probe().context("检测显卡")?;
+    if path.is_empty() {
+        return Ok(format!("显卡支持真彩硬解：{probe}。要实际解一遍，在后面跟一个 H.265 4:4:4 码流文件（Mac 被控端 --c444-test 录出来的）"));
+    }
+    let data = std::fs::read(path).with_context(|| format!("读 {path}"))?;
+    let aus = hevc::split_aus(&data);
+    if aus.is_empty() {
+        bail!("文件里没有画面");
+    }
+    let mut dec = nvdec::Nvdec::new()?;
+    let (mut frames, mut last) = (0u32, None);
+    let t0 = Instant::now();
+    for (i, au) in aus.iter().enumerate() {
+        if let Some(pic) = dec.decode(au).with_context(|| format!("第 {i} 帧"))? {
+            frames += 1;
+            last = Some(pic);
+        }
+    }
+    let ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let pic = last.ok_or_else(|| anyhow!("{} 帧码流一帧都没解出来", aus.len()))?;
+    // 中心点的 Y、U、V 换成 RGB（和着色器同一套参数）
+    let (w, h, b) = (pic.w as usize, pic.h as usize, pic.bps as usize);
+    let at = |plane: usize| {
+        let o = plane * w * h * b + (h / 2 * w + w / 2) * b;
+        let d = dec.data();
+        if b == 1 { d[o] as f32 / 255.0 } else { u16::from_le_bytes([d[o], d[o + 1]]) as f32 / 65535.0 }
+    };
+    let (off, m) = yuv_consts(pic.depth, pic.full, pic.matrix);
+    let (y, u, v) = ((at(0) - off[0]) * off[2], (at(1) - off[1]) * off[3], (at(2) - off[1]) * off[3]);
+    let to8 = |x: f32| (x.clamp(0.0, 1.0) * 255.0).round() as u8;
+    Ok(format!(
+        "{}（{probe}）\n{}x{} {}位{}，码流 {} 帧，解出 {frames} 帧，平均每帧 {:.1} 毫秒（含读回内存）\n画面中心 RGB = ({}, {}, {})",
+        dec.name,
+        pic.w,
+        pic.h,
+        pic.depth,
+        if pic.full { " 全范围" } else { "" },
+        aus.len(),
+        ms / aus.len() as f64,
+        to8(y + m[0] * v),
+        to8(y + m[1] * u + m[2] * v),
+        to8(y + m[3] * u)
+    ))
 }
