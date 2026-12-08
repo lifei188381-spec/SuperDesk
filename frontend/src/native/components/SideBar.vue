@@ -9,7 +9,7 @@ import NetSignal from './NetSignal.vue';
 const user = computed(() => (st.t && st.t.user) || {});
 const acctText = computed(() => (st.t && st.t.state === 'online' ? `${user.value.name || ''}${isAdmin.value ? '（管理员）' : ''}` : '正在连接服务器…'));
 const nav = computed(() => {
-  const n = [{ k: 'home', t: '首页' }, { k: 'devices', t: '我的设备' }, { k: 'settings', t: '设置' }];
+  const n = [{ k: 'home', t: '首页' }, { k: 'devices', t: '我的设备' }, { k: 'net', t: '组网' }, { k: 'settings', t: '设置' }];
   // 插件页：装了对应插件才出现
   if (hasPlugin('rdp')) n.push({ h: '插件' }, { k: 'rdp', t: '远程桌面' });
   if (loggedIn.value && isAdmin.value) n.push({ h: '管理' }, { k: 'admin', t: '用户与设备' });

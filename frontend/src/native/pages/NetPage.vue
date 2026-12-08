@@ -1,0 +1,79 @@
+<script setup>
+// 组网：开关、本机的虚拟 IP、能互通的设备和每条链路的状态（直连 / 中继）。数据来自被控端写的快照（native/src/mesh.rs）
+import { ref, computed, onUnmounted } from 'vue';
+import { NCard, NSwitch, NButton, NTag } from 'naive-ui';
+import { invoke } from '../store';
+import { toast } from '@/common/theme';
+
+const m = ref(null), busy = ref(false), msg = ref('');
+async function load() { try { m.value = await invoke('mesh_state'); } catch {} }
+load();
+const timer = setInterval(load, 2000);
+onUnmounted(() => clearInterval(timer));
+
+const peers = computed(() => (m.value && m.value.peers) || []);
+// 开关开了、网卡还没起来的那一小段
+const starting = computed(() => !!m.value && m.value.want && !m.value.on && !m.value.err);
+async function toggle(on) {
+  busy.value = true; msg.value = '';
+  try {
+    await invoke('set_host_option', { name: 'net', on });
+    if (m.value) m.value.want = on;
+  } catch (e) { msg.value = String(e); }
+  busy.value = false;
+  load();
+}
+async function copy(ip) {
+  try { await navigator.clipboard.writeText(ip); toast('已复制 ' + ip); } catch { toast('复制失败'); }
+}
+// 每条链路一句话：状态 + 走的路
+function stateOf(p) {
+  if (!p.on) return { t: '对方没开组网或不在线', k: 'default' };
+  if (p.state === 'up') return p.path === 'relay' ? { t: '已连通 · 中继', k: 'warning' } : { t: p.path === 'direct' ? '已连通 · 直连' : '已连通', k: 'success' };
+  if (p.state === 'connecting') return { t: '正在连接…', k: 'info' };
+  if (p.state === 'denied') return { t: '被拒绝', k: 'error' };
+  if (p.state === 'failed') return { t: '没连上', k: 'error' };
+  return { t: '空闲（有访问时自动连接）', k: 'default' };
+}
+</script>
+
+<template>
+  <section class="page">
+    <n-card title="组网">
+      <div class="muted">打开后，这台电脑多一块名叫 SuperDesk 的虚拟网卡和一个固定的虚拟 IP。同一个账号下也打开了组网的电脑，可以直接用虚拟 IP 互相访问（ping、远程桌面、共享文件夹、自己起的服务），不用再一个个建端口隧道。流量点对点加密传输，打不通时走中继。</div>
+      <template v-if="m && m.supported">
+        <div class="sw" style="margin-top:12px">
+          <span class="grow"><b>加入组网</b><small v-if="m.ip">本机虚拟 IP：<code class="ip" @click="copy(m.ip)">{{ m.ip }}</code></small></span>
+          <n-switch :value="!!m.want" :loading="busy" @update:value="toggle" />
+        </div>
+        <p v-if="m.err" class="err">{{ m.err }}</p>
+        <p v-else-if="starting" class="muted">{{ m.stale ? '被控端没有运行，或者刚启动、还没准备好…' : m.online === false ? '正在等服务器连上…' : '正在创建虚拟网卡…' }}</p>
+        <p class="err">{{ msg }}</p>
+      </template>
+      <p v-else-if="m" class="muted" style="margin-top:10px">这台电脑暂时用不了：组网第一期只支持 64 位 Windows 版客户端（Mac 在做，32 位 Windows 7 版不支持）。</p>
+    </n-card>
+
+    <n-card v-if="m && m.supported && m.want" title="可以互通的设备">
+      <div v-if="!peers.length" class="muted">还没有别的设备。在另一台电脑上登录同一个账号的设备、打开组网后会出现在这里。</div>
+      <div v-for="p in peers" :key="p.id" class="peer">
+        <div class="grow" style="min-width:0">
+          <b>{{ p.name || p.id }}</b>
+          <small>设备码 {{ p.id }}<template v-if="p.state === 'up'"> · 收 {{ p.rx }} 发 {{ p.tx }} 个包</template></small>
+          <small v-if="p.why" class="why">{{ p.why }}</small>
+        </div>
+        <code class="ip" title="点击复制" @click="copy(p.ip)">{{ p.ip }}</code>
+        <n-tag size="small" :type="stateOf(p).k" :bordered="false">{{ stateOf(p).t }}</n-tag>
+      </div>
+      <div class="muted" style="margin-top:10px">两台电脑都要在对方的“已授权的控制端”名单里、并且勾了“组网”：锁定模式下，在每一台上各连对方一次、输入对方显示的配对码即可。别的电脑能 ping 通本机；其余端口照本机的 Windows 防火墙规则（新网卡算“公用网络”）。</div>
+    </n-card>
+  </section>
+</template>
+
+<style scoped>
+.peer{display:flex;align-items:center;gap:12px;padding:10px 0;border-top:1px solid var(--line)}
+.peer:first-of-type{border-top:0}
+.peer small{display:block;color:var(--muted);font-size:12px;margin-top:2px}
+.peer small.why{color:#E0777C;white-space:normal}
+.ip{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:13px;cursor:pointer;padding:2px 6px;border-radius:6px;background:var(--hover)}
+.sw small .ip{font-size:12.5px}
+</style>

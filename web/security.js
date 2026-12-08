@@ -60,7 +60,7 @@
       + (st.pair ? `<div class="it"><span>配对码<small>${pairCode ? `<b class="pc">${pairCode.code.replace(/^(\d{3})/, '$1 ')}</b>给新的浏览器或手机输入；${pairLeft()}内有效，只能用一次${Array.isArray(pairCode.scope) ? '；权限：' + scopeText(pairCode.scope) : ''}` : '对方开了锁定模式时，新的控制端凭它加进授权名单'}</small></span><span style="white-space:nowrap"><select data-a="ps" title="配对进来的控制端能做什么">${PRESETS.map((p, i) => `<option value="${i}"${i === preset ? ' selected' : ''}>${p[0]}</option>`).join('')}</select><button data-a="pair">${pairCode ? '换一个' : '生成'}</button></span></div>` : '');
   }
   // 权限范围的名字（协议第 3.5 节）
-  const NAMES = { view: '看画面', control: '键鼠控制', term: '远程终端', file: '文件传输', tunnel: '端口隧道' };
+  const NAMES = { view: '看画面', control: '键鼠控制', term: '远程终端', file: '文件传输', tunnel: '端口隧道', net: '组网' };
   const scopeText = (a) => (a.filter((x) => NAMES[x]).map((x) => NAMES[x]).join('、') || '无');
   // 生成配对码时可选的范围；设备会再和本控制端自己的范围取交集
   const PRESETS = [['完全控制', null], ['只看画面', ['view']], ['键鼠控制', ['view', 'control']], ['只传文件', ['file']]];

@@ -94,7 +94,7 @@ async function azSet(op, value, okText) {
 const azWhen = (t) => (t ? new Date(t * 1000).toLocaleString() : '—');
 azLoad();
 // 权限范围（协议第 3.5 节）：每个已授权的控制端能做什么。能键鼠就一定能看画面，这一条由被控端补上
-const scopeNames = [['view', '看画面'], ['control', '键鼠'], ['term', '终端'], ['file', '文件'], ['tunnel', '隧道']];
+const scopeNames = [['view', '看画面'], ['control', '键鼠'], ['term', '终端'], ['file', '文件'], ['tunnel', '隧道'], ['net', '组网']];
 function azScope(c, list) {
   const v = list.includes('control') && !list.includes('view') ? ['view', ...list] : list;
   c.scope = v;
@@ -219,7 +219,7 @@ const copyLan = () => s.value.lanGet && navigator.clipboard.writeText(s.value.la
     <n-card title="已授权的控制端">
       <div class="sw"><span class="grow"><b>只允许已授权的控制端</b><small>关着时，同账号的控制端第一次连上来会自动记进下面的名单；打开后只认名单里的，新的控制端要在这里点“允许”。凭验证码 / 访问密码来访的不受影响</small></span><n-switch :value="!!az.locked" @update:value="(v) => azSet('mode', v ? 'locked' : 'auto')" /></div>
       <div class="sw"><span class="grow"><b>配对码<span v-if="pc" class="sel-text" style="margin-left:10px;font-size:20px;letter-spacing:3px">{{ pc.code.slice(0, 3) }} {{ pc.code.slice(3) }}</span></b>
-        <small v-if="pc">在新的浏览器或手机上连这台设备时输入；{{ pcTime(pc.exp) }} 前有效，只能用一次<template v-if="pc.scope && pc.scope.length < 5">；配对进来的只能：{{ pc.scope.map((k) => (scopeNames.find((n) => n[0] === k) || [k, k])[1]).join('、') || '无' }}</template></small>
+        <small v-if="pc">在新的浏览器或手机上连这台设备时输入；{{ pcTime(pc.exp) }} 前有效，只能用一次<template v-if="pc.scope && pc.scope.length < scopeNames.length">；配对进来的只能：{{ pc.scope.map((k) => (scopeNames.find((n) => n[0] === k) || [k, k])[1]).join('、') || '无' }}</template></small>
         <small v-else>人不在这台电脑前也能加新的控制端：在这里或已授权的控制端（远控的安全面板）生成，对方连接时输入。配对码不经过服务器</small></span>
         <n-select v-model:value="pcScope" size="small" style="width:110px;margin-right:6px" :options="pcPresets" />
         <n-button size="small" @click="pcNew">{{ pc ? '换一个' : '生成' }}</n-button></div>

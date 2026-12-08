@@ -17,4 +17,15 @@ FFmpeg（sddec.wasm）
 sddec.wasm 是独立的文件，由 sddec.js / sddec-worker.js 在运行时加载，没有和 SuperDesk
 的其余代码合并在一起。
 
+Wintun（wintun.dll，64 位 Windows 客户端）
+------------------------------------------
+64 位 Windows 客户端的“组网”功能用 Wintun 做虚拟网卡。随客户端带的 wintun.dll 是
+https://www.wintun.net/builds/wintun-0.14.1.zip 里 bin/amd64/wintun.dll 的原样文件，
+没有改动，带 WireGuard LLC 的数字签名；SuperDesk 只通过它公开的接口（wintun.h）调用它。
+Wintun 版权归 WireGuard LLC 所有，这份预编译文件按 Wintun 的 Prebuilt Binaries License
+授权使用和随软件分发。
+
+- 项目主页和源码：https://www.wintun.net/ 、https://git.zx2c4.com/wintun/
+- 许可全文：上面那个压缩包里的 LICENSE.txt
+
 本软件按“原样”提供，不附带任何担保，详见上面的许可全文。

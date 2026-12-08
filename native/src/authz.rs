@@ -47,12 +47,14 @@ impl Scope {
     pub const TERM: u8 = 4;
     pub const FILE: u8 = 8;
     pub const TUNNEL: u8 = 16;
-    pub const ALL: Scope = Scope(31);
-    const NAMES: [(&'static str, u8); 5] = [("view", 1), ("control", 2), ("term", 4), ("file", 8), ("tunnel", 16)];
+    /// 组网：对方（也是一台设备）可以和本机建虚拟局域网链路（mesh.rs，协议第 9 节）
+    pub const NET: u8 = 32;
+    pub const ALL: Scope = Scope(63);
+    const NAMES: [(&'static str, u8); 6] = [("view", 1), ("control", 2), ("term", 4), ("file", 8), ("tunnel", 16), ("net", 32)];
 
     /// 能键鼠就一定能看画面
     fn norm(b: u8) -> Scope {
-        let b = b & 31;
+        let b = b & 63;
         Scope(if b & Self::CONTROL != 0 { b | Self::VIEW } else { b })
     }
     /// 名字数组 → 范围；不认识的名字忽略（以后新增的范围，老设备当没给）。不是数组（没写）算全部
@@ -86,6 +88,7 @@ impl Scope {
             Self::CONTROL => "键鼠控制",
             Self::TERM => "远程终端",
             Self::FILE => "文件传输",
+            Self::NET => "组网",
             _ => "端口隧道",
         }
     }
@@ -183,6 +186,23 @@ pub fn decide(locked: bool, key: Option<&str>, linked: Option<&str>, who: &str, 
     }
     r
 }
+/// 组网用（对方是一台设备，mesh.rs）。和 `decide` 的两处不同：
+/// - 被拒时不亮配对码：组网在后台自己重试，不能每次都把码亮出来；
+/// - 自动模式下名单里没有的设备直接放行、**不记入名单**：记进去就成了一个“全部权限”的控制端，
+///   而它这次只是要组网。名单里已经有它的话，照它那一行的权限来（没勾“组网”就拒绝）
+pub fn decide_net(locked: bool, key: &str, who: &str) -> Result<(), String> {
+    decide_net_at(&file(), locked, key, who)
+}
+fn decide_net_at(p: &Path, locked: bool, key: &str, who: &str) -> Result<(), String> {
+    if !valid_pub(key) {
+        return Err("对方出示的公钥格式不对".into());
+    }
+    if !load_at(p)["controllers"][key].is_object() && !locked {
+        return Ok(());
+    }
+    // 在名单里、或者锁定模式：和控制端走同一套判定（锁定模式下名单外的会记进“待允许”，本机的人可以在设置里点允许）
+    decide_at(p, locked, Some(key), None, who, false, Scope::NET).map(|_| ())
+}
 fn decide_at(p: &Path, locked: bool, key: Option<&str>, linked: Option<&str>, who: &str, guest: bool, need: u8) -> Result<Scope, String> {
     // 访客、自动模式下的老控制端：和以前一样不限范围（访客自己的限制在会话里按 guest 另算）
     if guest {
@@ -248,6 +268,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn net_scope() {
+        let p = std::env::temp_dir().join(format!("sd-authz-net-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&p);
+        let (a, b) = ("A".repeat(43), "B".repeat(43));
+        // 自动模式：名单外的设备放行，但不记进名单
+        assert_eq!(decide_net_at(&p, false, &a, "甲"), Ok(()));
+        assert!(!load_at(&p)["controllers"][&a].is_object());
+        // 锁定模式：名单外的拒绝，记进待允许
+        assert!(decide_net_at(&p, true, &a, "甲").unwrap_err().starts_with(NOT_LISTED));
+        assert!(load_at(&p)["pending"][&a].is_object());
+        // 在名单里：没写范围 = 全部，含组网；只给了看画面的没有组网，两种模式都拒绝
+        add_at(&p, &a, "甲", "pair", Scope::ALL);
+        add_at(&p, &b, "乙", "pair", Scope::parse("view"));
+        assert_eq!(decide_net_at(&p, true, &a, "甲"), Ok(()));
+        assert!(decide_net_at(&p, true, &b, "乙").unwrap_err().contains("组网"));
+        assert!(decide_net_at(&p, false, &b, "乙").unwrap_err().contains("组网"));
+        // 老名单里写全了五项的，不自动带上组网；六项都写的才是全部
+        assert!(!Scope::parse("view,control,term,file,tunnel").has(Scope::NET));
+        assert!(Scope::parse("view,control,term,file,tunnel,net").is_all());
+        assert!(decide_net_at(&p, true, "短", "丙").is_err());
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
     fn auto_then_locked() {
         let p = std::env::temp_dir().join(format!("sd-authz-{}.json", std::process::id()));
         let _ = std::fs::remove_file(&p);
@@ -286,7 +330,10 @@ mod tests {
         assert!(decide_at(&p, true, Some(&a), None, "甲", false, Scope::TERM).is_err());
         set_scope_at(&cfg, &format!("{a}=view,term"));
         assert!(decide_at(&p, true, Some(&a), None, "甲", false, Scope::TERM).is_ok());
+        // 加了“组网”之后，老的五项不再等于全部
         set_scope_at(&cfg, &format!("{a}=view,control,term,file,tunnel"));
+        assert_eq!(load_at(&p)["controllers"][&a]["scope"].as_array().map(|x| x.len()), Some(5));
+        set_scope_at(&cfg, &format!("{a}=view,control,term,file,tunnel,net"));
         assert!(load_at(&p)["controllers"][&a]["scope"].is_null()); // 全部 = 不写
         let _ = std::fs::remove_dir_all(&dir);
     }

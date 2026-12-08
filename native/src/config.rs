@@ -60,6 +60,9 @@ pub struct Config {
     /// 隐私：不在本机显示“谁在观看 / 控制这台电脑”的浮窗（默认显示）
     #[serde(default)]
     pub hide_indicator: bool,
+    /// 组网：开着时本机有一块虚拟网卡，同账号下也开了组网的设备可以用虚拟 IP 互访（mesh.rs，协议第 9 节）。默认关
+    #[serde(default)]
+    pub net: bool,
     /// 远控期间让这台电脑静音（声音照样传给控制端），断开后恢复
     #[serde(default)]
     pub mute_local: bool,
@@ -219,6 +222,9 @@ pub fn load_at(p: &std::path::Path) -> Result<Config> {
     }
     if let Some(v) = arg("--name") {
         cfg.name = v;
+    }
+    if let Some(v) = arg("--net").filter(|v| matches!(v.as_str(), "on" | "off")) {
+        cfg.net = v == "on";
     }
     if let Some(v) = arg("--tunnel-policy").filter(|v| matches!(v.as_str(), "on" | "off" | "ask" | "always" | "deny")) {
         cfg.tunnel_policy = v;

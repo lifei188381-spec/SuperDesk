@@ -216,6 +216,51 @@ pub fn offer_data<T: serde::Serialize>(sid: &str, local: &T) -> Value {
     if auth.is_null() { json!({ "sdp": sdp }) } else { json!({ "sdp": sdp, "auth": auth }) }
 }
 
+// ---------- 组网（mesh.rs，协议第 9 节）：对端是一台设备，握手签名用组网自己的前缀 ----------
+
+/// 组网握手的信令数据 {sdp, auth}。签的是 "sd1-net-offer\n<sid>\n<指纹…>"（answer 是 sd1-net-answer），
+/// sid 里带着双方的设备码，所以这份签名搬不到别的链路上，也当不了远控会话的握手签名
+pub fn net_data<T: serde::Serialize>(sk: &str, sid: &str, local: &T) -> Value {
+    let sdp = serde_json::to_value(local).unwrap_or(Value::Null);
+    let kind = if sdp["type"] == "answer" { "answer" } else { "offer" };
+    let fps = dtls_fingerprints(sdp["sdp"].as_str().unwrap_or(""));
+    match (fps.is_empty(), public(sk), sign(sk, &format!("sd1-net-{kind}\n{sid}\n{}", fps.join("\n")))) {
+        (false, Some(p), Some(s)) => json!({ "sdp": sdp, "auth": { "v": 1, "pub": p, "sig": s } }),
+        _ => json!({ "sdp": sdp }),
+    }
+}
+
+/// 验对方的组网握手（kind：offer / answer）。对了返回它的公钥
+pub fn net_verify(sid: &str, d: &Value, kind: &str) -> Result<String, String> {
+    if d["sdp"]["type"] != kind {
+        return Err("连接描述的类型不对".into());
+    }
+    let (pk, sig) = (d["auth"]["pub"].as_str().unwrap_or(""), d["auth"]["sig"].as_str().unwrap_or(""));
+    let fps = dtls_fingerprints(d["sdp"]["sdp"].as_str().unwrap_or(""));
+    if pk.is_empty() || fps.is_empty() || !verify(pk, sig, &format!("sd1-net-{kind}\n{sid}\n{}", fps.join("\n"))) {
+        return Err("设备身份签名校验失败".into());
+    }
+    Ok(pk.to_string())
+}
+
+/// 钉住 / 核对一台设备的公钥（和本机当控制端时钉的是同一份 pins.json）：第一次见就钉住，以后必须一致
+pub fn pin_device(device: &str, pk: &str) -> Result<(), String> {
+    let mut p = pins();
+    match p.get(device).and_then(|v| v.as_str()) {
+        Some(old) if old == pk => Ok(()),
+        Some(old) if !old.is_empty() => {
+            log::warn!("设备 {device} 的身份密钥变了：{} → {}，已拒绝", fp_of(old), fp_of(pk));
+            Err(format!("设备 {device} 的身份密钥和上次不一样（上次 {}，这次 {}）。对方重装或重置过客户端会这样；核对无误后，在设备详情里点“重新信任”再试", fp_of(old), fp_of(pk)))
+        }
+        _ => {
+            log::info!("设备 {device} 的身份已钉住：{}", fp_of(pk));
+            p.insert(device.to_string(), json!(pk));
+            pins_save(&p);
+            Ok(())
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

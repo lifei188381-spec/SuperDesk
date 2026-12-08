@@ -43,6 +43,13 @@ fn main() {
             println!("cargo:rustc-link-search=native={p}");
         }
     }
+    // 组网的虚拟网卡组件（src/mesh_win.rs）：win/wintun-amd64.dll 在就打进 64 位 Windows 版（cfg sd_wintun），
+    // 不在就不带，那样的构建不报组网能力。文件来自 https://www.wintun.net/ 的官方包（bin/amd64/wintun.dll，带微软签名）
+    println!("cargo:rustc-check-cfg=cfg(sd_wintun)");
+    println!("cargo:rerun-if-changed=win/wintun-amd64.dll");
+    if std::env::var("CARGO_CFG_WINDOWS").is_ok() && std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("x86_64") && std::path::Path::new("win/wintun-amd64.dll").exists() {
+        println!("cargo:rustc-cfg=sd_wintun");
+    }
     println!("cargo:rerun-if-changed=build.rs");
 }
 

@@ -169,6 +169,10 @@ async fn connect_once(cfg: &mut Config, via: Option<crate::bridge::Found>) -> Re
     if cfg.auth_mode == "locked" {
         caps.push("norelay");
     }
+    // net1 = 能组网（mesh.rs，协议第 9 节）。只有带了虚拟网卡实现的才报
+    if crate::mesh::supported() {
+        caps.push("net1");
+    }
     log::info!("设备身份指纹 {}", crate::identity::fingerprint(&cfg.sk).unwrap_or_default());
     // 本机能不能编真彩 4:4:4：上线时就告诉服务器，控制端在连接前就知道（不支持的直接不请求、开关置灰），
     // 不用每次连上试一下再关。查询本身出错（不是“不支持”）时不报，控制端照旧连上后再看
@@ -182,6 +186,8 @@ async fn connect_once(cfg: &mut Config, via: Option<crate::bridge::Found>) -> Re
         json!({ "type": "host", "key": cfg.key, "id": cfg.id, "secret": cfg.secret, "name": cfg.name, "platform": platform, "version": crate::update::VERSION,
                 "via": via.as_ref().map(|b| b.ip.to_string()).unwrap_or_default(), "lans": lans, "nics": crate::wol::nics_json(),
                 "os": crate::status::os_version(), "arch": std::env::consts::ARCH, "caps": caps, "c444": c444,
+                // 组网开关的当前值；网卡真开起来之后 mesh.rs 还会用 net-on 报一次
+                "net": cfg.net && crate::mesh::supported(),
                 "ident": crate::identity::register_proof(&cfg.sk, &cfg.id) })
             .to_string(),
     )?;
@@ -264,6 +270,7 @@ async fn connect_once(cfg: &mut Config, via: Option<crate::bridge::Found>) -> Re
         if m["type"] == "ice" && via.is_none() {
             ice = parse_ice(&m["ice"]);
             crate::status::set_ice(ice.iter().flat_map(|s| s.urls.clone()).collect());
+            crate::mesh::send(cfg, crate::mesh::Cmd::Ice(ice.clone()));
             continue;
         }
         sessions.retain(|_, tx| !tx.is_closed());
@@ -307,6 +314,9 @@ async fn connect_once(cfg: &mut Config, via: Option<crate::bridge::Found>) -> Re
                 crate::status::set_ice(ice.iter().flat_map(|s| s.urls.clone()).collect());
                 online = true;
                 log::info!("已上线，设备码 {}，ICE 服务器 {} 个", cfg.id, ice.len());
+                // 组网：把打洞 / 中继地址和服务器分的虚拟 IP 交给它（借桥上线时地址已经改成指向桥的了）
+                crate::mesh::send(cfg, crate::mesh::Cmd::Ice(ice.clone()));
+                crate::mesh::send(cfg, crate::mesh::Cmd::Up { out: out_tx.clone(), net: m["net"].clone() });
                 // 服务器的诊断上报要求（老服务器的应答里没有这一项：整条上报通道不启用）
                 crate::flight::on_online(&m["tele"], cfg.no_telemetry);
                 if crate::flight::uploading() {
@@ -450,6 +460,9 @@ async fn connect_once(cfg: &mut Config, via: Option<crate::bridge::Found>) -> Re
                     }
                 });
             }
+            // 组网：可以互通的设备名单、对端经服务器转来的信令
+            Some("net-peers") => crate::mesh::send(cfg, crate::mesh::Cmd::Peers(m["list"].clone())),
+            Some("net") => crate::mesh::send(cfg, crate::mesh::Cmd::Net { from: m["from"].as_str().unwrap_or_default().to_string(), data: m["data"].clone() }),
             // 服务器上发布了新版本
             Some("update") => crate::update::request_check(m["version"].as_str().unwrap_or_default()),
             Some("signal") => {
@@ -475,6 +488,7 @@ async fn connect_once(cfg: &mut Config, via: Option<crate::bridge::Found>) -> Re
     };
     writer.abort();
     crate::flight::on_offline();
+    crate::mesh::send(cfg, crate::mesh::Cmd::Down);
     if let Some(t) = bridge_task {
         t.abort();
     }

@@ -913,6 +913,7 @@ async fn set_host_option(name: String, on: bool) -> R<()> {
     let flag = match name.as_str() {
         "indicator" => "--indicator",
         "mute" => "--mute-local",
+        "net" => "--net",
         _ => return Err("参数不对".into()),
     };
     tauri::async_runtime::spawn_blocking(move || {
@@ -926,6 +927,7 @@ async fn set_host_option(name: String, on: bool) -> R<()> {
         let mut cfg = config::load().map_err(es)?;
         match name.as_str() {
             "indicator" => cfg.hide_indicator = !on,
+            "net" => cfg.net = on,
             _ => cfg.mute_local = on,
         }
         cfg.save().map_err(es)
@@ -1063,6 +1065,11 @@ fn ft_clear(id: u32) -> R<()> {
 #[tauri::command]
 fn book_set(id: String, patch: Value) {
     crate::tunnel_client::book_set(&id, &patch)
+}
+/// 组网（mesh.rs）：开关、本机虚拟 IP、能互通的设备和各条链路的状态
+#[tauri::command]
+fn mesh_state() -> Value {
+    crate::mesh::state()
 }
 /// 授权名单（authz.rs）：模式、已授权的控制端、待允许的
 #[tauri::command]
@@ -1294,7 +1301,7 @@ pub fn run() -> anyhow::Result<()> {
         })
         .invoke_handler(tauri::generate_handler![
             get_state, open_console, open_browser, latest_version, save_settings, install_agent, uninstall_agent, open_perm, net_diagnose, tunnel_state, tunnel_login, tunnel_logout, tunnel_add, tunnel_remove, open_remote, book_set, book_remove, tunnel_register, set_access, refresh_code, net_quick, set_tunnel_policy, server_call, restart_if_updated, tunnel_rename, embed_params, set_control, tunnel_open, wall_get, plugins_list, plugin_install, plugin_remove, plugin_open,
-            ident_forget, auth_state, auth_set, pair_code_new, pair_code_status, open_files, ft_state, ft_ls, ft_mkdir, ft_send, ft_cancel, ft_pause, ft_clear, ft_test_report, ft_places,
+            ident_forget, auth_state, mesh_state, auth_set, pair_code_new, pair_code_status, open_files, ft_state, ft_ls, ft_mkdir, ft_send, ft_cancel, ft_pause, ft_clear, ft_test_report, ft_places,
             open_term, term_state, term_send, term_input, term_clip, term_test_report, set_term_policy, set_lock_policy, tunnels_in, set_privacy_policy, set_host_option, display_guard, set_privacy_look, privacy_preview, set_ui_theme
         ])
         .setup(|app| {

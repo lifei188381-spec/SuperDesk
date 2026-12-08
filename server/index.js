@@ -44,6 +44,8 @@ const defaults = {
   ssh: { allowHosts: [] }, // 为空表示不限制；否则只允许连接列表内主机
   // 飞行记录仪（三端自动上报的诊断数据，落在 <数据目录>/telemetry/）：保留天数、整个目录的大小上限。enabled:false 整个关掉
   telemetry: { enabled: true, days: 14, maxMB: 512 },
+  // 组网（docs/protocol.md 第 9 节）：虚拟 IP 从这个网段里分，只认 /16 ～ /24
+  net: { cidr: '10.126.0.0/16' },
 };
 let config = defaults;
 if (fs.existsSync(CONFIG_FILE)) {
@@ -55,6 +57,7 @@ if (fs.existsSync(CONFIG_FILE)) {
     turn: { ...defaults.turn, ...user.turn },
     ssh: { ...defaults.ssh, ...user.ssh },
     telemetry: { ...defaults.telemetry, ...user.telemetry },
+    net: { ...defaults.net, ...user.net },
   };
 } else {
   fs.writeFileSync(CONFIG_FILE, JSON.stringify(defaults, null, 2));
@@ -1242,6 +1245,8 @@ const deviceList = (u) => {
       // c444：它能编哪几种真彩 4:4:4（null = 没报 / 不在线）：控制端连接前据此决定请不请求真彩
       c444: (h && h.info.c444) || null,
       lan: (h && (h.info.lans || [])[0]) || '', parent,
+      // 组网的虚拟 IP（分配过才有）；netOn：在线且开着组网
+      vip: (d && d.vip) || '', netOn: !!h && !!h.info.net,
       // 公网出口只给设备的主人看
       pub: (mine && h && h.info.pub) || '', seen: (d && d.last) || 0,
       wp: (wallVer.get(id) || {}).at || 0,
@@ -1264,7 +1269,71 @@ const deviceList = (u) => {
   }
   return out;
 };
-const broadcastDevices = () => clients.forEach((c) => tx(c, { type: 'devices', list: deviceList(c.user) }));
+const broadcastDevices = () => {
+  clients.forEach((c) => tx(c, { type: 'devices', list: deviceList(c.user) }));
+  broadcastNetPeers();
+};
+
+// ---------- 组网（docs/protocol.md 第 9 节） ----------
+// 虚拟 IP：全服务器不重复，分配后跟着设备记录走。网段写错了就退回默认的
+const netCidr = (() => {
+  const parse = (c) => {
+    const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})\/(\d{1,2})$/.exec(String(c || ''));
+    if (!m || m.slice(1, 5).some((x) => +x > 255) || +m[5] < 16 || +m[5] > 24) return null;
+    const bits = +m[5], mask = (0xffffffff << (32 - bits)) >>> 0;
+    return { base: ((((+m[1] << 24) | (+m[2] << 16) | (+m[3] << 8) | +m[4]) >>> 0) & mask) >>> 0, bits, size: 2 ** (32 - bits) };
+  };
+  const c = parse(config.net.cidr);
+  if (!c) console.warn(`[组网] 配置里的网段 ${config.net.cidr} 不能用（只认 /16 ～ /24 的 IPv4 网段），改用 ${defaults.net.cidr}`);
+  return c || parse(defaults.net.cidr);
+})();
+const ipStr = (n) => [n >>> 24, (n >>> 16) & 255, (n >>> 8) & 255, n & 255].join('.');
+const ipNum = (s) => String(s || '').split('.').reduce((a, x) => ((a << 8) | (+x & 255)) >>> 0, 0);
+const vipInNet = (ip) => /^\d+\.\d+\.\d+\.\d+$/.test(ip || '') && ((ipNum(ip) - netCidr.base) >>> 0) < netCidr.size;
+// 给设备分一个虚拟 IP（已有且还在网段里的原样返回）。.0、.1 和广播地址不分；分完了返回空串
+function netAssign(id) {
+  const d = data.devices[id];
+  if (!d) return '';
+  if (vipInNet(d.vip)) return d.vip;
+  const used = new Set(Object.values(data.devices).map((x) => x.vip).filter(Boolean));
+  for (let i = 2; i < netCidr.size - 1; i++) {
+    const ip = ipStr((netCidr.base + i) >>> 0);
+    if ((i & 255) === 0 || (i & 255) === 255 || used.has(ip)) continue;
+    d.vip = ip;
+    saveData();
+    tele.srv('net.assign', { dev: id, ip }, 'info');
+    return ip;
+  }
+  console.warn('[组网] 虚拟 IP 分完了');
+  return '';
+}
+// 两台设备能不能互通：有共同的归属账号，或者都没分配归属（只归管理员）
+function netLinked(a, b) {
+  const oa = (data.devices[a] || {}).owners || [], ob = (data.devices[b] || {}).owners || [];
+  if (a === b || !data.devices[a] || !data.devices[b]) return false;
+  return (!oa.length && !ob.length) || oa.some((o) => ob.includes(o));
+}
+const netCapable = (h) => !!h && h.info.caps.includes('net1');
+// 一台设备看到的对端名单：分配过虚拟 IP 的、能互通的设备。on = 在线且开着组网
+function netPeers(id) {
+  const out = [];
+  for (const [pid, d] of Object.entries(data.devices)) {
+    if (!d.vip || !vipInNet(d.vip) || !netLinked(id, pid)) continue;
+    const h = hosts.get(pid);
+    out.push({ id: pid, ip: d.vip, name: (h && h.info.name) || d.name || '', on: netCapable(h) && !!h.info.net, pub: d.idKey || '' });
+  }
+  return out.sort((x, y) => (x.id < y.id ? -1 : 1));
+}
+// 名单变了才发（设备上下线、改归属、开关组网都会走到这里）
+function broadcastNetPeers() {
+  for (const [id, h] of hosts) {
+    if (!netCapable(h)) continue;
+    const s = JSON.stringify(netPeers(id));
+    if (s === h.netSent) continue;
+    h.netSent = s;
+    tx(h.ws, { type: 'net-peers', list: JSON.parse(s) });
+  }
+}
 const extList = (u) => {
   const out = [];
   // 验证码只留在服务器这边核对，不随列表发出去；needCode 告诉主电脑“连它要先输副屏上显示的码”
@@ -1761,6 +1830,8 @@ wssSignal.on('connection', (ws, req) => {
             caps: (Array.isArray(m.caps) ? m.caps : []).filter((x) => typeof x === 'string' && /^[\w.-]{1,20}$/.test(x)).slice(0, 16),
             // 能编哪几种真彩 4:4:4（0.12.90 起上线时就报；why = 都编不了的原因）。没报 = 不知道，控制端连上后再看
             c444: m.c444 && typeof m.c444 === 'object' ? { h264: m.c444.h264 === true, h265: m.c444.h265 === true, why: String(m.c444.why || '').slice(0, 200) } : null,
+            // 组网开关（报了 net1 能力的设备才看这一项）
+            net: m.net === true,
           },
         });
         ws.peerIp = ip;
@@ -1770,7 +1841,9 @@ wssSignal.on('connection', (ws, req) => {
         tele.srv('host.online', { dev: deviceId, name: hi.name, ver: hi.version, platform: hi.platform, os: hi.os, arch: hi.arch, via: hi.via, ...(old ? { replaced: true } : {}) }, 'info', { ip, rate: 'host:' + deviceId, max: 60 });
         const teleCfg = tele.cfgFor({ id: deviceId, users: ownerNames(deviceId) });
         hosts.get(deviceId).teleCfg = JSON.stringify(teleCfg);
-        tx(ws, { type: 'ok', ice: iceServers(ip, true), latest: latestVersion, tele: teleCfg });
+        // 认得组网的设备：分一个虚拟 IP（开关关着也给，界面要显示），随应答下发
+        const vip = netCapable(hosts.get(deviceId)) ? netAssign(deviceId) : '';
+        tx(ws, { type: 'ok', ice: iceServers(ip, true), latest: latestVersion, tele: teleCfg, ...(vip ? { net: { ip: vip, bits: netCidr.bits } } : {}) });
         broadcastDevices();
         console.log(`[被控端上线] ${m.name} (${deviceId})`);
       } else {
@@ -1900,6 +1973,26 @@ wssSignal.on('connection', (ws, req) => {
       // 设备不接受这次经服务器转发的隧道（锁定模式）：马上关掉等着的那一头，不让它干等 15 秒
       const p = pendingRelays.get(String(m.rid || ''));
       if (p && p.device === deviceId) { pendingRelays.delete(String(m.rid)); clearTimeout(p.timer); p.client.resume(); p.client.close(4003, 'norelay'); }
+    } else if (m.type === 'net-on' && role === 'host') {
+      const h = hosts.get(deviceId);
+      if (!h || h.ws !== ws || !netCapable(h) || h.info.net === (m.on === true)) return;
+      h.info.net = m.on === true;
+      tele.srv('net.switch', { dev: deviceId, on: h.info.net }, 'info', { rate: 'net.switch:' + deviceId, max: 20 });
+      broadcastDevices();
+    } else if (m.type === 'net' && role === 'host') {
+      // 组网信令：只在能互通、都在线、都开着组网的两台设备之间原样转交；内容（SDP、签名）服务器不看
+      const h = hosts.get(deviceId), to = String(m.to || ''), t = hosts.get(to);
+      if (!h || h.ws !== ws) return;
+      const now = Date.now();
+      if (now - (ws.netT0 || 0) > 10000) { ws.netT0 = now; ws.netN = 0; }
+      if (++ws.netN > 200) return;
+      const fail = (why) => tx(ws, { type: 'net', from: to, data: { k: 'err', why } });
+      if (!m.data || typeof m.data !== 'object' || Array.isArray(m.data) || JSON.stringify(m.data).length > 16384) return;
+      if (!netCapable(h) || !h.info.net) return fail('本机没开组网');
+      if (!netLinked(deviceId, to)) return fail('不是可以互通的设备');
+      if (!t) return fail('对方不在线');
+      if (!netCapable(t) || !t.info.net) return fail('对方没开组网');
+      tx(t.ws, { type: 'net', from: deviceId, data: m.data });
     } else if (m.type === 'pair' && role === 'host') {
       const to = String(m.to || '');
       for (const c of clients) {
