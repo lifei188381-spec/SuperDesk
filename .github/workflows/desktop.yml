@@ -27,8 +27,8 @@ jobs:
           - { name: mac, only: 'mac' }
           - { name: win, only: 'win' }
           - { name: win7, only: 'win7 win7x86' }
-    # 在 Apple 芯片的 macOS 上编：Windows 版照本机的做法用 mingw-w64 交叉编译，环境和 native/.cargo/config.toml 对得上
-    runs-on: macos-15
+    # 在 Apple 芯片的 macOS 26 上编（依赖里的 Metal 桥接要 macOS 26 的开发包，macos-15 上编不过）：Windows 版照本机的做法用 mingw-w64 交叉编译，环境和 native/.cargo/config.toml 对得上
+    runs-on: macos-26
     name: ${{ matrix.flavor }} / ${{ matrix.target.name }}
     env:
       SUPERDESK_UPDATE_PUBKEY: ${{ vars.SUPERDESK_UPDATE_PUBKEY }}
