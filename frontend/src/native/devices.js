@@ -6,7 +6,7 @@ import { toast } from '@/common/theme';
 function deviceGroups(t, self) {
   const book = t.book || {};
   const byId = new Map(t.devices.map((d) => [d.id, d]));
-  const info = (id) => { const d = byId.get(id), b = book[id] || {}; return { id, name: (d && d.name) || b.name || id, platform: (d && d.platform) || b.platform || '', via: (d && d.via) || '', lan: (d && d.lan) || '', pub: (d && d.pub) || '', parent: (d && d.parent) || '', version: (d && d.version) || '', seen: (d && d.seen) || 0, online: !!(d && d.online !== false), mine: !!(d && d.mine), guestOk: !d || d.guestOk !== false, remark: b.remark || '', tag: b.tag || '', last: b.last || 0, pass: (t.passes || []).includes(id), admin: !!(d && d.admin), wp: (d && d.wp) || 0, wol: !!(d && d.wol) }; };
+  const info = (id) => { const d = byId.get(id), b = book[id] || {}; return { id, name: (d && d.name) || b.name || id, platform: (d && d.platform) || b.platform || '', via: (d && d.via) || '', lan: (d && d.lan) || '', pub: (d && d.pub) || '', parent: (d && d.parent) || '', version: (d && d.version) || '', seen: (d && d.seen) || 0, online: String(id).includes('@') || !!(d && d.online !== false), site: String(id).split('@')[1] || '', mine: !!(d && d.mine), guestOk: !d || d.guestOk !== false, remark: b.remark || '', tag: b.tag || '', last: b.last || 0, pass: (t.passes || []).includes(id), admin: !!(d && d.admin), wp: (d && d.wp) || 0, wol: !!(d && d.wol) }; };
   const sortFn = (a, b) => b.online - a.online || (a.remark || a.name).localeCompare(b.remark || b.name);
   const mine = t.devices.filter((d) => d.mine).map((d) => info(d.id)).sort((a, b) => (b.id === self) - (a.id === self) || sortFn(a, b));
   const others = Object.keys(book).filter((id) => !(byId.get(id) || {}).mine).map(info);
@@ -60,6 +60,7 @@ export async function openRemote(d, mode, view, files) {
   return true;
 }
 export async function openFiles(d) {
+  if (d.site) return toast('别家站点上的设备暂时只支持远程控制');
   if (!newEnough(d.version)) return toast('对方的版本太旧（' + (d.version || '未知') + '），升级到 0.12.15 以上才能传文件');
   const go = () => invoke('open_files', { device: d.id, name: d.remark || d.name });
   if (!d.pass) return askPass(d, () => go().catch(toast));

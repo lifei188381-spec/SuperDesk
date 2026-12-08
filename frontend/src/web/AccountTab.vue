@@ -35,6 +35,23 @@ function askLogout() {
 // ---------- 外观 ----------
 const THEMES = [['dark', 'moon', '深色', '默认。和远控画面的深色界面一致'], ['light', 'sun', '浅色', '明亮环境下更清楚'], ['system', 'auto', '跟随系统', '跟着系统的深浅色自动切换']];
 
+// ---------- 自己的打洞 / 中继服务器：只存在这个浏览器里，远控时接在服务器给的后面用 ----------
+const iceGet = () => { try { return (localStorage.getItem('sd_ice') || '').replace(/;/g, '\n'); } catch (e) { return ''; } };
+const iceText = ref(iceGet()), iceMsg = ref(''), iceOk = ref(false);
+function iceSave() {
+  const out = [];
+  iceOk.value = false;
+  for (const line of iceText.value.split(/[;\n]/).map((l) => l.trim()).filter(Boolean)) {
+    const p = line.split(/\s+/), turn = /^turns?:/i.test(p[0]);
+    if (!/^(stun|turn)s?:[A-Za-z0-9.\-:\[\]]+(\?transport=(udp|tcp))?$/i.test(p[0])) { iceMsg.value = `“${line}”：地址写法不对，例如 stun:example.com:3478`; return; }
+    if (turn ? p.length !== 3 : p.length !== 1) { iceMsg.value = `“${line}”：${turn ? 'turn 地址后面要跟用户名和口令，用空格隔开' : 'stun 地址后面不用写别的'}`; return; }
+    if (!out.includes(p.join(' '))) out.push(p.join(' '));
+  }
+  if (out.length > 8) { iceMsg.value = '最多加 8 条'; return; }
+  try { if (out.length) localStorage.setItem('sd_ice', out.join(';')); else localStorage.removeItem('sd_ice'); } catch (e) { iceMsg.value = '浏览器不让保存这个设置'; return; }
+  iceText.value = out.join('\n'); iceOk.value = true; iceMsg.value = out.length ? '已保存，下一次连接时生效' : '已清空';
+}
+
 // ---------- 诊断数据 ----------
 const lsHas = () => { try { return localStorage.getItem('sd_tele_off') === '1'; } catch (e) { return false; } };
 const teleOn = ref(!lsHas());
@@ -122,6 +139,16 @@ const v = (k) => (ver.value && ver.value[k]) || '';
           <span class="th-pre" :class="'p-' + t[0]"><i></i><i></i></span>
           <span class="th-t"><b><svg-icon :name="t[1]" :size="15" />{{ t[2] }}</b><span>{{ t[3] }}</span></span>
         </button>
+      </div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-h"><svg-icon name="link" :size="18" /><h2>自己的打洞 / 中继服务器</h2></div>
+      <p class="lead">不填就只用这台服务器给的。填了的话，这个浏览器远控时会在服务器给的之外再用这些（标准的 STUN / TURN 服务器，比如自己架的 coturn）。只存在这个浏览器里，不上传。</p>
+      <n-input v-model:value="iceText" type="textarea" :autosize="{ minRows: 2, maxRows: 6 }" placeholder="一行一条，例如：&#10;stun:stun.example.com:3478&#10;turn:turn.example.com:3478 用户名 口令" :input-props="{ spellcheck: false }" />
+      <div class="sub-row" style="margin-top:12px">
+        <n-button @click="iceSave">保存</n-button>
+        <span class="err" :class="{ 'ok-msg': iceOk }" role="status" style="margin:0;min-height:0;flex:1 1 200px">{{ iceMsg }}</span>
       </div>
     </section>
 

@@ -43,8 +43,290 @@ async fn reachable(server: &str) -> bool {
     probe(server).await.is_some()
 }
 
+/// 本机能不能编真彩 4:4:4：上线时就告诉服务器，控制端在连接前就知道（不支持的直接不请求、开关置灰），
+/// 不用每次连上试一下再关。查询本身出错（不是“不支持”）时不报，控制端照旧连上后再看
+fn c444_value() -> &'static Value {
+    static C444: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
+    C444.get_or_init(|| match crate::video::c444_caps() {
+        Ok((h264, h265)) => json!({ "h264": h264, "h265": h265 }),
+        Err(e) if e.starts_with("查询") => Value::Null,
+        Err(e) => json!({ "h264": false, "h265": false, "why": e }),
+    })
+}
+
+// ================= 另外挂靠的服务方 =================
+// 一台设备可以同时在几家服务方注册（协议第 7 节）：哪家的用户来连，都由本机核对验证码 / 固定密码后放行。
+// 主服务器（配置里的 server）之外的这些只做“被找到、被连接”：不借桥、不当桥、不组网、不上报诊断、不听升级通知
+
+/// 配置里的 `servers_extra` 整理成规范写法：多条用分号隔开，每条 `ws://主机:端口 接入密钥`
+/// （`wss://` 也行；写成 http(s):// 的自动换成 ws(s)://）。输入里可以用换行或分号分条。写法不对返回原因
+pub fn normalize_servers_extra(text: &str) -> std::result::Result<String, String> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for line in text.split(|c| c == '\n' || c == ';').map(str::trim).filter(|l| !l.is_empty()) {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() != 2 {
+            return Err(format!("“{line}”：写成“服务器地址 接入密钥”，中间用空格隔开"));
+        }
+        let url = parts[0].trim_end_matches('/');
+        let url = if let Some(r) = url.strip_prefix("https://") {
+            format!("wss://{r}")
+        } else if let Some(r) = url.strip_prefix("http://") {
+            format!("ws://{r}")
+        } else {
+            url.to_string()
+        };
+        let host = url.strip_prefix("wss://").or_else(|| url.strip_prefix("ws://")).ok_or_else(|| format!("“{line}”：地址要以 ws:// 或 wss:// 开头，例如 ws://example.com:8765"))?;
+        let ok_host = !host.is_empty() && host.len() <= 255 && host.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '[' | ']'));
+        if !ok_host {
+            return Err(format!("“{line}”：地址写法不对，例如 ws://example.com:8765"));
+        }
+        if parts[1].len() > 200 || parts[1].contains('"') {
+            return Err(format!("“{line}”：接入密钥写法不对"));
+        }
+        if !out.iter().any(|x| x.0 == url) {
+            out.push((url, parts[1].to_string()));
+        }
+        if out.len() > 4 {
+            return Err("最多加 4 家".into());
+        }
+    }
+    Ok(out.iter().map(|(u, k)| format!("{u} {k}")).collect::<Vec<_>>().join(";"))
+}
+
+/// 规范写法的 `servers_extra` → (地址, 接入密钥)
+pub fn parse_servers_extra(norm: &str) -> Vec<(String, String)> {
+    norm.split(';').filter_map(|l| l.trim().split_once(' ')).map(|(u, k)| (u.to_string(), k.trim().to_string())).collect()
+}
+
+/// 读服务方的声明（`/.well-known/superdesk`，协议第 7 节），取它的信令地址。读不到、没写就返回空，调用方按 `<地址>/ws` 连
+async fn discover_ws(server: &str) -> Option<String> {
+    let url = format!("{}/.well-known/superdesk", crate::update::http_base(server));
+    let body = tokio::task::spawn_blocking(move || {
+        let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(5)).build();
+        agent.get(&url).call().ok()?.into_string().ok()
+    })
+    .await
+    .ok()??;
+    let v: Value = serde_json::from_str(&body).ok()?;
+    let ws = v["rendezvous"]["ws"].as_str()?.trim_end_matches('/').to_string();
+    (ws.starts_with("ws://") || ws.starts_with("wss://")).then_some(ws)
+}
+
+/// 读一家站点的声明，给控制端“设备码@站点”用（协议第 7 节、8.3 第 4 步）。阻塞调用。
+/// addr：`host[:port]`，或者带 http(s):// 的完整地址；不带协议时先试 https、再试 http（内网自建的常常没有证书）。
+/// 返回 (网页地址, 信令地址, 开不开放免登录)
+pub fn site_info(addr: &str) -> Result<(String, String, bool), String> {
+    let addr = addr.trim().trim_end_matches('/');
+    let host = addr.split_once("://").map(|x| x.1).unwrap_or(addr);
+    if host.is_empty() || host.len() > 200 || !host.bytes().all(|b| b.is_ascii_alphanumeric() || b".-:[]".contains(&b)) {
+        return Err("站点地址不对，写成 域名 或 域名:端口".into());
+    }
+    let bases: Vec<String> = if addr.starts_with("http://") || addr.starts_with("https://") { vec![addr.to_string()] } else { vec![format!("https://{host}"), format!("http://{host}")] };
+    let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(5)).build();
+    for base in bases {
+        let Some(body) = agent.get(&format!("{base}/.well-known/superdesk")).call().ok().and_then(|r| r.into_string().ok()) else { continue };
+        let Ok(v) = serde_json::from_str::<Value>(&body) else { continue };
+        if !v["rendezvous"].is_object() {
+            continue;
+        }
+        let ws = v["rendezvous"]["ws"].as_str().unwrap_or_default().trim_end_matches('/').to_string();
+        let ws = if ws.starts_with("ws://") || ws.starts_with("wss://") { ws } else { format!("{}/ws", base.replacen("http", "ws", 1)) };
+        return Ok((base, ws, v["rendezvous"]["guest"] == true));
+    }
+    Err(format!("读不到 {host} 的服务声明：地址不对，或者那不是 SuperDesk 协议的站点"))
+}
+
+/// 本机在另外挂靠的各家那里用的设备码（协议 7.2）：默认和主服务方的一样，只有在那一家被别的设备占了才单独换一个，
+/// 记在配置文件旁边的 extra-ids.json 里。主服务方上的设备码不受影响
+fn extra_ids() -> HashMap<String, String> {
+    std::fs::read(crate::config::path().with_file_name("extra-ids.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+
+fn extra_id(cfg: &Config, server: &str) -> String {
+    extra_ids().remove(server).filter(|i| i.len() == 9 && i.bytes().all(|b| b.is_ascii_digit())).unwrap_or_else(|| cfg.id.clone())
+}
+
+/// 在这一家换一个新设备码，返回新码
+fn extra_id_renew(server: &str) -> String {
+    let id = rand::random_range(100_000_000u32..1_000_000_000u32).to_string();
+    let mut m = extra_ids();
+    m.insert(server.to_string(), id.clone());
+    if let Err(e) = std::fs::write(crate::config::path().with_file_name("extra-ids.json"), serde_json::to_vec_pretty(&m).unwrap_or_default()) {
+        log::warn!("记不下在 {server} 的设备码：{e}");
+    }
+    id
+}
+
+/// 每 5 秒对一下配置：多出来的服务方起一条连接，去掉的断开。在设置里改了不用重启
+async fn extras(cfg: Config) {
+    let mut tasks: HashMap<(String, String), tokio::task::JoinHandle<()>> = HashMap::new();
+    loop {
+        let fresh = crate::config::read();
+        let main = fresh.server.trim_end_matches('/').to_string();
+        let want: Vec<(String, String)> = parse_servers_extra(&fresh.servers_extra).into_iter().filter(|(s, _)| *s != main).collect();
+        tasks.retain(|k, t| {
+            let keep = want.contains(k);
+            if !keep {
+                log::info!("不再挂靠 {}", k.0);
+                t.abort();
+            }
+            keep
+        });
+        crate::status::keep_extra(&want.iter().map(|w| w.0.clone()).collect::<Vec<_>>());
+        for k in want {
+            if !tasks.contains_key(&k) {
+                tasks.insert(k.clone(), tokio::spawn(run_extra(cfg.clone(), k.0, k.1)));
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    }
+}
+
+async fn run_extra(cfg: Config, server: String, key: String) {
+    let mut backoff = Duration::from_secs(2);
+    loop {
+        if crate::status::control_off() {
+            crate::status::set_extra(&server, "disabled", "被控已关闭", 0);
+            while crate::status::control_off() {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            backoff = Duration::from_secs(2);
+        }
+        crate::status::set_extra(&server, "connecting", "正在连接…", 0);
+        match extra_once(&cfg, &server, &key).await {
+            Ok(()) => {
+                backoff = Duration::from_secs(2);
+                crate::status::set_extra(&server, "connecting", "连接已断开，正在重连…", 0);
+            }
+            Err(e) => {
+                log::warn!("挂靠的服务方 {server} 连接结束：{e:#}");
+                crate::status::set_extra(&server, "offline", &format!("{e:#}"), 0);
+            }
+        }
+        tokio::time::sleep(backoff).await;
+        backoff = (backoff * 2).min(Duration::from_secs(60));
+    }
+}
+
+/// 任务被取消（服务方从配置里去掉了）时把写出任务一起停掉
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+async fn extra_once(cfg: &Config, server: &str, key: &str) -> Result<()> {
+    // 这一家用的设备码可能和主服务方的不一样：下面注册、核对密码、握手都按这一家的码来
+    let mut own = cfg.clone();
+    own.id = extra_id(cfg, server);
+    let cfg = &own;
+    crate::status::set_extra_id(server, &cfg.id);
+    let default_url = format!("{server}/ws");
+    let found = discover_ws(server).await.filter(|u| *u != default_url);
+    let ws = match &found {
+        Some(u) => match tokio::time::timeout(Duration::from_secs(10), tokio_tungstenite::connect_async(u)).await {
+            Ok(Ok(x)) => x.0,
+            // 声明里的地址连不上（比如反向代理后面报错了协议）：退回约定的地址
+            _ => tokio::time::timeout(Duration::from_secs(10), tokio_tungstenite::connect_async(&default_url)).await??.0,
+        },
+        None => tokio::time::timeout(Duration::from_secs(10), tokio_tungstenite::connect_async(&default_url)).await??.0,
+    };
+    let (mut sink, mut stream) = ws.split();
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
+    let _writer = AbortOnDrop(tokio::spawn(async move {
+        while let Some(s) = out_rx.recv().await {
+            if sink.send(Message::Text(s.into())).await.is_err() {
+                break;
+            }
+        }
+    }));
+    let platform = if cfg!(target_os = "macos") { "darwin" } else if cfg!(windows) { "win32" } else { "linux" };
+    out_tx.send(
+        json!({ "type": "host", "key": key, "id": cfg.id, "secret": cfg.secret, "name": cfg.name, "platform": platform, "version": crate::update::VERSION,
+                "via": "", "lans": [], "os": crate::status::os_version(), "arch": std::env::consts::ARCH, "caps": ["gpake1", "norelay"], "c444": c444_value(), "net": false,
+                "ident": crate::identity::register_proof(&cfg.sk, &cfg.id) })
+            .to_string(),
+    )?;
+    let mut ice: Vec<RTCIceServer> = Vec::new();
+    let mut sessions: HashMap<String, mpsc::UnboundedSender<Value>> = HashMap::new();
+    let mut tunnel_sids: std::collections::HashSet<String> = Default::default();
+    let mut online = false;
+    let mut tick = tokio::time::interval(Duration::from_secs(1));
+    let mut last_rx = std::time::Instant::now();
+    loop {
+        let next = tokio::select! {
+            _ = tick.tick() => {
+                if crate::status::control_off() {
+                    return Ok(());
+                }
+                if last_rx.elapsed() > Duration::from_secs(100) {
+                    return Err(anyhow!("100 秒没有收到服务器的任何消息，连接已失效"));
+                }
+                sessions.retain(|_, tx| !tx.is_closed());
+                tunnel_sids.retain(|s| sessions.contains_key(s));
+                if online {
+                    crate::status::set_extra(server, "online", "", sessions.len() - tunnel_sids.len());
+                }
+                continue;
+            }
+            m = stream.next() => m,
+        };
+        let msg = match next {
+            Some(Ok(m)) => m,
+            Some(Err(e)) => return Err(anyhow!(e)),
+            None => return Err(anyhow!("服务器关闭了连接")),
+        };
+        last_rx = std::time::Instant::now();
+        let Message::Text(text) = msg else { continue };
+        let Ok(m) = serde_json::from_str::<Value>(&text) else { continue };
+        match m["type"].as_str() {
+            Some("ok") | Some("ice") => {
+                ice = parse_ice(&m["ice"]);
+                if m["type"] == "ok" {
+                    online = true;
+                    log::info!("已在 {server} 上线，ICE 服务器 {} 个", ice.len());
+                }
+            }
+            Some("denied") => {
+                // 设备码在这一家被别的设备占了：只在这一家换一个（主服务方上的不动），马上重连
+                if m["reason"] == "id-taken" {
+                    let id = extra_id_renew(server);
+                    log::warn!("设备码 {} 在 {server} 上已被别的设备占用，在这一家改用 {id}", cfg.id);
+                    return Ok(());
+                }
+                return Err(anyhow!("服务器拒绝接入：{}", m["message"].as_str().unwrap_or("接入密钥错误")));
+            }
+            Some("pair") => {
+                let reply = if m["data"]["k"] == "guest" {
+                    crate::access::pake(cfg, m["who"].as_str().unwrap_or_default(), m["acct"] == true, &m["data"])
+                } else {
+                    json!({ "v": 1, "sid": m["data"]["sid"], "err": "短码配对已经停用，请用这台设备的验证码或固定密码连接" })
+                };
+                let _ = out_tx.send(json!({ "type": "pair", "to": m["from"], "data": reply }).to_string());
+            }
+            Some("session") => start_session(cfg, &m, &ice, &out_tx, &mut sessions, &mut tunnel_sids),
+            Some("tunnel-relay") => {
+                let _ = out_tx.send(json!({ "type": "tunnel-relay-deny", "rid": m["rid"], "message": "对方的端口隧道只走点对点" }).to_string());
+            }
+            Some("signal") => {
+                if let Some(tx) = m["sid"].as_str().and_then(|s| sessions.get(s)) {
+                    let _ = tx.send(m["data"].clone());
+                }
+            }
+            Some("end") => {
+                if let Some(sid) = m["sid"].as_str() {
+                    sessions.remove(sid);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 /// 断线后按 1s、2s、4s… 最长 15s 退避重连，永不退出
 pub async fn run(mut cfg: Config) {
+    tokio::spawn(extras(cfg.clone()));
     let mut backoff = Duration::from_secs(1);
     loop {
         // 被控被关掉了：不连服务器，谁也连不进来；每秒看一眼开关有没有打开
@@ -98,7 +380,65 @@ fn relabel_bridge_candidate(s: String) -> String {
     }
 }
 
+/// 用户自己加的打洞 / 中继服务器（配置里的 `ice_extra`）整理成规范写法：多条用分号隔开，每条
+/// `stun:主机:端口` 或 `turn:主机:端口 用户名 口令`（`turns:`、带 `?transport=tcp` 也行）。
+/// 输入里可以用换行或分号分条。写法不对返回原因（给界面显示）
+pub fn normalize_ice_extra(text: &str) -> std::result::Result<String, String> {
+    let mut out = Vec::new();
+    for line in text.split(|c| c == '\n' || c == ';').map(str::trim).filter(|l| !l.is_empty()) {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        let url = parts[0];
+        let (scheme, rest) = url.split_once(':').ok_or_else(|| format!("“{line}”：要以 stun: 或 turn: 开头"))?;
+        let scheme = scheme.to_ascii_lowercase();
+        let host = rest.split('?').next().unwrap_or_default();
+        let ok_host = !host.is_empty() && host.len() <= 255 && host.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '[' | ']'));
+        let ok_query = rest.split_once('?').map(|(_, q)| matches!(q, "transport=udp" | "transport=tcp")).unwrap_or(true);
+        if !ok_host || !ok_query || url.len() > 300 {
+            return Err(format!("“{line}”：地址写法不对，例如 stun:example.com:3478"));
+        }
+        match (scheme.as_str(), parts.len()) {
+            ("stun" | "stuns", 1) => out.push(format!("{scheme}:{rest}")),
+            ("stun" | "stuns", _) => return Err(format!("“{line}”：stun 地址后面不用写别的")),
+            ("turn" | "turns", 3) if parts[1].len() <= 200 && parts[2].len() <= 200 => out.push(format!("{scheme}:{rest} {} {}", parts[1], parts[2])),
+            ("turn" | "turns", _) => return Err(format!("“{line}”：turn 地址后面要跟用户名和口令，用空格隔开")),
+            _ => return Err(format!("“{line}”：要以 stun: 或 turn: 开头")),
+        }
+        if out.len() > 8 {
+            return Err("最多加 8 条".into());
+        }
+    }
+    out.dedup();
+    Ok(out.join(";"))
+}
+
+/// 规范写法的 `ice_extra`（normalize_ice_extra 的结果）→ 一条条服务器
+pub fn parse_ice_extra(norm: &str) -> Vec<RTCIceServer> {
+    norm.split(';')
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| {
+            let mut p = l.split_whitespace();
+            RTCIceServer {
+                urls: vec![p.next().unwrap_or_default().to_string()],
+                username: p.next().unwrap_or_default().into(),
+                credential: p.next().unwrap_or_default().into(),
+                ..Default::default()
+            }
+        })
+        .collect()
+}
+
+/// 会合服务下发的打洞 / 中继服务器，后面接上用户自己在本机加的（协议第 5 节：传输管道可以自己配、可以换）
 pub fn parse_ice(v: &Value) -> Vec<RTCIceServer> {
+    let mut list = parse_ice_served(v);
+    for s in parse_ice_extra(&crate::config::read().ice_extra) {
+        if !list.iter().any(|x| x.urls == s.urls) {
+            list.push(s);
+        }
+    }
+    list
+}
+
+fn parse_ice_served(v: &Value) -> Vec<RTCIceServer> {
     v.as_array()
         .map(|arr| {
             arr.iter()
@@ -118,6 +458,66 @@ pub fn parse_ice(v: &Value) -> Vec<RTCIceServer> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// 服务器转来一次新会话：先过“核对过密码没有”这一关，再按种类交给隧道或远控会话。主服务器和另外注册的服务器共用
+fn start_session(cfg: &Config, m: &Value, ice: &[RTCIceServer], out_tx: &mpsc::UnboundedSender<String>, sessions: &mut HashMap<String, mpsc::UnboundedSender<Value>>, tunnel_sids: &mut std::collections::HashSet<String>) {
+        let sid = m["sid"].as_str().unwrap_or_default().to_string();
+        // 谁来都要先和本机核对过验证码 / 固定密码（gp，不经服务器，access::pake），回 answer 时凭身份签名兑通行票
+        // （identity::check_answer）。guest = 服务器说来的人不是这台设备自己账号的：据此挡外人（“仅同账号”）、弹同意
+        let gp = m["gp"] == true;
+        {
+            let pass_ok = if !gp {
+                Err("这台设备要求先输验证码或固定密码，本控制端版本太旧。请升级后再试".to_string())
+            } else {
+                crate::access::gate(cfg, m["guest"] != true)
+            };
+            if let Err(why) = pass_ok {
+                log::warn!("拒绝会话 {sid}（{}）：{why}", m["from"].as_str().unwrap_or("未知"));
+                let _ = out_tx.send(json!({ "type": "signal", "sid": sid, "data": { "denied": why } }).to_string());
+                let _ = out_tx.send(json!({ "type": "end", "sid": sid }).to_string());
+                return;
+            }
+        }
+        let (tx, rx) = mpsc::unbounded_channel();
+        sessions.insert(sid.clone(), tx);
+        if m["opts"]["tunnel"] == true {
+            tunnel_sids.insert(sid.clone());
+            log::info!("新隧道会话 {sid}");
+            let from = m["from"].as_str().unwrap_or("未知").to_string();
+            let guest = m["guest"] == true;
+            let (cfg2, ice2, out2) = (cfg.clone(), ice.to_vec(), out_tx.clone());
+            // 先过授权这一关（可能要弹窗等人点），通过了才真正建立通道
+            let task = tokio::spawn(async move {
+                let say = |v: Value| {
+                    let _ = out2.send(json!({ "type": "signal", "sid": sid, "data": v }).to_string());
+                };
+                if crate::consent::needs_prompt(&cfg2, guest) {
+                    say(json!({ "consent": "pending" }));
+                }
+                match crate::consent::check(&cfg2, &from, guest).await {
+                    crate::consent::Decision::Allow(until) => {
+                        say(json!({ "consent": "granted", "until": until }));
+                        crate::tunnel::host_session(sid, from.clone(), ice2, out2.clone(), rx).await;
+                    }
+                    crate::consent::Decision::Deny(why) => {
+                        log::warn!("拒绝隧道会话 {sid}：{why}");
+                        say(json!({ "consent": "denied", "message": why }));
+                        let _ = out2.send(json!({ "type": "end", "sid": sid }).to_string());
+                    }
+                }
+            });
+            crate::consent::register(task.abort_handle());
+        } else {
+            log::info!("新会话 {sid}");
+            // 来访者是不是同账号、是谁：以服务器的说法为准，盖掉控制端自己可能带的同名字段（远程终端据此判断要不要弹同意）
+            // opts 不是对象（控制端乱填）时当成空的：不能因此漏掉下面这几个字段，把访客当成同账号
+            let mut opts = if m["opts"].is_object() { m["opts"].clone() } else { json!({}) };
+            opts["_guest"] = json!(m["guest"] == true);
+            opts["_gp"] = json!(gp);
+            opts["_from"] = m["from"].clone();
+            tokio::spawn(session::run(sid, opts, ice.to_vec(), out_tx.clone(), rx));
+        }
 }
 
 async fn connect_once(cfg: &mut Config, via: Option<crate::bridge::Found>) -> Result<()> {
@@ -171,12 +571,7 @@ async fn connect_once(cfg: &mut Config, via: Option<crate::bridge::Found>) -> Re
     log::info!("设备身份指纹 {}", crate::identity::fingerprint(&cfg.sk).unwrap_or_default());
     // 本机能不能编真彩 4:4:4：上线时就告诉服务器，控制端在连接前就知道（不支持的直接不请求、开关置灰），
     // 不用每次连上试一下再关。查询本身出错（不是“不支持”）时不报，控制端照旧连上后再看
-    static C444: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
-    let c444 = C444.get_or_init(|| match crate::video::c444_caps() {
-        Ok((h264, h265)) => json!({ "h264": h264, "h265": h265 }),
-        Err(e) if e.starts_with("查询") => Value::Null,
-        Err(e) => json!({ "h264": false, "h265": false, "why": e }),
-    });
+    let c444 = c444_value();
     out_tx.send(
         json!({ "type": "host", "key": cfg.key, "id": cfg.id, "secret": cfg.secret, "name": cfg.name, "platform": platform, "version": crate::update::VERSION,
                 "via": via.as_ref().map(|b| b.ip.to_string()).unwrap_or_default(), "lans": lans, "nics": crate::wol::nics_json(),
@@ -338,64 +733,7 @@ async fn connect_once(cfg: &mut Config, via: Option<crate::bridge::Found>) -> Re
                 };
                 let _ = out_tx.send(json!({ "type": "pair", "to": m["from"], "data": reply }).to_string());
             }
-            Some("session") => {
-                let sid = m["sid"].as_str().unwrap_or_default().to_string();
-                // 谁来都要先和本机核对过验证码 / 固定密码（gp，不经服务器，access::pake），回 answer 时凭身份签名兑通行票
-                // （identity::check_answer）。guest = 服务器说来的人不是这台设备自己账号的：据此挡外人（“仅同账号”）、弹同意
-                let gp = m["gp"] == true;
-                {
-                    let pass_ok = if !gp {
-                        Err("这台设备要求先输验证码或固定密码，本控制端版本太旧。请升级后再试".to_string())
-                    } else {
-                        crate::access::gate(cfg, m["guest"] != true)
-                    };
-                    if let Err(why) = pass_ok {
-                        log::warn!("拒绝会话 {sid}（{}）：{why}", m["from"].as_str().unwrap_or("未知"));
-                        let _ = out_tx.send(json!({ "type": "signal", "sid": sid, "data": { "denied": why } }).to_string());
-                        let _ = out_tx.send(json!({ "type": "end", "sid": sid }).to_string());
-                        continue;
-                    }
-                }
-                let (tx, rx) = mpsc::unbounded_channel();
-                sessions.insert(sid.clone(), tx);
-                if m["opts"]["tunnel"] == true {
-                    tunnel_sids.insert(sid.clone());
-                    log::info!("新隧道会话 {sid}");
-                    let from = m["from"].as_str().unwrap_or("未知").to_string();
-                    let guest = m["guest"] == true;
-                    let (cfg2, ice2, out2) = (cfg.clone(), ice.clone(), out_tx.clone());
-                    // 先过授权这一关（可能要弹窗等人点），通过了才真正建立通道
-                    let task = tokio::spawn(async move {
-                        let say = |v: Value| {
-                            let _ = out2.send(json!({ "type": "signal", "sid": sid, "data": v }).to_string());
-                        };
-                        if crate::consent::needs_prompt(&cfg2, guest) {
-                            say(json!({ "consent": "pending" }));
-                        }
-                        match crate::consent::check(&cfg2, &from, guest).await {
-                            crate::consent::Decision::Allow(until) => {
-                                say(json!({ "consent": "granted", "until": until }));
-                                crate::tunnel::host_session(sid, from.clone(), ice2, out2.clone(), rx).await;
-                            }
-                            crate::consent::Decision::Deny(why) => {
-                                log::warn!("拒绝隧道会话 {sid}：{why}");
-                                say(json!({ "consent": "denied", "message": why }));
-                                let _ = out2.send(json!({ "type": "end", "sid": sid }).to_string());
-                            }
-                        }
-                    });
-                    crate::consent::register(task.abort_handle());
-                } else {
-                    log::info!("新会话 {sid}");
-                    // 来访者是不是同账号、是谁：以服务器的说法为准，盖掉控制端自己可能带的同名字段（远程终端据此判断要不要弹同意）
-                    // opts 不是对象（控制端乱填）时当成空的：不能因此漏掉下面这几个字段，把访客当成同账号
-                    let mut opts = if m["opts"].is_object() { m["opts"].clone() } else { json!({}) };
-                    opts["_guest"] = json!(m["guest"] == true);
-                    opts["_gp"] = json!(gp);
-                    opts["_from"] = m["from"].clone();
-                    tokio::spawn(session::run(sid, opts, ice.clone(), out_tx.clone(), rx));
-                }
-            }
+            Some("session") => start_session(cfg, &m, &ice, &out_tx, &mut sessions, &mut tunnel_sids),
             Some("tunnel-relay") => {
                 // 这条路上的数据经服务器转发、没有端到端加密，也不带控制端身份、核对不了密码：一律不接受，端口隧道只走点对点
                 log::warn!("拒绝隧道中继（{}）：端口隧道只走点对点", m["from"].as_str().unwrap_or("未知"));
@@ -476,4 +814,50 @@ async fn connect_once(cfg: &mut Config, via: Option<crate::bridge::Found>) -> Re
         log::info!("与服务器断开");
     }
     result
+}
+
+#[cfg(test)]
+mod ice_extra_tests {
+    use super::*;
+
+    #[test]
+    fn normalize() {
+        assert_eq!(normalize_ice_extra("").unwrap(), "");
+        assert_eq!(normalize_ice_extra(" STUN:a.example.com:3478 \n\nturn:1.2.3.4:3478?transport=tcp  bob   s3cret ").unwrap(), "stun:a.example.com:3478;turn:1.2.3.4:3478?transport=tcp bob s3cret");
+        assert_eq!(normalize_ice_extra("stun:a:1;stun:a:1").unwrap(), "stun:a:1");
+        assert!(normalize_ice_extra("http://a").is_err());
+        assert!(normalize_ice_extra("turn:a:3478").is_err(), "turn 必须带用户名和口令");
+        assert!(normalize_ice_extra("stun:a:3478 x").is_err());
+        assert!(normalize_ice_extra("stun:a b:3478").is_err());
+        assert!(normalize_ice_extra("turn:a:3478?x=1 u p").is_err());
+        assert!(normalize_ice_extra(&"stun:a:1\n".repeat(1).repeat(1)).is_ok());
+        let many: String = (0..9).map(|i| format!("stun:h{i}:1\n")).collect();
+        assert!(normalize_ice_extra(&many).is_err());
+    }
+
+    #[test]
+    fn parse() {
+        let v = parse_ice_extra("stun:a:1;turn:b:2 u p");
+        assert_eq!(v.len(), 2);
+        assert_eq!((v[0].urls[0].as_str(), v[0].username.as_str()), ("stun:a:1", ""));
+        assert_eq!((v[1].urls[0].as_str(), v[1].username.as_str(), v[1].credential.as_str()), ("turn:b:2", "u", "p"));
+    }
+}
+
+#[cfg(test)]
+mod servers_extra_tests {
+    use super::*;
+
+    #[test]
+    fn normalize() {
+        assert_eq!(normalize_servers_extra("").unwrap(), "");
+        assert_eq!(normalize_servers_extra(" https://a.example.com/  k1 \nws://b:8765 k2;ws://b:8765 k3").unwrap(), "wss://a.example.com k1;ws://b:8765 k2");
+        assert!(normalize_servers_extra("ws://a:1").is_err(), "要带接入密钥");
+        assert!(normalize_servers_extra("ftp://a k").is_err());
+        assert!(normalize_servers_extra("ws://a/b k").is_err());
+        let many: String = (0..5).map(|i| format!("ws://h{i}:1 k\n")).collect();
+        assert!(normalize_servers_extra(&many).is_err());
+        assert_eq!(parse_servers_extra("wss://a.example.com k1;ws://b:8765 k2"), vec![("wss://a.example.com".to_string(), "k1".to_string()), ("ws://b:8765".to_string(), "k2".to_string())]);
+        assert!(parse_servers_extra("").is_empty());
+    }
 }

@@ -57,16 +57,29 @@ const vcBusy = ref(false);
 function refreshCode() { vcBusy.value = true; invoke('refresh_code').then(() => setTimeout(() => { vcBusy.value = false; refresh(); }, 1500)).catch((e) => { vcBusy.value = false; toast(e); }); }
 
 // ---------- 输入设备码连接 ----------
+const anon = computed(() => !!(st.t && st.t.anon));
 const ccId = ref(''), ccPass = ref(''), ccMsg = ref(''), ccBusy = ref(''), ccRemember = ref(true);
-const onId = (v) => { ccId.value = digits(v).slice(0, 9).replace(/(\d{3})(?=\d)/g, '$1 '); };
+// 设备码后面可以跟 @站点（连别家站点上的设备，协议 8.3 第 4 步）：数字部分照旧三位一组，@ 后面原样留着
+const siteOf = (v) => { const i = String(v).indexOf('@'); return i < 0 ? null : String(v).slice(i + 1).replace(/[^\w.\-:[\]]/g, '').slice(0, 80); };
+const onId = (v) => { const s = siteOf(v), i = String(v).indexOf('@'); ccId.value = digits(i < 0 ? v : String(v).slice(0, i)).slice(0, 9).replace(/(\d{3})(?=\d)/g, '$1 ') + (s === null ? '' : '@' + s); };
 async function connectByCode(which, mode, view, files) {
   ccBusy.value = which; ccMsg.value = '';
   try {
-    const id = digits(ccId.value), pass = ccPass.value.trim();
+    const site = siteOf(ccId.value) || '';
+    const id = digits(ccId.value.split('@')[0]), pass = ccPass.value.trim();
     if (id.length !== 9) throw '设备码是 9 位数字';
+    if (site) {
+      // 别家站点：不用登录主服务方、不查名字；密码交给远控窗口去和对方核对（不对会在窗口里重新问），记住的密码按“设备码@站点”存
+      const key = id + '@' + site;
+      if (files) throw '别家站点上的设备暂时只支持远程控制';
+      if (!pass && !(st.t && (st.t.passes || []).includes(key))) throw '请输入对方的验证码或固定密码';
+      await invoke('open_remote', { device: key, name: '', mode, view, files, pass: pass || null, remember: ccRemember.value });
+      ccPass.value = ''; ccBusy.value = ''; refreshTunnels(); return;
+    }
     if (id === selfId.value) throw '这是本机的设备码';
-    if (!loggedIn.value) { st.loginOpen = true; throw '请先登录（或用邀请码注册一个账号）'; }
-    const d = await call({ type: 'device-peek', device: id });
+    // 没登录：服务器开放了免登录入口（st.t.anon）也能连，只是查不到对方的名字、用不了中继
+    if (!loggedIn.value && !anon.value) { st.loginOpen = true; throw '请先登录（或用邀请码注册一个账号）'; }
+    const d = loggedIn.value ? await call({ type: 'device-peek', device: id }) : { name: id, mine: false };
     const saved = st.t && (st.t.passes || []).includes(id);
     // 谁的设备都要验证码 / 固定密码：这次填了就先和对方核对（对了并且勾了“记住密码”才记在本机），没填就用记住的
     if (!pass && !saved) throw '请输入对方的验证码或固定密码';
@@ -158,7 +171,7 @@ const openNet = (e) => { e.stopPropagation(); st.net.pinned = true; };
     <n-card class="conn">
       <h1 class="ct">远程控制另一台设备</h1>
       <div class="ccbox">
-        <label class="fld big"><span>设备码</span><input :value="ccId" placeholder="000 000 000" inputmode="numeric" maxlength="13" spellcheck="false" autocomplete="off" @input="onId($event.target.value)" @keydown.enter="connectByCode('go', 'office', false, false)"></label>
+        <label class="fld big"><span>设备码</span><input :value="ccId" placeholder="000 000 000" maxlength="96" :style="ccId.includes('@') ? 'font-size:15px;letter-spacing:0' : ''" spellcheck="false" autocomplete="off" @input="onId($event.target.value)" @keydown.enter="connectByCode('go', 'office', false, false)"></label>
         <label class="fld"><span>验证码 / 固定密码</span><input v-model="ccPass" type="password" placeholder="记住过的可以不填" autocomplete="off" spellcheck="false" @keydown.enter="connectByCode('go', 'office', false, false)"></label>
         <n-button type="primary" class="go" :loading="ccBusy === 'go'" :disabled="!!ccBusy" @click="connectByCode('go', 'office', false, false)">远程控制</n-button>
       </div>
@@ -166,6 +179,8 @@ const openNet = (e) => { e.stopPropagation(); st.net.pinned = true; };
         <n-button text :disabled="!!ccBusy" @click="connectByCode('view', 'office', true, false)">仅观看</n-button>
         <n-button text :disabled="!!ccBusy" @click="connectByCode('files', 'office', false, true)">传输文件</n-button>
         <span class="err grow" style="text-align:right;margin:0">{{ ccMsg }}</span>
+      </div>
+      <div class="ccsub" style="opacity:.7">连别家站点上的设备：设备码后面加 @站点，例如 123 456 789@desk.example.com（那一家不开放免登录的话，先到“用户与服务中心”页登录那一家）
       </div>
     </n-card>
 
@@ -194,7 +209,7 @@ const openNet = (e) => { e.stopPropagation(); st.net.pinned = true; };
       <div class="muted">点“去授权”会打开系统设置的对应页面，把 SuperDesk 的开关打开即可；录屏权限打开后需要重启一次被控端。</div>
     </n-card>
 
-    <div v-if="st.t && !loggedIn" class="muted">登录后可以看到自己账号下的设备、给设备加备注和分组、使用端口隧道。<n-button text type="primary" size="small" @click="st.loginOpen = true">现在登录</n-button></div>
+    <div v-if="st.t && !loggedIn" class="muted"><template v-if="anon">不登录也可以凭设备码和对方的验证码 / 固定密码直接连接（两边网络打不通时需要中继，中继要登录）。</template>登录后可以看到自己账号下的设备、给设备加备注和分组、使用端口隧道。<n-button text type="primary" size="small" @click="st.loginOpen = true">现在登录</n-button></div>
   </section>
 </template>
 

@@ -41,11 +41,18 @@ const defaults = {
   // credTtl：发给控制端的凭证有效秒数（在线的会定期换新）；被控端的用 hostCredTtl（借桥上线的老版本不接收换新）。
   // extra：额外下发的中继地址，如 ["turn:relay.example.com:3478?transport=udp"]，那台中继要配同一个 secret；内置中继关掉时也照发
   turn: { enabled: true, port: 3478, minPort: 49160, maxPort: 49200, externalIp: '', extraStun: ['stun.chat.bilibili.com:3478', 'stun.hitv.com:3478'], v6Stun: ['stun.hitv.com:3478'], secret: '', credTtl: 86400, hostCredTtl: 30 * 86400, extra: [] },
+  // 免登录入口（docs/protocol.md 第 4.1 节）：guest 开了以后，没有账号的控制端也能凭 设备码 + 那台设备的验证码 / 固定密码 来连
+  // （只给找设备、转交握手和 STUN，不给中继、设备列表这些账号下的东西）。默认关：私有部署不对陌生人开放。
+  // publishKey：把被控端接入密钥写进 /.well-known/superdesk，别人的客户端填了地址就能把设备挂到这里来
+  open: { guest: false, publishKey: false },
   ssh: { allowHosts: [] }, // 为空表示不限制；否则只允许连接列表内主机
   // 飞行记录仪（三端自动上报的诊断数据，落在 <数据目录>/telemetry/）：保留天数、整个目录的大小上限。enabled:false 整个关掉
   telemetry: { enabled: true, days: 14, maxMB: 512 },
   // 组网（docs/protocol.md 第 9 节）：虚拟 IP 从这个网段里分，只认 /16 ～ /24
   net: { cidr: '10.126.0.0/16' },
+  // 反向代理（server/proxy.js）：把内网里别的网页服务挂到这个端口上，按域名或路径前缀分。例：
+  // [{ "host": "t3.example.com", "target": "http://192.168.3.105:3773" }]；默认只有管理员登录后能打开（"auth": "admin"）。改了几秒内生效，不用重启
+  proxy: [],
 };
 let config = defaults;
 if (fs.existsSync(CONFIG_FILE)) {
@@ -55,6 +62,7 @@ if (fs.existsSync(CONFIG_FILE)) {
     ...user,
     tls: { ...defaults.tls, ...user.tls },
     turn: { ...defaults.turn, ...user.turn },
+    open: { ...defaults.open, ...user.open },
     ssh: { ...defaults.ssh, ...user.ssh },
     telemetry: { ...defaults.telemetry, ...user.telemetry },
     net: { ...defaults.net, ...user.net },
@@ -306,6 +314,29 @@ const ownerNames = (id) => ((data.devices[id] || {}).owners || []).map((o) => (d
 
 const speedQuota = new Map(); // 来源地址 -> { bytes, at }：测速流量限额
 
+// ---------- 反向代理 ----------
+const createProxy = require('./proxy');
+let proxyRules = createProxy.parseRules(config.proxy, console.warn);
+const proxyBrief = () => proxyRules.map((r) => `${r.host || r.path} → ${r.target.origin}（${r.auth === 'none' ? '不拦' : r.auth === 'user' ? '登录可用' : '仅管理员'}）`).join('，');
+if (proxyRules.length) console.log('[反代]', proxyBrief());
+// config.json 里的 proxy 改了就重新读（只这一项；别的配置仍然要重启）
+fs.watchFile(CONFIG_FILE, { interval: 3000 }, () => {
+  try {
+    proxyRules = createProxy.parseRules(JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8')).proxy, console.warn);
+    console.log('[反代] 规则已更新：', proxyBrief() || '（没有）');
+  } catch (e) { console.warn('[反代] config.json 读不了，规则保持原样：', e.message); }
+}).unref();
+const proxy = createProxy({
+  rules: () => proxyRules,
+  checkToken, makeToken, locked, noteFail, ipOf, audit, tele,
+  clearFail: (ip) => fails.delete(ip),
+  login: (name, pw) => {
+    const u = userByName(name);
+    return u && !u.disabled && typeof pw === 'string' && pw.length <= 200 && safeEq(hashPw(pw, u.salt), u.hash) ? u : null;
+  },
+  hasTls: () => !!secureServer,
+});
+
 // ---------- HTTP ----------
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -400,6 +431,7 @@ function serve(req, res) {
 }
 
 async function handle(req, res) {
+  if (proxy.handleHttp(req, res)) return;
   // 有的代理会把地址里 # 后面的部分也转发过来（正常不该出现在请求里）：截掉
   const url = new URL(req.url.replace(/(#|%23).*$/i, ''), 'http://x');
   // 排障用：SUPERDESK_HTTP_LOG=1 时把每个请求打出来
@@ -1168,7 +1200,7 @@ function wellKnown(req) {
     v: 1,
     software: { name: 'superdesk', build: serverBuild },
     identity: { alg: 'ed25519', proto: 'sd1' },
-    rendezvous: { ws: `${origin.replace(/^http/, 'ws')}/ws`, guest: false },
+    rendezvous: { ws: `${origin.replace(/^http/, 'ws')}/ws`, guest: !!config.open.guest, ...(config.open.publishKey ? { hostKey: data.hostKey } : {}) },
     stun,
     turn: turn.length ? { urls: turn, credentials: `${origin}/api/turn-credential`, auth: 'bearer', format: 'turn-rest' } : null,
   };
@@ -1219,6 +1251,7 @@ try {
 } catch {}
 // 画面缩略图：每个账号每台设备留最近一张，只放在内存里（不落盘，服务器重启就没了）
 const thumbs = new Map(); // 账号:设备码 -> { data, at }
+const anonConnects = new Map(); // 来源地址 -> 免登录入口最近发起连接的时间点（限速用）
 const guestTries = new Map(); // 账号 -> 最近凭密码访问别人设备的时间点（限速用）
 const pairTries = new Map(); // 设备码 -> 最近几轮短码配对的时间点（限速用）
 
@@ -1780,6 +1813,18 @@ wssSignal.on('connection', (ws, req) => {
         ws.peerIp = ip;
         tx(ws, { type: 'ok', ice: iceServers(ip), relayInfo: relayInfo(), user: publicUser(authed), userdata: data.userdata[authed.id] || {} });
         tx(ws, { type: 'devices', list: deviceList(authed) });
+      } else if (m.type === 'anon' && config.open.guest) {
+        // 免登录的控制端（协议第 4.1 节）：只能找设备、和设备核对密码、转交握手。放不放行照旧由设备自己凭密码决定。
+        // 限流按来源地址算：同一个地址最多 8 条这样的连接
+        let n = 0;
+        for (const c of wssSignal.clients) if (c.anonIp === ip) n++;
+        if (n >= 8) { tx(ws, { type: 'denied', message: '这个地址的免登录连接太多了' }); return ws.close(); }
+        role = 'anon';
+        ws.anonIp = ip;
+        ws.peerIp = ip;
+        ws.user = { id: 'anon:' + ip, name: '未登录', role: 'anon' };
+        // 只给打洞用的 STUN，不给中继（中继要登录）
+        tx(ws, { type: 'ok', anon: true, ice: iceServers(ip).filter((x) => !x.username) });
       } else if (m.type === 'host' && safeEq(m.key || '', data.hostKey) && /^\d{9}$/.test(m.id || '')) {
         // 接入密钥内置在公开下载的安装包里，人人可得；所以设备码要和设备私钥绑定：
         // 首次注册时登记私钥的哈希，之后同一设备码必须带同一把私钥，防止冒充已有设备
@@ -1884,7 +1929,14 @@ wssSignal.on('connection', (ws, req) => {
       );
       return;
     }
-    if (m.type === 'connect' && role === 'client') {
+    const ctl = role === 'client' || role === 'anon';
+    if (m.type === 'connect' && ctl) {
+      if (role === 'anon') {
+        // 免登录的每个地址每分钟最多发起 20 次
+        const now = Date.now(), t = (anonConnects.get(ws.anonIp) || []).filter((x) => now - x < 60e3);
+        if (t.length >= 20) return tx(ws, { type: 'error', message: '尝试太频繁，请稍后再试' });
+        t.push(now); anonConnects.set(ws.anonIp, t);
+      }
       const h = hosts.get(m.device);
       if (!h) return tx(ws, { type: 'error', message: '设备不在线，或者设备码不对' });
       const tunnel = !!(m.opts && m.opts.tunnel);
@@ -1895,7 +1947,8 @@ wssSignal.on('connection', (ws, req) => {
       if (!h.info.caps.includes('gpake1')) return tx(ws, { type: 'error', message: '对方的客户端版本太旧，请让对方先升级' });
       if (m.gp !== true) return tx(ws, { type: 'error', code: 'need-pass', gp: true, message: '需要这台设备的验证码或固定密码' });
       // 隧道能进到对方内网：只给自己账号的设备，以及自己主动加了标记的设备
-      if (guest && tunnel && !(bookOf(ws.user)[m.device] || {}).tag) return tx(ws, { type: 'error', message: '只有自己账号的设备，或者加了分组标记的设备才能开隧道' });
+      // 免登录的没有设备簿，不拦：对方设备自己的隧道开关和“来访要本机同意”照样管着
+      if (role !== 'anon' && guest && tunnel && !(bookOf(ws.user)[m.device] || {}).tag) return tx(ws, { type: 'error', message: '只有自己账号的设备，或者加了分组标记的设备才能开隧道' });
       const sid = crypto.randomUUID();
       const o = m.opts && typeof m.opts === 'object' ? m.opts : {};
       const fromIp = ipOf(req).replace(/^::ffff:/, '');
@@ -1933,7 +1986,7 @@ wssSignal.on('connection', (ws, req) => {
       const s = sessions.get(m.sid) || endedSessions.get(m.sid);
       if (!s || s.host !== ws || !['term-open', 'term-close', 'term-denied', 'privacy-on', 'privacy-off', 'privacy-denied', 'pair-code'].includes(m.action)) return;
       audit(s.user, m.action, `${s.dev}：${String(m.detail || '').slice(0, 200)}`, s.ip);
-    } else if (m.type === 'pair' && role === 'client') {
+    } else if (m.type === 'pair' && ctl) {
       // 验证码 / 固定密码的核对（docs/protocol.md 第 3.6 节）：原样转给设备。密码不经过这里，服务器只管限流
       const dev = String(m.device || ''), d = m.data && typeof m.data === 'object' && !Array.isArray(m.data) ? m.data : null;
       const sid = d ? String(d.sid || '').slice(0, 64) : '';
@@ -1988,8 +2041,9 @@ wssSignal.on('connection', (ws, req) => {
       tx(t.ws, { type: 'net', from: deviceId, data: m.data });
     } else if (m.type === 'pair' && role === 'host') {
       const to = String(m.to || '');
-      for (const c of clients) {
-        if (c.pairId !== to) continue;
+      // 免登录的控制端不在 clients 里（那个集合收的是登录过的，会收到设备列表、换新的中继凭证），所以在所有信令连接里找
+      for (const c of wssSignal.clients) {
+        if (!to || c.pairId !== to) continue;
         tx(c, { type: 'pair', device: deviceId, data: m.data });
         if (m.data && m.data.ok && m.data.k !== 'guest') {
           tele.srv('pair.ok', { dev: deviceId, user: c.user && c.user.name, fp: String(m.data.fp || '').slice(0, 30) }, 'info');
@@ -2229,6 +2283,7 @@ wssTunnel.on('connection', (ws, req) => {
 });
 
 function onUpgrade(req, socket, head) {
+  if (proxy.handleUpgrade(req, socket, head)) return;
   const p = new URL(req.url, 'http://x').pathname;
   const wss = p === '/ws' ? wssSignal : p === '/ssh' ? wssSsh : p === '/tunnel' ? wssTunnel : null;
   if (!wss) return socket.destroy();

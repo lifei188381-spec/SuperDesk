@@ -55,6 +55,9 @@ struct Inner {
     token: String,
     /// need_login / connecting / online
     state: String,
+    /// 没登录，但这台服务器开放了免登录入口、并且已经连上：可以凭 设备码 + 密码 去连别人（协议第 4.1 节）。
+    /// 这时 state 仍是 need_login，界面上账号下的东西照旧不显示
+    anon: bool,
     message: String,
     devices: Vec<Value>,
     ice: Vec<RTCIceServer>,
@@ -167,7 +170,22 @@ async fn signaling_loop() {
         let token = c.inner.lock().unwrap().token.clone();
         if token.is_empty() {
             c.inner.lock().unwrap().state = "need_login".into();
-            c.wake.notified().await;
+            // 没登录：试试免登录入口。连上了就一直挂着，直到断开或者登录了（wake）
+            let server = config::read().server;
+            if !server.is_empty() {
+                let _ = signaling_once(&server, "").await;
+            }
+            {
+                let mut g = c.inner.lock().unwrap();
+                g.anon = false;
+                g.out = None;
+                g.routes.clear();
+                if !g.token.is_empty() {
+                    continue;
+                }
+            }
+            // 服务器不开放（或者连不上）：过一分钟再试，登录了马上走
+            let _ = tokio::time::timeout(Duration::from_secs(60), c.wake.notified()).await;
             continue;
         }
         let server = config::read().server;
@@ -209,15 +227,29 @@ async fn signaling_once(server: &str, token: &str) -> Result<(), String> {
             }
         }
     });
-    let _ = out_tx.send(json!({ "type": "auth", "token": token }).to_string());
+    let anon = token.is_empty();
+    let _ = out_tx.send(if anon { json!({ "type": "anon" }) } else { json!({ "type": "auth", "token": token }) }.to_string());
     let result = loop {
         // 100 秒没有任何消息（服务器每 30 秒有心跳）就当连接已失效，断开重连
-        let Ok(next) = tokio::time::timeout(Duration::from_secs(100), stream.next()).await else { break Err("与服务器的连接已失效".to_string()) };
+        let next = tokio::select! {
+            n = tokio::time::timeout(Duration::from_secs(100), stream.next()) => n,
+            // 免登录挂着的时候登录了：断开，换成带令牌的连接
+            _ = c.wake.notified(), if anon => break Ok(()),
+        };
+        let Ok(next) = next else { break Err("与服务器的连接已失效".to_string()) };
         let Some(Ok(msg)) = next else { break Err("与服务器的连接断开".to_string()) };
         let Message::Text(text) = msg else { continue };
         let Ok(m) = serde_json::from_str::<Value>(&text) else { continue };
         let mut g = c.inner.lock().unwrap();
         match m["type"].as_str().unwrap_or_default() {
+            "ok" if anon => {
+                g.ice = crate::signaling::parse_ice(&m["ice"]);
+                g.out = Some(out_tx.clone());
+                g.anon = true;
+                g.message.clear();
+                continue;
+            }
+            "denied" if anon => break Err("这台服务器不开放免登录".into()),
             "ok" => {
                 g.ice = crate::signaling::parse_ice(&m["ice"]);
                 g.out = Some(out_tx.clone());
@@ -230,7 +262,7 @@ async fn signaling_once(server: &str, token: &str) -> Result<(), String> {
                     let _ = out_tx.send(json!({ "type": "device-bind", "rid": format!("bind{}", rand::random::<u32>()), "device": cfg.id, "secret": cfg.secret }).to_string());
                 }
                 drop(g);
-                sync_userdata(&m["userdata"]);
+                sync_userdata(&m["userdata"], &format!("{}|{}", server.trim_end_matches('/'), m["user"]["id"].as_str().unwrap_or_default()));
                 continue;
             }
             "reply" => {
@@ -280,12 +312,29 @@ async fn signaling_once(server: &str, token: &str) -> Result<(), String> {
 }
 
 /// 收藏和隧道配置跟着账号走：服务器上有就以服务器为准（换了电脑登录能拿回来），没有就把本机现有的传上去
-fn sync_userdata(ud: &Value) {
+///
+/// 设备簿以本机为主本（协议 8.3 第 5 步）：本机这本是没登录时记的、或者就是这个账号上次留下的，就和服务器那本合并——
+/// 两边都有的条目用本机的，只有一边有的都留下——再把合并结果传回去。本机这本是另一个账号留下的，才整本换成服务器的。
+/// 代价：在别的电脑上删掉的条目，这台电脑下次登录会把它带回来
+fn sync_userdata(ud: &Value, owner: &str) {
+    let owner_file = file("book-owner");
+    let last_owner = std::fs::read_to_string(&owner_file).unwrap_or_default();
+    let _ = std::fs::write(&owner_file, owner);
     match ud.get("book").filter(|v| v.is_object()) {
         Some(b) => {
-            let _ = std::fs::write(file("book.json"), b.to_string());
+            let local = std::fs::read(file("book.json")).ok().and_then(|x| serde_json::from_slice::<Value>(&x).ok()).filter(|v| v.is_object());
+            let mut merged = b.clone();
+            if let (Some(l), true) = (local.as_ref().and_then(|l| l.as_object()), last_owner.is_empty() || last_owner == owner) {
+                for (k, v) in l {
+                    merged[k.as_str()] = v.clone();
+                }
+            }
+            let _ = std::fs::write(file("book.json"), merged.to_string());
             // 服务器上还留着老的密码（老服务器）：book() 会把它挪到本机、从设备簿里去掉并同步回去
-            let _ = book();
+            let now = book();
+            if now != *b {
+                push_userdata("book", now);
+            }
         }
         None => {
             // 第一次用设备簿：把以前的“收藏”搬进来，归到“常用”这个分组
@@ -804,6 +853,12 @@ async fn handle_conn(def: Def, mut sock: TcpStream) {
 // ---------------- 给界面的接口 ----------------
 
 /// 当前登录令牌（界面开远控窗口时要带上）
+/// 能不能以控制端身份发起连接：登录了，或者免登录入口连着
+pub fn can_connect() -> bool {
+    let g = client().inner.lock().unwrap();
+    !g.token.is_empty() || g.anon
+}
+
 pub fn token() -> String {
     client().inner.lock().unwrap().token.clone()
 }
@@ -851,7 +906,8 @@ static SESSION_PASS: std::sync::LazyLock<Mutex<HashMap<String, String>>> = std::
 
 /// 记住 / 忘掉一台设备的访问密码（pass 为空 = 忘掉，连同内存里的）
 pub fn pass_set(device: &str, pass: &str) {
-    if device.len() != 9 || !device.bytes().all(|b| b.is_ascii_digit()) {
+    // device 也可以是别家站点上的设备：`设备码@站点`
+    if !crate::sites::valid_key(device) {
         return;
     }
     SESSION_PASS.lock().unwrap().remove(device);
@@ -895,7 +951,8 @@ fn save_book(b: &Value) {
 
 /// 改一台设备在设备簿里的记录：patch 里给了的字段覆盖，值为 null 的字段删掉
 pub fn book_set(id: &str, patch: &Value) {
-    if id.len() != 9 || !id.bytes().all(|b| b.is_ascii_digit()) {
+    // id 也可以是别家站点上的设备：`设备码@站点`（不带后缀的是主服务方的）
+    if !crate::sites::valid_key(id) {
         return;
     }
     let mut b = book();
@@ -1070,7 +1127,7 @@ pub fn state() -> Value {
             })
         })
         .collect();
-    json!({ "state": g.state, "message": g.message, "devices": g.devices, "tunnels": tunnels, "book": book(), "passes": pass_flags(), "user": g.user })
+    json!({ "anon": g.anon, "state": g.state, "message": g.message, "devices": g.devices, "tunnels": tunnels, "book": book(), "passes": pass_flags(), "user": g.user })
 }
 
 /// 一条隧道的类型、本机端口和目标（“打开”按钮用）

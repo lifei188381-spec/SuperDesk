@@ -33,6 +33,8 @@ function toast(msg, ms = 2600, act) {
 // 信令等 WebSocket 的地址。打包在客户端里的远控页面不是从服务器加载的，客户端注入了服务器地址（EMBED.server），连那里
 const wsUrl = (p) => {
   const sv = EMBED && /^https?:\/\/[^\s?#]+$/.test(EMBED.server || '') ? EMBED.server.replace(/\/+$/, '') : '';
+  // 别家站点（EMBED.site）：信令地址按它声明里写的（EMBED.ws），不一定是 <地址>/ws
+  if (p === '/ws' && EMBED && EMBED.site && /^wss?:\/\/[^\s?#]+$/.test(EMBED.ws || '')) return EMBED.ws;
   if (sv) return sv.replace(/^http/, 'ws') + p;
   return (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + p;
 };
@@ -40,6 +42,22 @@ const wsUrl = (p) => {
 // ================= 内嵌模式 =================
 // SuperDesk 客户端在自己的窗口里打开本页时会带上连接参数（令牌、设备码、模式等）：
 // 不显示登录页和设备列表，直接连接指定设备
+// 自己加的打洞 / 中继服务器（协议第 5 节）：客户端窗口里由本机设置传进来（EMBED.ice）；浏览器里是控制台“账号”页存在
+// 这个浏览器里的 sd_ice（多条用分号隔开，每条 `stun:主机:端口` 或 `turn:主机:端口 用户名 口令`）。接在服务器下发的后面用
+function iceOwn() {
+  if (EMBED && Array.isArray(EMBED.ice)) return EMBED.ice.filter((s) => s && s.urls);
+  let t = '';
+  try { t = localStorage.getItem('sd_ice') || ''; } catch {}
+  return t.split(/[;\n]/).map((l) => l.trim().split(/\s+/)).filter((p) => /^(stun|turn)s?:[^\s]+$/i.test(p[0] || '')).slice(0, 8)
+    .map((p) => (/^turn/i.test(p[0]) ? { urls: [p[0]], username: p[1] || '', credential: p[2] || '' } : { urls: [p[0]] }));
+}
+function iceAll() {
+  const own = iceOwn(), seen = new Set(ice.map((s) => String(s.urls)));
+  const add = own.filter((s) => !seen.has(String(s.urls)));
+  if (add.length && window.SDT) SDT.log('ice.own', { n: add.length, turn: add.filter((s) => /^turn/i.test(String(s.urls))).length });
+  return ice.concat(add);
+}
+
 const EMBED = (() => {
   // 新版客户端在页面加载前把参数注入成 window.__SD_EMBED；旧版放在地址的 # 后面
   let o = window.__SD_EMBED || null;
@@ -147,6 +165,9 @@ if (EXTEND) document.documentElement.classList.add('extend');
 
 // ================= 登录 =================
 let token = (EMBED && EMBED.token) || (() => { try { return localStorage.getItem('sd_token'); } catch { return ''; } })() || '';
+// 客户端没登录、走服务器的免登录入口（协议第 4.1 节）
+const ANON = !!(EMBED && EMBED.anon && !token);
+let anonTried = false, anonDead = false;
 // 标题栏上显示的名字：客户端窗口 / 控制台带进来的（你给设备起的备注名）优先，没有就用设备自己的名字
 const NAMED = EMBED || LAUNCH;
 const shownName = (d) => (NAMED && NAMED.name && (!NAMED.device || NAMED.device === d.id) ? NAMED.name : d.name);
@@ -391,12 +412,13 @@ function start() {
   connectSignal();
 }
 function connectSignal() {
-  if (!token) return;
+  if (!token && !ANON) return;
   clearTimeout(sigTimer);
   if (sig && sig.readyState <= 1) return;   // 已经在连 / 连着
   sigReady = false;
   sig = new WebSocket(wsUrl('/ws'));
-  sig.onopen = () => sig.send(JSON.stringify({ type: 'auth', token }));
+  // 客户端没登录时走服务器的免登录入口（协议第 4.1 节）：只能凭 设备码 + 密码 连，拿不到中继
+  sig.onopen = () => sig.send(JSON.stringify(ANON ? { type: 'anon' } : { type: 'auth', token }));
   sig.onmessage = (e) => {
     const m = JSON.parse(e.data);
     if (m.type === 'ok') {
@@ -404,6 +426,8 @@ function connectSignal() {
       relayInfo = m.relayInfo || null;
       sigReady = true;
       if (EXT_WAIT && !EMBED.device) showExtStandby();
+      // 免登录入口不发设备列表：连上就直接发起（登录的等第一份设备列表，见下面的 devices）
+      if (ANON && m.anon && EMBED.device && !anonTried && !remote.pc) { anonTried = true; embedConnect(); }
       remote.tryResume();
     } else if (m.type === 'ext-code-reset' && EXT_WAIT) {
       // 验证码被连续输错：换一个
@@ -436,6 +460,9 @@ function connectSignal() {
       ice = m.ice || ice;
       retry = 0;
       $('#conn-dot').classList.add('on');
+    } else if (m.type === 'denied' && ANON) {
+      anonDead = true;
+      embedMsg(m.message || '这台服务器不开放免登录，请先登录', true);
     } else if (m.type === 'denied') {
       tele('incident', 'sess.refused', { type: 'denied', msg: '令牌失效' });
       logout();
@@ -474,7 +501,7 @@ function connectSignal() {
     $('#conn-dot').classList.remove('on');
     remote.close('与服务器的连接已断开', undefined, 'sig-lost');
     clearTimeout(sigTimer);
-    if (token) sigTimer = setTimeout(connectSignal, Math.min(1000 * 2 ** retry++, 15000));
+    if (token || (ANON && !anonDead)) sigTimer = setTimeout(connectSignal, Math.min(1000 * 2 ** retry++, 15000));
   };
 }
 const sigSend = (o) => sig && sig.readyState === 1 && sig.send(JSON.stringify(o));
@@ -1066,7 +1093,7 @@ const remote = (() => {
     // 无线副屏只走内网：不给打洞 / 中继服务器，本机就只会收集内网地址
     // H.265 外壳模式要用编码帧变换：浏览器只有老接口时得在建连接时声明（见 h265wc.js）
     const wcLegacy = (wcWant || c444Want) && SDWC.legacy();
-    pc = new RTCPeerConnection({ iceServers: LAN_ONLY ? [] : ice, iceTransportPolicy: forceRelay ? 'relay' : 'all', ...(wcLegacy ? { encodedInsertableStreams: true } : {}) });
+    pc = new RTCPeerConnection({ iceServers: LAN_ONLY ? [] : iceAll(), iceTransportPolicy: forceRelay ? 'relay' : 'all', ...(wcLegacy ? { encodedInsertableStreams: true } : {}) });
     audio.begin(pc);
     connectedAt = 0;
     beganAt = Date.now();
@@ -3304,5 +3331,5 @@ window.addEventListener('resize', () => fit && !$('#v-term').hidden && fit.fit()
 // 直接打开本页的（STRAY）：已经在跳去控制台了，什么都不显示、不连服务器
 if (STRAY) views.forEach((v) => ($('#v-' + v).hidden = true));
 else if (!token && LAUNCH) { show('remote'); leave('请先登录'); }
-else if (token) start();
+else if (token || ANON) start();
 else show('login');

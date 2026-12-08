@@ -41,6 +41,44 @@ pub fn set_bridge(port: u16) {
     touch();
 }
 
+/// 另外挂靠的服务方各自的状态：(地址, 状态, 说明, 正在被远控的会话数)
+static EXTRA: std::sync::Mutex<Vec<(String, String, String, usize)>> = std::sync::Mutex::new(Vec::new());
+
+pub fn set_extra(server: &str, state: &str, message: &str, sessions: usize) {
+    {
+        let mut g = EXTRA.lock().unwrap();
+        let row = (server.to_string(), state.to_string(), message.to_string(), sessions);
+        match g.iter_mut().find(|r| r.0 == server) {
+            Some(r) if *r == row => return,
+            Some(r) => *r = row,
+            None => g.push(row),
+        }
+    }
+    write();
+}
+
+/// 本机在各家用的设备码（和主服务方不一样时界面要显示出来）
+static EXTRA_IDS: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
+pub fn set_extra_id(server: &str, id: &str) {
+    let mut g = EXTRA_IDS.lock().unwrap();
+    match g.iter_mut().find(|r| r.0 == server) {
+        Some(r) => r.1 = id.to_string(),
+        None => g.push((server.to_string(), id.to_string())),
+    }
+}
+
+/// 只留下还在配置里的那几家
+pub fn keep_extra(servers: &[String]) {
+    let mut g = EXTRA.lock().unwrap();
+    let n = g.len();
+    g.retain(|r| servers.contains(&r.0));
+    let changed = g.len() != n;
+    drop(g);
+    if changed {
+        write();
+    }
+}
+
 static LAST: std::sync::Mutex<(String, String, usize)> = std::sync::Mutex::new((String::new(), String::new(), 0));
 
 /// state：online / connecting / offline
@@ -63,7 +101,12 @@ fn write() {
     };
     #[cfg(not(target_os = "macos"))]
     let perms = Value::Null;
-    let v = json!({ "state": state, "message": message, "sessions": sessions, "perms": perms, "ice": *ICE.lock().unwrap(), "via": VIA.lock().unwrap().0, "effective": VIA.lock().unwrap().1, "bridge": BRIDGE.load(std::sync::atomic::Ordering::Relaxed), "access": crate::access::status(), "tunnelConns": crate::mux::STREAMS.load(std::sync::atomic::Ordering::Relaxed), "version": env!("CARGO_PKG_VERSION"), "pid": std::process::id(), "ts": now() });
+    // 经别家服务方连进来的会话也算“有人在用”（自动升级据此让路）
+    let extra = EXTRA.lock().unwrap().clone();
+    let sessions = sessions + extra.iter().map(|r| r.3).sum::<usize>();
+    let ids = EXTRA_IDS.lock().unwrap().clone();
+    let extra: Vec<Value> = extra.iter().map(|r| json!({ "server": r.0, "state": r.1, "message": r.2, "sessions": r.3, "id": ids.iter().find(|i| i.0 == r.0).map(|i| i.1.clone()).unwrap_or_default() })).collect();
+    let v = json!({ "extra": extra, "state": state, "message": message, "sessions": sessions, "perms": perms, "ice": *ICE.lock().unwrap(), "via": VIA.lock().unwrap().0, "effective": VIA.lock().unwrap().1, "bridge": BRIDGE.load(std::sync::atomic::Ordering::Relaxed), "access": crate::access::status(), "tunnelConns": crate::mux::STREAMS.load(std::sync::atomic::Ordering::Relaxed), "version": env!("CARGO_PKG_VERSION"), "pid": std::process::id(), "ts": now() });
     let _ = std::fs::write(p, v.to_string());
 }
 

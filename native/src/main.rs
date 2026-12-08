@@ -53,6 +53,7 @@ mod pty;
 mod service;
 mod session;
 mod signaling;
+mod sites;
 #[cfg(windows)]
 mod setup_win;
 mod status;

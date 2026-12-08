@@ -854,7 +854,7 @@ fn real_env(cfg: &crate::config::Config) -> Env {
         }),
         authorize: Box::new(|device, pk, name| {
             // 对方的公钥和以前钉住的一致（第一次见就钉住）。授权名单已经去掉：能不能互通由服务器按账号定
-            // （net-peers 只给同账号、都开着组网的设备），这一期先这样，以后再给组网单独做设备之间的认证
+            // （net-peers 只给同账号、都开着组网的设备）。组网按账号划分是定下来的设计（协议 9.4），设备之间不另做认证
             let _ = name;
             crate::identity::pin_device(device, pk)?;
             if !crate::authz::valid_pub(pk) {

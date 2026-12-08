@@ -9,7 +9,7 @@ import NetSignal from './NetSignal.vue';
 const user = computed(() => (st.t && st.t.user) || {});
 const acctText = computed(() => (st.t && st.t.state === 'online' ? `${user.value.name || ''}${isAdmin.value ? '（管理员）' : ''}` : '正在连接服务器…'));
 const nav = computed(() => {
-  const n = [{ k: 'home', t: '首页' }, { k: 'devices', t: '我的设备' }, { k: 'net', t: '组网' }, { k: 'settings', t: '设置' }];
+  const n = [{ k: 'home', t: '首页' }, { k: 'devices', t: '我的设备' }, { k: 'net', t: '组网' }, { k: 'center', t: '用户与服务中心' }, { k: 'settings', t: '设置' }];
   // 插件页：装了对应插件才出现
   if (hasPlugin('rdp')) n.push({ h: '插件' }, { k: 'rdp', t: '远程桌面' });
   if (loggedIn.value && isAdmin.value) n.push({ h: '管理' }, { k: 'admin', t: '用户与设备' });
@@ -35,9 +35,9 @@ async function logout() {
     </nav>
     <div class="acct">
       <div v-if="loggedIn" class="who">
-        <n-avatar round :size="30" class="av">{{ (user.name || '?').slice(0, 1).toUpperCase() }}</n-avatar>
+        <n-avatar round :size="30" class="av" @click="showPage('center')">{{ (user.name || '?').slice(0, 1).toUpperCase() }}</n-avatar>
         <div style="min-width:0">
-          <div class="nm">{{ acctText }}</div>
+          <div class="nm" title="用户与服务中心" @click="showPage('center')">{{ acctText }}</div>
           <a class="out" @click="logout">退出登录</a>
         </div>
       </div>
@@ -58,6 +58,7 @@ nav a.on{background:rgba(163,41,49,.16);color:#E0777C;font-weight:600}
 .acct{margin-top:auto;border-top:1px solid var(--line);padding:12px 6px 0;font-size:12.5px}
 .who{display:flex;align-items:center;gap:9px}
 .av{background:rgba(163,41,49,.18);color:#E0777C;font-weight:700;flex:none}
+.av,.nm{cursor:pointer}
 .nm{font-weight:600;color:var(--fg);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .out{color:var(--muted);text-decoration:underline;cursor:pointer;font-size:12px}
 .out:hover{color:var(--fg)}

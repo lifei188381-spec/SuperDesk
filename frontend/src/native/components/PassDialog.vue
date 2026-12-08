@@ -21,7 +21,8 @@ async function ok() {
   if (!p) { err.value = '请输入验证码或固定密码'; return; }
   busy.value = true; err.value = '';
   try {
-    await invoke('pass_check', { device: a.dev.id, pass: p, remember: remember.value });
+    // 别家站点上的设备（设备码@站点）：本机到那一家没有常驻连接，密码交给远控窗口去和对方核对（不对会在窗口里重新问）
+    if (!String(a.dev.id).includes('@')) await invoke('pass_check', { device: a.dev.id, pass: p, remember: remember.value });
   } catch (e) {
     busy.value = false; err.value = String(e); pass.value = '';
     nextTick(() => inp.value && inp.value.focus());

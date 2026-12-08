@@ -1,8 +1,8 @@
 <script setup>
-// 设置：本机、来访验证、远程功能（隐私屏 / 终端 / 隧道的开关）、隐私屏样式、安全、外观、内网安装、插件、登录密码
+// 设置（账号、登录密码、服务器、别家站点、挂靠、打洞 / 中继在 CenterPage.vue）：本机、来访验证、远程功能（隐私屏 / 终端 / 隧道的开关）、隐私屏样式、安全、外观、内网安装、插件
 import { ref, computed, watch, onMounted } from 'vue';
 import { NCard, NButton, NInput, NRadioGroup, NRadio, NTag, NSwitch, NSelect } from 'naive-ui';
-import { st, loggedIn, invoke, call, refresh, syncPlugins } from '../store';
+import { st, invoke, refresh, syncPlugins, showPage } from '../store';
 import { toast, themeState, setTheme } from '@/common/theme';
 
 const s = computed(() => st.s);
@@ -10,9 +10,9 @@ const mac = computed(() => s.value && s.value.platform === 'macos');
 const Msg = (text = '', ok = false) => ({ text, ok });
 
 // ---------- 基本设置 ----------
-const fName = ref(''), fServer = ref(''), fKey = ref(''), saveMsg = ref(Msg()), busy = ref('');
+const fName = ref(''), saveMsg = ref(Msg()), busy = ref('');
 let filled = false;
-const fill = () => { if (!filled && s.value) { fName.value = s.value.name; fServer.value = s.value.server; filled = true; } };
+const fill = () => { if (!filled && s.value) { fName.value = s.value.name; filled = true; } };
 watch(s, fill, { immediate: true });
 async function act(which, msgRef, fn) {
   busy.value = which; msgRef.value = Msg();
@@ -20,8 +20,9 @@ async function act(which, msgRef, fn) {
   busy.value = ''; refresh();
 }
 const save = () => act('save', saveMsg, async () => {
-  await invoke('save_settings', { server: fServer.value, key: fKey.value, name: fName.value });
-  fKey.value = ''; saveMsg.value = Msg('已保存', true);
+  // 服务器地址和接入密钥在“用户与服务中心”页改，这里原样带上
+  await invoke('save_settings', { server: s.value.server, key: '', name: fName.value });
+  saveMsg.value = Msg('已保存', true);
 });
 const uninstall = () => act('un', saveMsg, () => invoke('uninstall_agent'));
 const openBrowser = () => act('br', saveMsg, () => invoke('open_browser'));
@@ -96,6 +97,7 @@ async function setLock(which, v) {
   refresh();
 }
 
+// ---------- 插件 ----------
 const plMsg = ref(''), plBusy = ref({});
 async function loadPlugins() { plMsg.value = ''; try { await syncPlugins(); } catch (e) { plMsg.value = String(e); } }
 async function plAct(p, cmd, doing) {
@@ -106,10 +108,6 @@ async function plAct(p, cmd, doing) {
 }
 onMounted(loadPlugins);
 
-// ---------- 修改登录密码 ----------
-const pwOld = ref(''), pwNew = ref(''), pwMsg = ref(Msg());
-const pwSave = () => act('pw', pwMsg, async () => { await call({ type: 'password-change', old: pwOld.value, new: pwNew.value }); pwOld.value = pwNew.value = ''; pwMsg.value = Msg('密码已修改', true); });
-
 const copyLan = () => s.value.lanGet && navigator.clipboard.writeText(s.value.lanGet).then(() => toast('地址已复制'), () => toast('复制失败'));
 </script>
 
@@ -117,10 +115,9 @@ const copyLan = () => s.value.lanGet && navigator.clipboard.writeText(s.value.la
   <section class="page">
     <n-card title="本机">
       <div class="fl"><span>设备名称</span><n-input v-model:value="fName" :maxlength="40" /></div>
-      <div class="fl"><span>服务器地址</span><n-input v-model:value="fServer" placeholder="ws://example.com:8765" :input-props="{ spellcheck: false, autocapitalize: 'off' }" /></div>
-      <div class="fl"><span>接入密钥</span><n-input v-model:value="fKey" type="password" show-password-on="click" placeholder="留空表示不修改" :input-props="{ autocomplete: 'off' }" /></div>
+      <div class="muted" style="margin-top:8px">账号和登录密码、服务器地址和接入密钥，以及别家站点、打洞 / 中继服务器，都在 <n-button text type="primary" @click="showPage('center')">“用户与服务中心”</n-button> 页。</div>
       <p class="err" :class="{ 'ok-msg': saveMsg.ok }">{{ saveMsg.text }}</p>
-      <div class="row"><n-button type="primary" :loading="busy === 'save'" @click="save">保存并重新连接</n-button><span class="grow"></span><n-button text :loading="busy === 'un'" @click="uninstall">{{ mac ? '停用被控端' : '卸载 SuperDesk' }}</n-button></div>
+      <div class="row"><n-button type="primary" :loading="busy === 'save'" @click="save">保存</n-button><span class="grow"></span><n-button text :loading="busy === 'un'" @click="uninstall">{{ mac ? '停用被控端' : '卸载 SuperDesk' }}</n-button></div>
     </n-card>
 
     <n-card title="来访验证">
@@ -204,12 +201,6 @@ const copyLan = () => s.value.lanGet && navigator.clipboard.writeText(s.value.la
       <p class="err">{{ plMsg }}</p>
     </n-card>
 
-    <n-card v-if="loggedIn" title="修改我的登录密码">
-      <div class="fl"><span>原密码</span><n-input v-model:value="pwOld" type="password" show-password-on="click" :input-props="{ autocomplete: 'current-password' }" /></div>
-      <div class="fl"><span>新密码（至少 8 位）</span><n-input v-model:value="pwNew" type="password" show-password-on="click" :input-props="{ autocomplete: 'new-password' }" /></div>
-      <p class="err" :class="{ 'ok-msg': pwMsg.ok }">{{ pwMsg.text }}</p>
-      <n-button type="primary" :loading="busy === 'pw'" @click="pwSave">修改密码</n-button>
-    </n-card>
     <div class="muted">远控窗口有问题时，可以<n-button text type="primary" size="small" :loading="busy === 'br'" @click="openBrowser">在系统浏览器里打开控制台</n-button>。</div>
   </section>
 </template>

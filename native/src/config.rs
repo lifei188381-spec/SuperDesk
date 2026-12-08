@@ -59,6 +59,14 @@ pub struct Config {
     /// 组网：开着时本机有一块虚拟网卡，同账号下也开了组网的设备可以用虚拟 IP 互访（mesh.rs，协议第 9 节）。默认关
     #[serde(default)]
     pub net: bool,
+    /// 自己加的打洞 / 中继服务器（协议第 5 节）：在会合服务下发的之外再用这些。写法见 `signaling::parse_ice_extra`：
+    /// 多条用分号隔开，每条是 `stun:主机:端口` 或 `turn:主机:端口 用户名 口令`。本机当被控端、当控制端（隧道、文件、终端、远控窗口）都用
+    #[serde(default)]
+    pub ice_extra: String,
+    /// 另外挂靠的服务方（协议第 7 节）：除了上面的 server，本机作为被控端同时在这些服务器上注册。写法见
+    /// `signaling::normalize_servers_extra`：多条用分号隔开，每条是 `ws://主机:端口 接入密钥`
+    #[serde(default)]
+    pub servers_extra: String,
     /// 远控期间让这台电脑静音（声音照样传给控制端），断开后恢复
     #[serde(default)]
     pub mute_local: bool,
@@ -212,6 +220,18 @@ pub fn load_at(p: &std::path::Path) -> Result<Config> {
         cfg.tunnel_policy = v;
     }
 
+    // --ice-extra "stun:a:3478;turn:b:3478 用户 口令"：自己加的打洞 / 中继服务器；给空串表示清掉。写法不对的整条命令不生效
+    if let Some(v) = arg("--ice-extra") {
+        if let Ok(norm) = crate::signaling::normalize_ice_extra(&v) {
+            cfg.ice_extra = norm;
+        }
+    }
+    // --servers-extra "ws://a:8765 密钥;wss://b 密钥"：另外挂靠的服务方；给空串表示清掉
+    if let Some(v) = arg("--servers-extra") {
+        if let Ok(norm) = crate::signaling::normalize_servers_extra(&v) {
+            cfg.servers_extra = norm;
+        }
+    }
     if let Some(v) = arg("--term-policy").filter(|v| matches!(v.as_str(), "on" | "off" | "allow" | "ask" | "deny")) {
         cfg.term_policy = v;
     }

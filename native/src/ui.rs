@@ -512,20 +512,56 @@ async fn net_quick() -> R<Value> {
 #[tauri::command]
 async fn open_remote(app: tauri::AppHandle, device: String, name: String, mode: String, view: bool, files: bool, pass: Option<String>, remember: Option<bool>) -> R<()> {
     let cfg = config::read();
-    let token = crate::tunnel_client::token();
-    if token.is_empty() {
+    // “设备码@站点”：连别家站点上的设备（协议 8.3 第 4 步）。读那一家的声明，走它的免登录入口；
+    // 本机登录的账号、令牌都不给它。写的就是本机这一家时当普通设备码处理
+    let key = device.clone();
+    let (device, mut site) = match key.split_once('@') {
+        Some((d, s)) => (d.trim().to_string(), s.trim().to_lowercase()),
+        None => (key.clone(), String::new()),
+    };
+    if !device.bytes().all(|b| b.is_ascii_digit()) || device.is_empty() {
+        return Err("设备码不对".into());
+    }
+    let mut site_server = String::new();
+    let mut site_ws = String::new();
+    let mut site_token = String::new();
+    if !site.is_empty() {
+        // 记过的站点直接用；没记过的现读它的声明并记下来（之后在“用户与服务中心”页里能看到、能登录）
+        let s = site.clone();
+        let found = match crate::sites::get(&site) {
+            Some(x) => Ok(Some(x)),
+            None => match tauri::async_runtime::spawn_blocking(move || crate::sites::add(&s)).await.map_err(es)? {
+                Ok(x) => Ok(Some(x)),
+                // 写的就是本机这一家：当普通设备码处理
+                Err(e) if e.contains("不用另外添加") => Ok(None),
+                Err(e) => Err(e),
+            },
+        }?;
+        match found {
+            None => site.clear(),
+            Some(x) if x.token.is_empty() && !x.guest => {
+                return Err(format!("{} 要登录后才能连接：到“用户与服务中心”页里登录这一家", x.site));
+            }
+            Some(x) => {
+                log::info!("连别家站点上的设备：{}（{}，{}）", x.site, x.base, if x.token.is_empty() { "免登录" } else { "已登录" });
+                site = x.site;
+                (site_server, site_ws, site_token) = (x.base, x.ws, x.token);
+            }
+        }
+    }
+    let key = if site.is_empty() { device.clone() } else { format!("{device}@{site}") };
+    // 别家的设备只带那一家的令牌（没登录就是空的，走它的免登录入口）；主服务方的令牌不给别家
+    let token = if site.is_empty() { crate::tunnel_client::token() } else { site_token };
+    if site.is_empty() && !crate::tunnel_client::can_connect() {
         return Err("请先登录".into());
     }
-    if device == cfg.id {
+    if site.is_empty() && device == cfg.id {
         return Err("不能连接本机".into());
-    }
-    if !device.bytes().all(|b| b.is_ascii_digit()) {
-        return Err("设备码不对".into());
     }
     let mode = if mode == "game" { "game" } else { "office" };
     // 连接参数（含登录令牌）在页面加载前直接注入到窗口里，不放进地址：
     // 既不会出现在发给服务器的请求里，也不受代理软件改写地址的影响（之前放在 # 后面，经系统代理时页面会打不开）
-    let server = update::http_base(&cfg.server);
+    let server = if site.is_empty() { update::http_base(&cfg.server) } else { site_server };
     // 远控页面打包在程序里（ui/r/，见 build.rs）：从本地加载，不依赖服务器上的网页，服务器只用来交换信令。
     // 本地页面还算“安全上下文”（Windows 上是 http://tauri.localhost），WebCodecs 硬解 H.265 只在安全上下文里能用。
     // 程序里没有这一页（开发时没复制过来）才退回从服务器加载
@@ -536,7 +572,8 @@ async fn open_remote(app: tauri::AppHandle, device: String, name: String, mode: 
     };
     // 谁的设备都要带验证码 / 固定密码：界面给了就用界面给的，否则用本机记住的。
     // remember：密码不对时窗口里重新问，那个“记住密码”框默认勾不勾（记住过的、这次勾了的都默认勾上）
-    let saved = crate::tunnel_client::saved_pass(&device);
+    // 别家站点上的设备，设备簿和记住的密码都按“设备码@站点”存
+    let saved = crate::tunnel_client::saved_pass(&key);
     let remember = remember.unwrap_or(false) || !saved.is_empty();
     let pass = pass.filter(|p| !p.is_empty()).unwrap_or(saved);
     let _ = files; // 老的“远控窗口里的文件面板”已经去掉，文件传输走独立窗口
@@ -547,15 +584,21 @@ async fn open_remote(app: tauri::AppHandle, device: String, name: String, mode: 
         "server": server,
         // clip：本机程序可以替页面读写系统剪贴板（页面自己做不到，只能弹输入框）
         "clip": true,
+        // anon：没登录，走服务器的免登录入口（协议第 4.1 节）
+        "anon": token.is_empty(),
+        // site / ws：这台设备在别家站点上。钉公钥按“设备码@站点”记（两家可以有相同的设备码）；信令地址按那一家声明里写的
+        "site": site, "ws": site_ws,
+        // ice：本机设置里自己加的打洞 / 中继服务器，页面接在服务器下发的后面用
+        "ice": crate::signaling::parse_ice_extra(&config::read().ice_extra).iter().map(|s| json!({ "urls": s.urls, "username": s.username, "credential": s.credential })).collect::<Vec<_>>(),
         // clipBase：读写本机剪贴板里的图片、文件（见 clipnative.rs）
         "clipBase": crate::clipnative::base(),
         // idn：控制端身份用本程序的钥匙（clipBase 的 /id、/sign），和隧道、文件、终端是同一个身份
         "idn": true,
         // name：标题栏上显示的名字（有备注就是备注）。命令行直达时传进来的“名字”就是设备码，这时改查设备簿里的备注；
         // 查不到就留空，页面会用设备自己报的名字
-        "name": if name.is_empty() || name == device { crate::tunnel_client::book()[device.as_str()]["remark"].as_str().unwrap_or_default().to_string() } else { name.clone() } });
+        "name": if name.is_empty() || name == device { crate::tunnel_client::book()[key.as_str()]["remark"].as_str().unwrap_or_default().to_string() } else { name.clone() } });
     // 记下上次连接的时间（设备列表里显示）
-    crate::tunnel_client::book_set(&device, &json!({ "last": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0) }));
+    crate::tunnel_client::book_set(&key, &json!({ "last": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0) }));
     let mut init = format!("window.__SD_EMBED = {embed};");
     // 全屏由这里做（macOS 简易全屏 + 藏菜单栏，Windows 无边框铺满，见下面的 fs-*），页面看到 nfs 才走这条路：
     // 不用网页全屏，Esc 就不会被拿去退出全屏，原样发给远端（游戏里 Esc 有自己的用处）
@@ -576,7 +619,8 @@ async fn open_remote(app: tauri::AppHandle, device: String, name: String, mode: 
     // （以前每次都新开：两个会话抢同一路采集，旧窗口画面停住、键鼠却还在往对面发，很容易误操作）
     // 标签里记着是操作还是观看（c / v）：同类就直接切过去；要从观看换成操作（或反过来）就关掉旧的重新开
     let kind = if view { 'v' } else { 'c' };
-    let prefix = format!("remote-{device}-");
+    // 窗口标签只能用字母、数字和 - / : _，站点里的点换掉
+    let prefix = format!("remote-{}-", key.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect::<String>());
     let existing: Vec<(String, tauri::WebviewWindow)> = app.webview_windows().into_iter().filter(|(l, _)| l.starts_with(&prefix)).collect();
     if let Some((_, w)) = existing.iter().find(|(l, _)| l[prefix.len()..].starts_with(kind)) {
         let _ = w.unminimize();
@@ -588,6 +632,8 @@ async fn open_remote(app: tauri::AppHandle, device: String, name: String, mode: 
         let _ = w.close();
     }
     let label = format!("{prefix}{kind}{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0));
+    let name = if !site.is_empty() && (name.is_empty() || name == device) { key.clone() } else { name };
+    crate::sites::window_set(&label, &key);
     let title = format!("{name}{}", if view { "（观看）" } else { "" });
     // 原生解码：画面由本机程序用系统解码器（显卡）解、画在窗口上，页面盖在上面（见 ndec/）。Windows 上还是试验功能（H.265）。
     // Windows：窗口建成透明的（不带重定向位图，画面才能从 WebView2 下面透出来），并把本机服务的端口和令牌交给页面
@@ -602,7 +648,7 @@ async fn open_remote(app: tauri::AppHandle, device: String, name: String, mode: 
     // 远控页面不给调用本机程序的权限（capabilities 里没有 remote-* 窗口；以前它是从服务器加载的网页，退回时也还是）。
     // 它需要本机配合的只有三件小事——拖动窗口、放大 / 还原、打开文件传输窗口——
     // 约定成跳转到 sdapp://动作 这样的地址：这里拦下这次跳转（页面不会真的离开），只认这三个动作，别的一概不理
-    let (app2, label2, dev2, name2) = (app.clone(), label.clone(), device.clone(), name.clone());
+    let (app2, label2, dev2, name2) = (app.clone(), label.clone(), key.clone(), name.clone());
     let builder = WebviewWindowBuilder::new(&app, label, page)
         .additional_browser_args(WV2_ARGS)
         .title(title)
@@ -797,8 +843,11 @@ fn ft_test_report(app: tauri::AppHandle, text: String) {
 /// 打开到某台设备的文件传输窗口：本机和远端各一栏，下面是传输列表
 #[tauri::command]
 async fn open_files(app: tauri::AppHandle, device: String, name: String) -> R<()> {
+    if device.contains('@') {
+        return Err("别家站点上的设备暂时只支持远程控制".into());
+    }
     let cfg = config::read();
-    if crate::tunnel_client::token().is_empty() {
+    if !crate::tunnel_client::can_connect() {
         return Err("请先登录".into());
     }
     if device == cfg.id {
@@ -834,8 +883,11 @@ async fn open_files(app: tauri::AppHandle, device: String, name: String) -> R<()
 /// 打开到某台设备的终端窗口。每次点都开一个新窗口（窗口里还可以再开标签页）
 #[tauri::command]
 async fn open_term(app: tauri::AppHandle, device: String, name: String) -> R<()> {
+    if device.contains('@') {
+        return Err("别家站点上的设备暂时只支持远程控制".into());
+    }
     let cfg = config::read();
-    if crate::tunnel_client::token().is_empty() {
+    if !crate::tunnel_client::can_connect() {
         return Err("请先登录".into());
     }
     if device == cfg.id {
@@ -886,6 +938,56 @@ fn term_clip(set: Option<String>) -> R<String> {
 fn term_test_report(app: tauri::AppHandle, text: String) {
     println!("终端自测结果：{text}");
     app.exit(0);
+}
+
+/// 自己加的打洞 / 中继服务器（设置页）：读出来是一行一条
+#[tauri::command]
+fn ice_extra_get() -> String {
+    config::read().ice_extra.replace(';', "\n")
+}
+
+/// 保存自己加的打洞 / 中继服务器。text 一行一条；写法不对返回原因。下一次建立连接时生效
+#[tauri::command]
+async fn ice_extra_set(text: String) -> R<()> {
+    let norm = crate::signaling::normalize_ice_extra(&text)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        #[cfg(windows)]
+        if crate::setup_win::is_installed() {
+            let args = vec!["--apply".to_string(), "--ice-extra".into(), norm];
+            let code = crate::setup_win::run_elevated(&crate::setup_win::installed_exe(), &crate::setup_win::quote(&args)).map_err(es)?;
+            return if code == 0 { Ok(()) } else { Err("保存失败".into()) };
+        }
+        let mut cfg = config::load().map_err(es)?;
+        cfg.ice_extra = norm;
+        cfg.save().map_err(es)
+    })
+    .await
+    .map_err(es)?
+}
+
+/// 另外挂靠的服务方（设置页）：text 一行一条“地址 接入密钥”，states 是被控端报的各家连接状态
+#[tauri::command]
+fn servers_extra_get() -> Value {
+    json!({ "text": config::read().servers_extra.replace(';', "\n"), "states": status::read()["extra"] })
+}
+
+/// 保存另外挂靠的服务方。写法不对返回原因。被控端几秒内自己对上，不用重启
+#[tauri::command]
+async fn servers_extra_set(text: String) -> R<()> {
+    let norm = crate::signaling::normalize_servers_extra(&text)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        #[cfg(windows)]
+        if crate::setup_win::is_installed() {
+            let args = vec!["--apply".to_string(), "--servers-extra".into(), norm];
+            let code = crate::setup_win::run_elevated(&crate::setup_win::installed_exe(), &crate::setup_win::quote(&args)).map_err(es)?;
+            return if code == 0 { Ok(()) } else { Err("保存失败".into()) };
+        }
+        let mut cfg = config::load().map_err(es)?;
+        cfg.servers_extra = norm;
+        cfg.save().map_err(es)
+    })
+    .await
+    .map_err(es)?
 }
 
 /// 远程终端开 / 关：on / off
@@ -1098,6 +1200,33 @@ async fn tunnel_register(username: String, password: String, invite: String) -> 
     tauri::async_runtime::spawn_blocking(move || crate::tunnel_client::register(&username, &password, &invite)).await.map_err(es)?
 }
 
+// ---------- 别家站点（sites.rs） ----------
+#[tauri::command]
+fn sites_list() -> Value {
+    crate::sites::list()
+}
+#[tauri::command]
+async fn site_add(addr: String) -> R<()> {
+    tauri::async_runtime::spawn_blocking(move || crate::sites::add(&addr).map(|_| ())).await.map_err(es)?
+}
+#[tauri::command]
+fn site_remove(site: String) {
+    crate::sites::remove(&site)
+}
+/// invite 不为空 = 凭邀请码在那一家注册新账号
+#[tauri::command]
+async fn site_login(site: String, username: String, password: String, invite: String) -> R<()> {
+    tauri::async_runtime::spawn_blocking(move || crate::sites::login(&site, &username, &password, &invite)).await.map_err(es)?
+}
+#[tauri::command]
+fn site_logout(site: String) {
+    crate::sites::logout(&site)
+}
+#[tauri::command]
+async fn site_devices(site: String) -> R<Value> {
+    crate::tunnel_client::runtime().spawn(async move { crate::sites::devices(&site).await }).await.map_err(es)?
+}
+
 // ---------- 端口隧道 ----------
 #[tauri::command]
 fn tunnel_state() -> Value {
@@ -1263,9 +1392,10 @@ pub fn run() -> anyhow::Result<()> {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            sites_list, site_add, site_remove, site_login, site_logout, site_devices,
             get_state, open_console, open_browser, latest_version, save_settings, install_agent, uninstall_agent, open_perm, net_diagnose, tunnel_state, tunnel_login, tunnel_logout, tunnel_add, tunnel_remove, open_remote, book_set, book_remove, tunnel_register, set_access, refresh_code, net_quick, set_tunnel_policy, server_call, restart_if_updated, tunnel_rename, embed_params, set_control, tunnel_open, wall_get, plugins_list, plugin_install, plugin_remove, plugin_open,
             ident_forget, mesh_state, pass_check, pass_set, open_files, ft_state, ft_ls, ft_mkdir, ft_send, ft_cancel, ft_pause, ft_clear, ft_test_report, ft_places,
-            open_term, term_state, term_send, term_input, term_clip, term_test_report, set_term_policy, set_lock_policy, tunnels_in, set_privacy_policy, set_host_option, display_guard, set_privacy_look, privacy_preview, set_ui_theme
+            open_term, term_state, term_send, term_input, term_clip, term_test_report, set_term_policy, ice_extra_get, ice_extra_set, servers_extra_get, servers_extra_set, set_lock_policy, tunnels_in, set_privacy_policy, set_host_option, display_guard, set_privacy_look, privacy_preview, set_ui_theme
         ])
         .setup(|app| {
             crate::tunnel_client::start();

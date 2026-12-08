@@ -14,8 +14,10 @@
     for (var i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
     return out;
   };
+  // 别家站点上的设备（客户端注入 __SD_EMBED.site）按“设备码@站点”钉：两家可以有相同的设备码，不能互相顶掉
+  var pk = function (id) { try { var s = window.__SD_EMBED && window.__SD_EMBED.site; return s ? id + '@' + s : id; } catch (e) { return id; } };
   var pins = function () { try { return JSON.parse(localStorage.getItem(KEY) || '{}') || {}; } catch (e) { return {}; } };
-  var savePin = function (id, pub) { try { var p = pins(); p[id] = pub; localStorage.setItem(KEY, JSON.stringify(p)); } catch (e) {} };
+  var savePin = function (id, pub) { try { var p = pins(); p[pk(id)] = pub; localStorage.setItem(KEY, JSON.stringify(p)); } catch (e) {} };
 
   // 和被控端 identity.rs 的 dtls_fingerprints 必须得到同一串：小写、空白归一、去重、排序
   function dtlsFingerprints(sdp) {
@@ -185,7 +187,7 @@
   // changed / missing 会问用户要不要继续（ask 可替换，默认 window.confirm）；bad 一律不放行
   async function check(device, sid, sdp, auth, ask) {
     ask = ask || function (t) { try { return window.confirm(t); } catch (e) { return false; } };
-    var pinned = pins()[device] || '';
+    var pinned = pins()[pk(device)] || '';
     var done = function (ok, state, fp, msg) {
       log(state, { device: device, fp: fp || '', ok: ok }, ok && state !== 'none' && state !== 'unsupported' ? 'log' : 'warn');
       return { ok: ok, state: state, fp: fp || '', msg: msg || '' };
@@ -275,5 +277,5 @@
   async function myFingerprint() { var p = await myPub(); return p ? fingerprint(p) : ''; }
 
   window.SDID = { check: check, _jsVerify: jsVerify, _jsSign: jsSign, _jsKey: jsKey, signAnswer: signAnswer, myFingerprint: myFingerprint, myPub: myPub, _digest: digest, pin: savePin, fingerprint: fingerprint, dtlsFingerprints: dtlsFingerprints, pins: pins,
-    forget: function (id) { try { var p = pins(); delete p[id]; localStorage.setItem(KEY, JSON.stringify(p)); } catch (e) {} } };
+    forget: function (id) { try { var p = pins(); delete p[pk(id)]; localStorage.setItem(KEY, JSON.stringify(p)); } catch (e) {} } };
 })();

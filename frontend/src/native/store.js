@@ -27,7 +27,7 @@ export const isAdmin = computed(() => !!(st.t && st.t.user && st.t.user.role ===
 export const selfId = computed(() => (st.s && st.s.id) || '');
 export const hasPlugin = (id) => st.plugins.some((p) => p.id === id && p.installed);
 
-export const PAGES = { home: '首页', devices: '我的设备', net: '组网', settings: '设置', admin: '用户与设备', rdp: '远程桌面' };
+export const PAGES = { home: '首页', devices: '我的设备', net: '组网', center: '用户与服务中心', settings: '设置', admin: '用户与设备', rdp: '远程桌面' };
 export function showPage(p) {
   if (!PAGES[p]) p = 'home';
   st.page = p;

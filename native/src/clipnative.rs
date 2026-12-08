@@ -67,7 +67,13 @@ static SEEN: Mutex<Vec<(String, std::time::Instant)>> = Mutex::new(Vec::new());
 /// 协议入口（Tauri 在别的线程上调用；慢活放到后台去做，做完再回话）。`wins`：现在开着的远控窗口（标签）
 pub fn handle(label: &str, wins: Vec<String>, req: Request<Vec<u8>>, respond: impl FnOnce(Response<Vec<u8>>) + Send + 'static) {
     // 设备码在窗口标签中间：remote-设备码-时间
-    let Some(device) = label.strip_prefix("remote-").and_then(|s| s.split('-').next()).filter(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit())).map(str::to_string) else {
+    // 别家站点上的设备（设备码@站点）：标签里是 设备码_站点（符号都换成了下划线），真正的写法记在 sites::window_key
+    let Some(device) = label
+        .strip_prefix("remote-")
+        .and_then(|s| s.split('-').next())
+        .filter(|d| { let n = d.split('_').next().unwrap_or(""); !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) })
+        .map(|d| crate::sites::window_key(label).unwrap_or_else(|| d.split('_').next().unwrap_or("").to_string()))
+    else {
         return respond(reply(403, "text/plain", b"forbidden".to_vec()));
     };
     if req.method() == "OPTIONS" {

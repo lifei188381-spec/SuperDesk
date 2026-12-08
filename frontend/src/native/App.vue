@@ -14,6 +14,7 @@ import SettingsPage from './pages/SettingsPage.vue';
 import AdminPage from './pages/AdminPage.vue';
 import RdpPage from './pages/RdpPage.vue';
 import NetPage from './pages/NetPage.vue';
+import CenterPage from './pages/CenterPage.vue';
 
 const mac = /Mac/.test(navigator.userAgent);
 const verText = computed(() => (st.s ? '版本 ' + st.s.version : ''));
@@ -49,6 +50,7 @@ onMounted(() => {
         <main class="main">
           <home-page v-if="st.page === 'home'" />
           <net-page v-else-if="st.page === 'net'" />
+          <center-page v-else-if="st.page === 'center'" />
           <settings-page v-else-if="st.page === 'settings'" />
           <admin-page v-else-if="st.page === 'admin'" />
           <rdp-page v-else-if="st.page === 'rdp'" />
