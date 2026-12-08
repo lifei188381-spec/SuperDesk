@@ -184,6 +184,7 @@ ISK = SHA-512("sd1-pair-k\n<sid>\n<控制端公钥>\n<设备公钥>\n" || Yc || 
 - **谁定**：坐在设备前的人在“设置 → 已授权的控制端”里勾选；配对码带的范围见 3.4；自动模式下第一次记入的、凭设备码 + 验证码来的访客都是全部（访客另有自己的限制，比如不能改设置、不能生成配对码）。
 - **会话开始时**：设备验完 answer 的签名后，按这次会话至少要的权限判定——带画面的会话要 `view`，只开终端的要 `term`，独立的文件传输会话要 `file`，隧道会话要 `tunnel`。没有就经信令回 `{ "denied": "<原因>" }`，原因里带控制端指纹和缺的那项。
 - **会话进行中**：设备在 `input` 通道打开时发一条 `{t:"scope", scope:[…]}`，告诉控制端自己的范围，控制端据此收起用不了的功能（老控制端不认识会忽略）。范围外的请求设备一律不执行：没有 `control` 时键鼠和改动类消息丢掉、剪贴板通道不收不发；没有 `term` / `file` 时，那条通道上的每个请求都按通道自己的出错格式回绝（终端回 `{t:"error", id, message}`，文件回 `{op:"err", id, rid, message}`），控制端现有的界面就能显示原因。
+- **桌面壁纸（设备列表里的封面）不经服务方**：控制端在 `input` 通道发 `{t:"wall"}`，一场会话只应答一次。设备按自己的设置把关（`wall_share`：`account` 只给同账号的控制端，默认；`all` 连进来的都给；`off` 都不给），不给时回 `{t:"wall", ok:false, why}`，给时把图片（JPEG / PNG，8 MB 以内）按 base64 分块发：`{t:"wall", ok:true, i, n, mime, d}`。控制端收齐后缩成小图存在自己本机（客户端存缓存目录，浏览器存 IndexedDB），服务方不存也不转发。老服务方上的 `/api/wallpaper`、`wallpaper-get` 已停用。
 - 设备注册时报能力位 `scope1`，表示它按范围放行。
 
 参考实现：`native/src/authz.rs` 的 `Scope`、`decide`，`native/src/session.rs` 的 `gated` / `refuse`，设置页 `frontend/src/native/pages/SettingsPage.vue`，网页控制端 `web/app.js`（`t:'scope'`）、`web/security.js`。
@@ -244,7 +245,7 @@ auth = { v: 1, pub: <新公钥>, sig: <新钥匙对 "sd1-handshake-answer\n<sid>
 | 双方互发 | `signal {sid, data}` | `data` 是 `{sdp, auth}` 或 `{candidate}`，服务原样转交 |
 | 任一方 | `end {sid}` | 结束 |
 
-草案：把上面这几条从现有的私有消息里拆出来定为标准会合接口；其余（设备簿、诊断、唤醒、壁纸等）是提供商自己的扩展，用能力位（`caps`）协商。
+草案：把上面这几条从现有的私有消息里拆出来定为标准会合接口；其余（设备簿、诊断、唤醒等）是提供商自己的扩展，用能力位（`caps`）协商。
 
 会合通道可以有多种实现，协议只规定消息内容：
 

@@ -359,7 +359,7 @@ fn state() -> Value {
         "fp": crate::identity::fingerprint(&cfg.sk).unwrap_or_default(),
         "state": st["state"], "message": st["message"], "sessions": st["sessions"],
         "access": { "mode": crate::access::mode(&cfg), "code": st["access"]["code"], "fixed": !cfg.access_hash.is_empty() },
-        "term": crate::perm::term_on(&cfg), "tunnel": crate::perm::tunnel_on(&cfg), "bridge": !cfg.no_bridge,
+        "term": crate::perm::term_on(&cfg), "tunnel": crate::perm::tunnel_on(&cfg), "bridge": !cfg.no_bridge, "wallShare": crate::wallpaper::share_mode(&cfg),
         "net": crate::mesh::state(),
         "iceExtra": cfg.ice_extra, "serversExtra": cfg.servers_extra,
         "webui": mode(&cfg), "hasAdminPass": !cfg.admin_hash.is_empty(),
@@ -409,6 +409,12 @@ fn apply(d: &Value) -> Result<bool, String> {
     if let Some(v) = onoff("tunnel") {
         cfg.tunnel_policy = v;
         cfg.no_tunnel = false;
+    }
+    if let Some(v) = s("wallShare") {
+        if !matches!(v.as_str(), "account" | "all" | "off") {
+            return Err("桌面壁纸的设置不对".into());
+        }
+        cfg.wall_share = v;
     }
     if let Some(v) = d["bridge"].as_bool() {
         cfg.no_bridge = !v;

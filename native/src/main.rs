@@ -135,7 +135,6 @@ fn run_agent() -> anyhow::Result<()> {
         perms::check_and_request();
     }
     access::init(&cfg);
-    wallpaper::spawn(&cfg);
     status::spawn_refresher();
     // 本机管理页（不带界面的版本用它看状态、改设置）
     webui::spawn(&cfg);

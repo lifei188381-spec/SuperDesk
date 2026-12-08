@@ -89,6 +89,12 @@ async function setOpt(name, on) {
   try { await invoke('set_host_option', { name, on }); lkMsg.value = Msg('已保存', true); } catch (e) { lkMsg.value = Msg(String(e)); }
   refresh();
 }
+const WALL_OPTS = [{ label: '只给同账号的', value: 'account' }, { label: '连进来的都给', value: 'all' }, { label: '都不给', value: 'off' }];
+async function setWall(mode) {
+  lkMsg.value = Msg();
+  try { await invoke('set_wall_share', { mode }); lkMsg.value = Msg('已保存', true); } catch (e) { lkMsg.value = Msg(String(e)); }
+  refresh();
+}
 async function setLock(which, v) {
   const connect = which === 'c' ? v : !!(s.value && s.value.lockConnect);
   const disconnect = which === 'd' ? v : !!(s.value && s.value.lockDisconnect);
@@ -172,6 +178,7 @@ const copyLan = () => s.value.lanGet && navigator.clipboard.writeText(s.value.la
       <div class="sw"><span class="grow"><b>连上先锁屏</b><small>对方需输入本机登录密码</small></span><n-switch :value="!!(s && s.lockConnect)" @update:value="(v) => setLock('c', v)" /></div>
       <div class="sw"><span class="grow"><b>断开后锁屏</b></span><n-switch :value="!!(s && s.lockDisconnect)" @update:value="(v) => setLock('d', v)" /></div>
       <div class="sw"><span class="grow"><b>连接浮窗</b><small>本机显示谁在看、可一键断开</small></span><n-switch :value="!!(s && s.indicator)" @update:value="(v) => setOpt('indicator', v)" /></div>
+      <div class="sw"><span class="grow"><b>桌面壁纸</b><small>对方设备列表里这台电脑的封面。远控时直接发给对方，不经服务器</small></span><n-select :value="(s && s.wallShare) || 'account'" :options="WALL_OPTS" size="small" style="width:150px" @update:value="setWall" /></div>
       <div class="sw"><span class="grow"><b>远控时静音</b><small>本机不出声，声音照传对方</small></span><n-switch :value="!!(s && s.muteLocal)" @update:value="(v) => setOpt('mute', v)" /></div>
       <p class="err" :class="{ 'ok-msg': lkMsg.ok }">{{ lkMsg.text }}</p>
     </n-card>

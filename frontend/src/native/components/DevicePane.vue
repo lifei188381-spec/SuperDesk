@@ -1,17 +1,19 @@
 <script>
-// 壁纸缓存在模块里，切换设备（组件重建）时还在
+// 壁纸缓存在模块里，切换设备（组件重建）时还在。壁纸不经服务器：远控那台设备时它直接发来、存在本机（wall_get 只读本机缓存），
+// 所以不登录也看得到以前存的；没连过的设备没有图，显示按系统区分的彩色底图
 import { reactive } from 'vue';
-import { st as gst, loggedIn as gLogged, invoke as ginv } from '../store';
-export const wallCache = reactive(new Map());
-let wallWarm = false;
-// 启动后把各台设备的壁纸预先取好（有磁盘缓存的几乎不花时间），切换设备时就能立刻显示；之后每分钟再看一遍
-export async function warmWalls() {
-  if (wallWarm || !gLogged.value || !gst.t) return; wallWarm = true;
-  for (const d of gst.t.devices) {
-    if (!d.wp || (wallCache.get(d.id) || {}).wp === d.wp) continue;
-    try { const r = await ginv('wall_get', { id: d.id, wp: d.wp }); if (r && r.data) wallCache.set(d.id, { wp: d.wp, data: r.data }); } catch (e) {}
-  }
-  setTimeout(() => { wallWarm = false; }, 60000);
+import { invoke as ginv } from '../store';
+export const wallCache = reactive(new Map());   // 设备码 → { at, data }；data 为空串表示本机没存
+const wallSeen = new Map();
+// 读一台设备的本机壁纸缓存：10 秒内读过的不重复读（刚远控完回来，过一会儿就换上新的）
+export async function readWall(id) {
+  if (Date.now() - (wallSeen.get(id) || 0) < 10000) return;
+  wallSeen.set(id, Date.now());
+  try {
+    const r = await ginv('wall_get', { id });
+    const have = wallCache.get(id), at = (r && r.at) || 0, data = (r && r.data) || '';
+    if (!have || have.at !== at || have.data !== data) wallCache.set(id, { at, data });
+  } catch (e) {}
 }
 </script>
 
@@ -30,6 +32,7 @@ import WolSetup from '@/common/WolSetup.vue';
 const props = defineProps({ d: { type: Object, required: true } });
 const d = computed(() => props.d);
 const isSelf = computed(() => d.value.id === selfId.value);
+const osKey = computed(() => ({ darwin: 'mac', macos: 'mac', win32: 'win', windows: 'win', linux: 'linux' })[d.value.platform] || 'pc');
 const can = computed(() => d.value.online && !isSelf.value);
 const kind = computed(() => (d.value.mine ? '同账号' : d.value.tag ? d.value.tag : d.value.admin ? '管理员可见' : '凭设备码访问'));
 const info = computed(() => {
@@ -74,26 +77,14 @@ function nameKey(e) {
   if (e.key === 'Escape') { name.value = d.value.remark || d.value.name; editing.value = false; nextTick(() => e.target.blur()); }
 }
 
-// ---------- 底图：优先用对方的桌面壁纸；没有壁纸的退回显示最后一帧画面 ----------
-const img = ref(''), when = ref('');
-let thumbAt = 0, wallBusy = '', timer = null;
+// ---------- 底图：本机存着的对方桌面壁纸；没有就是按系统区分的彩色底图 ----------
+const img = ref('');
+let timer = null;
 function loadBg() {
-  if (watching.value || !loggedIn.value) return;
-  const x = d.value, id = x.id;
-  if (x.wp) {
-    const c = wallCache.get(id);
-    if (c && c.wp === x.wp) { img.value = c.data; when.value = ''; }
-    else if (wallBusy !== id + x.wp) {
-      wallBusy = id + x.wp;
-      invoke('wall_get', { id, wp: x.wp }).then((r) => { if (r && r.data) { wallCache.set(id, { wp: x.wp, data: r.data }); if (d.value.id === id) img.value = r.data; } }).catch(() => {}).finally(() => setTimeout(() => (wallBusy = ''), 5000));
-    }
-  } else if (!isSelf.value && Date.now() - thumbAt > 30000) {
-    thumbAt = Date.now();
-    call({ type: 'thumb-get', device: id }).then((r) => {
-      if (d.value.id !== id || watching.value) return;
-      img.value = r ? r.data : ''; when.value = r ? '最后画面 · ' + ago(r.at) : '';
-    }).catch(() => {});
-  } else if (isSelf.value) { img.value = ''; when.value = ''; }
+  if (watching.value) return;
+  const id = d.value.id;
+  readWall(id);
+  img.value = (wallCache.get(id) || {}).data || '';
 }
 
 // ---------- 进入桌面 + 散开的四个功能 ----------
@@ -157,7 +148,6 @@ function stopWatch() {
   clearTimeout(helloTimer);
   if (!frame) return;
   frame.remove(); frame = null; watching.value = false; st.watching = false;
-  thumbAt = Date.now() - 27000;   // 3 秒后取刚才留下的最后一帧
 }
 function onMsg(e) {
   if (!frame || e.source !== frame.contentWindow || !e.data) return;
@@ -223,15 +213,16 @@ onMounted(() => {
     if (width > 0) pk.value = Math.round(Math.max(0.5, Math.min(1, width / 640, height / 360)) * 100) / 100;
   });
   if (pv.value) pvObs.observe(pv.value);
-  window.addEventListener('message', onMsg); loadBg(); warmWalls(); loadExtList(); timer = setInterval(() => { loadBg(); warmWalls(); loadExtList(); }, 2000); });
+  window.addEventListener('message', onMsg); loadBg(); loadExtList(); timer = setInterval(() => { loadBg(); loadExtList(); }, 2000); });
 onBeforeUnmount(() => { pvObs?.disconnect(); window.removeEventListener('message', onMsg); clearInterval(timer); stopWatch(); });
-watch(() => [d.value.wp, wallCache.get(d.value.id)], () => loadBg());
+watch(() => wallCache.get(d.value.id), () => loadBg());
 </script>
 
 <template>
   <div>
     <div ref="pv" class="pv" :class="{ dis: !can && !isSelf, fanopen: fan }" :style="{ '--k': pk }">
       <img v-if="img && !watching" :src="img">
+      <div v-else-if="!watching" class="oscover" :class="'os-' + osKey"><OsIcon :platform="d.platform" :size="84" /></div>
       <div class="shade"></div>
       <div v-show="!watching" class="ptop">
         <div class="grow" style="min-width:0">
@@ -259,7 +250,6 @@ watch(() => [d.value.wp, wallCache.get(d.value.id)], () => loadBg());
       </div>
       <span v-if="!can && !watching" class="hint">{{ isSelf ? '这是本机' : '设备离线' }}</span>
       <button v-if="d.wol && !d.online && !isSelf && !watching" class="wake" :disabled="waking" title="让绑定的代发设备发开机信号（这台电脑要开启网络唤醒）" @click.stop="wake">远程开机（经 {{ d.wolRelay }}）</button>
-      <span v-if="when && img && !watching" class="when">{{ when }}</span>
       <div v-if="can && !watching" class="enter" :class="{ open: fan }" @mouseleave="fan = false">
         <div class="fan">
           <button v-for="(b, i) in FAN" :key="b[0]" :style="fanPos(i)" @click="fan = false; run(b[2])"><i v-html="b[1]"></i><span>{{ b[0] }}</span></button>
@@ -318,6 +308,13 @@ watch(() => [d.value.wp, wallCache.get(d.value.id)], () => loadBg());
 <style scoped>
 .pv{position:relative;background:linear-gradient(135deg,#1c2430,#2b3a4d);border-radius:14px;overflow:hidden;aspect-ratio:16/9;max-height:62vh;width:100%;border:1px solid var(--line)}
 .pv img,.pv :deep(iframe){position:absolute;inset:0;width:100%;height:100%;border:0}
+/* 没有壁纸时的底图：按系统分颜色，中间一个系统图标。离线的压暗 */
+.oscover{position:absolute;inset:0;display:grid;place-items:center;background:linear-gradient(135deg,#3a4250,#232830);transition:filter .3s}
+.oscover.os-win{background:linear-gradient(135deg,#0a4fb8 0%,#1f86e8 55%,#58c1ff 100%)}
+.oscover.os-mac{background:linear-gradient(135deg,#4a3fc4 0%,#b55fb0 52%,#f4a261 100%)}
+.oscover.os-linux{background:linear-gradient(135deg,#1f2a36 0%,#3c4a57 50%,#e09a2b 130%)}
+.oscover :deep(.osi){border-radius:22px;box-shadow:0 8px 26px rgba(0,0,0,.28)}
+.pv.dis .oscover{filter:grayscale(.55) brightness(.7)}
 .pv img{object-fit:cover;transition:filter .3s,transform .3s}
 .pv :deep(iframe){z-index:4;background:#000}
 .shade{position:absolute;inset:0;background:linear-gradient(180deg,rgba(0,0,0,.42) 0%,rgba(0,0,0,0) 26%,rgba(0,0,0,0) 55%,rgba(0,0,0,.38) 100%);pointer-events:none}
@@ -376,7 +373,6 @@ watch(() => [d.value.wp, wallCache.get(d.value.id)], () => loadBg());
 .wake{position:absolute;bottom:16px;left:50%;transform:translateX(-50%);z-index:6;background:var(--accent,#A32931);color:#fff;border:0;padding:7px 18px;font:inherit;font-size:13.5px;border-radius:16px;cursor:pointer}
 .wake:disabled{opacity:.55;cursor:default}
 .stop{position:absolute;top:10px;right:12px;z-index:6;background:rgba(0,0,0,.6);color:#fff;border:0;padding:5px 12px;font:inherit;font-size:12.5px;border-radius:14px;cursor:pointer}
-.when{position:absolute;left:14px;bottom:10px;z-index:1;color:#e9ecef;font-size:11.5px;background:rgba(0,0,0,.45);padding:2px 8px;border-radius:8px;pointer-events:none}
 /* “进入桌面”和从它身上散开的功能按钮。.enter 这一块是悬停的范围：按钮散开后鼠标往上移过去不会收回 */
 .enter{position:absolute;left:50%;bottom:9%;transform:translateX(-50%);width:calc(460px * var(--k,1));max-width:96%;height:calc(190px * var(--k,1));z-index:3;display:flex;align-items:flex-end;justify-content:center;pointer-events:none}
 .enter.open{pointer-events:auto}

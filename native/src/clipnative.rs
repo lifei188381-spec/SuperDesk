@@ -127,6 +127,18 @@ pub fn handle(label: &str, wins: Vec<String>, req: Request<Vec<u8>>, respond: im
             crate::tunnel_client::pass_keep(&device, v["pass"].as_str().unwrap_or_default(), v["remember"] == true);
             respond(json_reply(json!({ "ok": true })))
         }
+        // 页面收齐了对方在会话里发来的桌面壁纸（已缩成小图）：缓存到本机，“我的设备”里那张大图用它。设备码取自窗口标签
+        "/wall" if req_get => {
+            let at = crate::wallpaper::cache_file(&device).and_then(|f| std::fs::metadata(f).ok()).and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis() as u64).unwrap_or(0);
+            respond(json_reply(json!({ "ok": true, "at": at })))
+        }
+        "/wall" => {
+            let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+            match crate::wallpaper::cache_put(&device, v["data"].as_str().unwrap_or_default()) {
+                Ok(()) => respond(json_reply(json!({ "ok": true }))),
+                Err(e) => respond(err_reply(&e)),
+            }
+        }
         // GET：上次 /read 读到的图片；POST：正文是 PNG，写进剪贴板
         "/image" if req_get => {
             let png = IMAGE.lock().unwrap().as_ref().map(|(_, p)| p.clone());

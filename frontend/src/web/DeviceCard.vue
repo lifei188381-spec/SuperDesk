@@ -50,8 +50,10 @@ onMounted(() => {
   io = new IntersectionObserver((es) => { if (es.some((e) => e.isIntersecting)) { seen.value = true; io.disconnect(); io = null; } }, { rootMargin: '240px' });
   io.observe(root.value);
 });
-onBeforeUnmount(() => { if (io) io.disconnect(); });
-watch([seen, () => props.d.wp, () => st.online], () => { if (seen.value) wantWall(props.d); }, { immediate: true });
+onBeforeUnmount(() => { if (io) io.disconnect(); clearInterval(wallT); });
+// 封面读的是这个浏览器里的缓存（远控时对方直接发来的），每半分钟看一眼有没有新的
+let wallT = null;
+watch(seen, (v) => { if (!v) return; wantWall(props.d); wallT = setInterval(() => wantWall(props.d), 30000); }, { immediate: true });
 </script>
 
 <template>

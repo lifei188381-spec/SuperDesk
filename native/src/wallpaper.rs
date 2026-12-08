@@ -1,4 +1,6 @@
-//! 把这台电脑的桌面壁纸传给服务器，控制端“我的设备”里用它做这台设备的大图（比截图清楚，也不会把桌面上开着的东西露出去）。
+//! 这台电脑的桌面壁纸：控制端“我的设备”里用它做这台设备的大图（比截图清楚，也不会把桌面上开着的东西露出去）。
+//! 不经服务器：远控会话里控制端要一次（控制通道的 {t:"wall"}），本机按设置决定给不给（默认只给同账号的），
+//! 给了以后由控制端缓存在它自己那台电脑上。
 //!
 //! Windows：系统把当前壁纸转存在每个用户的 Themes\\TranscodedWallpaper（一般是 JPEG）。被控端可能以系统服务身份运行，
 //! 所以不查注册表，直接在各用户目录里找最近改过的那份。
@@ -6,9 +8,7 @@
 //! 视频壁纸时不是一张图），而是把系统画壁纸的那个窗口截下来：它在桌面图标的下面，是单独的一层，截到的只有壁纸本身，
 //! 没有图标、小组件和任何开着的窗口。用的是被控端本来就有的录屏权限，不多要授权。要 macOS 14 及以上。
 use crate::config::Config;
-use sha2::{Digest, Sha256};
 use std::path::PathBuf;
-use std::time::Duration;
 
 #[cfg(windows)]
 fn find() -> Option<PathBuf> {
@@ -110,55 +110,70 @@ fn find() -> Option<PathBuf> {
     None
 }
 
-fn hex(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02x}")).collect()
+/// 控制端这边的缓存：连过的设备的壁纸（已经缩成小图的 data:image/… 文本），一台设备一个文件。
+/// 放在当前用户自己的缓存目录里（Windows 上配置在全机共享目录，普通用户不一定能写）。设备码可以是 `设备码@站点`
+pub fn cache_file(device: &str) -> Option<PathBuf> {
+    if !crate::sites::valid_key(device) && !(device.len() == 9 && device.bytes().all(|b| b.is_ascii_digit())) {
+        return None;
+    }
+    let name: String = device.chars().map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '_' }).collect();
+    let dir = dirs::cache_dir().map(|d| d.join("SuperDesk")).unwrap_or_else(|| crate::config::effective_path().with_file_name("cache")).join("wallcache");
+    Some(dir.join(format!("{name}.wall")))
 }
 
-/// 被控端启动后调用：先等半分钟，之后每 30 分钟看一次，壁纸换了（或还没传过）就上传
-pub fn spawn(cfg: &Config) {
-    let (server, id, secret) = (cfg.server.clone(), cfg.id.clone(), cfg.secret.clone());
-    std::thread::spawn(move || {
-        let mark = crate::config::path().with_file_name("wallpaper.sent");
-        std::thread::sleep(Duration::from_secs(30));
-        loop {
-            let mut failed = false;
-            let found = find();
-            if found.is_none() {
-                log::info!("没取到桌面壁纸（Windows：纯色背景或系统没有转存；macOS：见上一条），设备卡片会显示最后一帧画面");
-            }
-            if let Some(p) = found {
-                if let Ok(bytes) = std::fs::read(&p) {
-                    let ok_type = bytes.starts_with(&[0xff, 0xd8]) || bytes.starts_with(&[0x89, 0x50]);
-                    if !ok_type || bytes.len() >= 8 * 1024 * 1024 {
-                        log::info!("桌面壁纸 {} 不能用（{} KB，{}）", p.display(), bytes.len() / 1024, if ok_type { "太大" } else { "不是 JPEG/PNG" });
-                    }
-                    let sum = hex(&Sha256::digest(&bytes));
-                    // 标记里连服务器地址一起记：换了服务器要重新传
-                    let want = format!("{server}|{sum}");
-                    if ok_type && bytes.len() < 8 * 1024 * 1024 && std::fs::read_to_string(&mark).unwrap_or_default() != want {
-                        // 借同内网的桥上线的设备自己连不到服务器，要经桥去传（和自动更新一样）；以前没走桥，这类设备一直传不上壁纸
-                        let eff = crate::signaling::effective_server();
-                        let via = if eff.is_empty() { server.as_str() } else { eff.as_str() };
-                        let url = format!("{}/api/wallpaper", crate::update::http_base(via));
-                        let r = ureq::AgentBuilder::new().timeout(Duration::from_secs(60)).build()
-                            .post(&url).set("X-Device", &id).set("X-Secret", &secret).set("Content-Type", "application/octet-stream").send_bytes(&bytes);
-                        match r {
-                            Ok(_) => {
-                                log::info!("桌面壁纸已上传（{} KB）", bytes.len() / 1024);
-                                let _ = std::fs::write(&mark, want);
-                            }
-                            Err(e) => {
-                                log::info!("上传桌面壁纸失败（经 {via}）：{e}");
-                                failed = true;
-                            }
-                        }
-                    }
-                }
-            }
-            // 传失败了 5 分钟后再试，成功或没变化就半小时看一次
-            std::thread::sleep(Duration::from_secs(if failed { 300 } else { 1800 }));
+/// 远控窗口收齐了对方发来的壁纸、缩成小图后报上来：存进缓存
+pub fn cache_put(device: &str, data: &str) -> Result<(), String> {
+    if !data.starts_with("data:image/jpeg;base64,") && !data.starts_with("data:image/png;base64,") || data.len() > 900 * 1024 {
+        return Err("图片不对".into());
+    }
+    let f = cache_file(device).ok_or("设备码不对")?;
+    std::fs::create_dir_all(f.parent().unwrap()).map_err(|e| e.to_string())?;
+    std::fs::write(&f, data).map_err(|e| e.to_string())
+}
+
+/// 设置里的“桌面壁纸给谁”：account = 只给同账号的控制端（默认），all = 凭验证码 / 固定密码连进来的也给，off = 都不给
+pub fn share_mode(cfg: &Config) -> &'static str {
+    match cfg.wall_share.as_str() {
+        "all" => "all",
+        "off" => "off",
+        _ => "account",
+    }
+}
+
+/// 会话里控制端来要壁纸：按设置把关，给的话返回（图片内容, 类型）。`guest`：对方不是同账号的
+pub fn for_session(guest: bool) -> Result<(Vec<u8>, &'static str), String> {
+    let cfg = crate::config::read();
+    match share_mode(&cfg) {
+        "off" => return Err("这台设备设置了不提供桌面壁纸".into()),
+        "account" if guest => return Err("这台设备的桌面壁纸只给同账号的控制端".into()),
+        _ => {}
+    }
+    let p = find().ok_or("没取到桌面壁纸")?;
+    let bytes = std::fs::read(&p).map_err(|e| e.to_string())?;
+    let mime = if bytes.starts_with(&[0xff, 0xd8]) {
+        "image/jpeg"
+    } else if bytes.starts_with(&[0x89, 0x50]) {
+        "image/png"
+    } else {
+        return Err("桌面壁纸不是 JPEG / PNG".into());
+    };
+    if bytes.len() < 1000 || bytes.len() >= 8 * 1024 * 1024 {
+        return Err("桌面壁纸太大或是空的".into());
+    }
+    Ok((bytes, mime))
+}
+
+#[cfg(test)]
+mod share_tests {
+    #[test]
+    fn default_is_account_only() {
+        let mut c = crate::config::Config::default();
+        assert_eq!(super::share_mode(&c), "account");
+        for (v, want) in [("all", "all"), ("off", "off"), ("account", "account"), ("乱写", "account")] {
+            c.wall_share = v.into();
+            assert_eq!(super::share_mode(&c), want);
         }
-    });
+    }
 }
 
 #[cfg(all(test, target_os = "macos"))]

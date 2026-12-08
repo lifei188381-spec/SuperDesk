@@ -978,6 +978,7 @@ async fn input_loop(
     let mut notice_at = Instant::now() - Duration::from_secs(10);
     // 正在上传的隐私屏保图片
     let mut pimg: Vec<u8> = Vec::new();
+    let mut wall_asked = false;
     let mut auto_privacy_done = false;
     let mut tfocus_on = false;
     let cur_dc = dc.clone();
@@ -1110,6 +1111,32 @@ async fn input_loop(
                         let on = m["on"] == true;
                         let r = tokio::task::spawn_blocking(move || crate::localmute::set(on)).await.unwrap_or_else(|e| Err(e.to_string()));
                         let _ = dc.send_text(&security_state(r.err(), &who).to_string()).await;
+                    }
+                    // 控制端要这台电脑的桌面壁纸（它“我的设备”里的大图）：一场会话只给一次，给不给看本机设置（wallpaper.rs）。
+                    // 分块发（base64），慢慢发，不和画面抢带宽；控制端收齐后缓存在它自己那边，不经服务器
+                    "wall" if !wall_asked => {
+                        wall_asked = true;
+                        let (dc2, guest) = (dc.clone(), who.guest);
+                        tokio::spawn(async move {
+                            use base64::Engine as _;
+                            let r = tokio::task::spawn_blocking(move || crate::wallpaper::for_session(guest)).await.unwrap_or_else(|e| Err(e.to_string()));
+                            let (bytes, mime) = match r {
+                                Ok(x) => x,
+                                Err(why) => {
+                                    let _ = dc2.send_text(&json!({ "t": "wall", "ok": false, "why": why }).to_string()).await;
+                                    return;
+                                }
+                            };
+                            const CHUNK: usize = 30_000;
+                            let n = bytes.len().div_ceil(CHUNK);
+                            for (i, c) in bytes.chunks(CHUNK).enumerate() {
+                                let msg = json!({ "t": "wall", "ok": true, "i": i, "n": n, "mime": mime, "d": base64::engine::general_purpose::STANDARD.encode(c) });
+                                if dc2.send_text(&msg.to_string()).await.is_err() {
+                                    return;
+                                }
+                                tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+                            }
+                        });
                     }
                     "sec" => {
                         let _ = dc.send_text(&security_state(None, &who).to_string()).await;

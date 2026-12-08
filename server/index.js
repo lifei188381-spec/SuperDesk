@@ -505,33 +505,10 @@ async function handle(req, res) {
     return send(200, JSON.stringify({ token: makeToken(u), user: publicUser(u) }));
   }
 
-  // 设备上传自己的桌面壁纸（控制端“我的设备”里那张大图）。只认设备自己：要带设备码和设备私钥
+  // 桌面壁纸不再经服务器：远控会话里设备直接发给控制端，存在控制端本机。老版本被控端还会来传，收下丢掉、回个成功，免得它反复重试
   if (url.pathname === '/api/wallpaper' && req.method === 'POST') {
-    const id = String(req.headers['x-device'] || '');
-    const known = data.devices[id];
-    if (!known || !safeEq(sha256(String(req.headers['x-secret'] || '')), known.secret)) return send(403, JSON.stringify({ error: 'denied' }));
-    const chunks = [];
-    let size = 0;
-    let tooBig = false;
-    req.on('data', (c) => {
-      size += c.length;
-      if (size > 8 * 1024 * 1024) tooBig = true;
-      else chunks.push(c);
-    });
-    req.on('end', () => {
-      const buf = Buffer.concat(chunks);
-      const jpg = buf[0] === 0xff && buf[1] === 0xd8, png = buf[0] === 0x89 && buf[1] === 0x50;
-      if (tooBig || buf.length < 1000 || !(jpg || png)) return send(400, JSON.stringify({ error: 'bad image' }));
-      try {
-        fs.mkdirSync(WALL_DIR, { recursive: true, mode: 0o700 });
-        fs.writeFileSync(path.join(WALL_DIR, id), buf, { mode: 0o600 });
-        wallVer.set(id, { at: Date.now(), type: jpg ? 'image/jpeg' : 'image/png' });
-        broadcastDevices();
-        send(200, JSON.stringify({ ok: true }));
-      } catch (e) {
-        send(500, JSON.stringify({ error: String(e.message) }));
-      }
-    });
+    req.resume();
+    req.on('end', () => send(200, JSON.stringify({ ok: true, ignored: true })));
     return;
   }
 
@@ -1270,21 +1247,10 @@ const hosts = new Map(); // deviceId -> { ws, info }
 const newHostsByIp = new Map(); // 来源地址 → { day, n }：没带接入密钥的，当天新登记了几个设备码
 const clients = new Set();
 const sessions = new Map(); // sid -> { client, host }
-// 设备的桌面壁纸：每台设备一张，存在 server/wallpapers/设备码。wallVer 记录有没有、什么时候换的
-const WALL_DIR = path.join(DATA_DIR, 'wallpapers');
-const wallVer = new Map();
+// 桌面壁纸以前每台设备存一张在 <数据目录>/wallpapers/；现在不经服务器了，那个目录不再读也不再写，可以删掉
 try {
-  for (const f of fs.readdirSync(WALL_DIR)) {
-    if (!/^\d{9}$/.test(f)) continue;
-    const fd = fs.openSync(path.join(WALL_DIR, f), 'r');
-    const head = Buffer.alloc(2);
-    fs.readSync(fd, head, 0, 2, 0);
-    fs.closeSync(fd);
-    wallVer.set(f, { at: Math.round(fs.statSync(path.join(WALL_DIR, f)).mtimeMs), type: head[0] === 0x89 ? 'image/png' : 'image/jpeg' });
-  }
+  if (fs.existsSync(path.join(DATA_DIR, 'wallpapers'))) console.log('[提示] 桌面壁纸不再存在服务器上，旧目录可以删掉：' + path.join(DATA_DIR, 'wallpapers'));
 } catch {}
-// 画面缩略图：每个账号每台设备留最近一张，只放在内存里（不落盘，服务器重启就没了）
-const thumbs = new Map(); // 账号:设备码 -> { data, at }
 const anonConnects = new Map(); // 来源地址 -> 免登录入口最近发起连接的时间点（限速用）
 const guestTries = new Map(); // 账号 -> 最近凭密码访问别人设备的时间点（限速用）
 const pairTries = new Map(); // 设备码 -> 最近几轮短码配对的时间点（限速用）
@@ -1333,7 +1299,6 @@ const deviceList = (u) => {
       vip: (d && d.vip) || '', netOn: !!h && !!h.info.net,
       // 公网出口只给设备的主人看
       pub: (mine && h && h.info.pub) || '', seen: (d && d.last) || 0,
-      wp: (wallVer.get(id) || {}).at || 0,
       // 设备身份指纹（设备公钥的摘要，和对方客户端里显示的一致）。老版本设备没有
       fp: idFp(d && d.idKey),
       // 离线、报过网卡、绑定了代发设备、自己能控制：可以远程开机
@@ -1572,22 +1537,12 @@ function api(u, m, ip) {
       tx(target, { type: 'ext-ctrl', action: str(m.action, 20), pos: str(m.pos, 10), rot: str(m.rot, 10), ...(align !== undefined ? { align } : {}) });
       return { ok: true };
     }
-    case 'wallpaper-get': {
-      // 设备的桌面壁纸：自己有权限的设备，或者设备簿里记着的设备才给
-      const id = String(m.device || '');
-      const w = wallVer.get(id);
-      if (!w || !(canAccess(u, id) || bookOf(u)[id])) return null;
-      try {
-        return { wp: w.at, data: `data:${w.type};base64,${fs.readFileSync(path.join(WALL_DIR, id)).toString('base64')}` };
-      } catch {
-        return null;
-      }
-    }
-    case 'thumb-get': {
-      // 这台设备最近一次的画面缩略图（“我的设备”里预览框的默认画面）
-      const t = thumbs.get(u.id + ':' + String(m.device || ''));
-      return t ? { data: t.data, at: t.at } : null;
-    }
+    case 'wallpaper-get':
+      // 老版本控制端还会来要：壁纸不再经服务器（会话里设备直接给控制端），一律没有
+      return null;
+    case 'thumb-get':
+      // 画面缩略图这个功能已经去掉（服务器不再留任何画面）；老版本控制端还会来要，一律没有
+      return null;
     case 'device-bind': {
       // 客户端登录后把本机登记到这个账号名下。要带上设备私钥，证明这台设备确实在自己手里
       const d = data.devices[m.device];
@@ -2026,16 +1981,8 @@ wssSignal.on('connection', (ws, req) => {
     } else if (m.type === 'end') {
       const s = sessions.get(m.sid);
       if (s && (ws === s.client || ws === s.host)) endSession(m.sid, ws);
-    } else if (m.type === 'thumb' && role === 'client') {
-      // 控制端在会话中每隔一会儿交一张小图：必须是它自己正在进行的会话对应的设备
-      const s = sessions.get(m.sid);
-      const data = String(m.data || '');
-      if (!s || s.client !== ws || !s.devId || data.length > 240 * 1024 || !/^data:image\/jpeg;base64,[A-Za-z0-9+/=]+$/.test(data)) return;
-      const key = ws.user.id + ':' + s.devId;
-      thumbs.delete(key);
-      thumbs.set(key, { data, at: Date.now() });
-      // 总数封顶：超了就丢最旧的
-      if (thumbs.size > 400) thumbs.delete(thumbs.keys().next().value);
+    } else if (m.type === 'thumb') {
+      // 老版本控制端在会话中交的画面缩略图：功能已去掉，不收不存
     } else if (m.type === 'audit' && role === 'host') {
       // 被控端报上来的操作记录（远程终端的打开 / 关闭 / 被拒）：记在发起这次会话的账号名下
       const s = sessions.get(m.sid) || endedSessions.get(m.sid);

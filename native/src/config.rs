@@ -53,6 +53,9 @@ pub struct Config {
     /// 隐私屏：on 开（默认；同账号直接用，其他人要本机同意）/ off 关。老取值 allow、ask 算开，deny 算关
     #[serde(default)]
     pub privacy_policy: String,
+    /// 桌面壁纸给谁（wallpaper.rs）：空 / account = 只给同账号的控制端，all = 连进来的都给，off = 都不给
+    #[serde(default)]
+    pub wall_share: String,
     /// 隐私：不在本机显示“谁在观看 / 控制这台电脑”的浮窗（默认显示）
     #[serde(default)]
     pub hide_indicator: bool,
@@ -309,6 +312,9 @@ pub fn load_at(p: &std::path::Path) -> Result<Config> {
     }
     if let Some(v) = arg("--privacy-text") {
         cfg.privacy_text = v.chars().take(40).collect();
+    }
+    if let Some(v) = arg("--wall-share").filter(|v| matches!(v.as_str(), "account" | "all" | "off")) {
+        cfg.wall_share = v;
     }
     if let Some(v) = arg("--indicator").filter(|v| matches!(v.as_str(), "on" | "off")) {
         cfg.hide_indicator = v == "off";

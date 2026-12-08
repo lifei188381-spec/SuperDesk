@@ -80,6 +80,11 @@ table { border-collapse: collapse; width: 100%; } td, th { text-align: left; pad
         <label><input type="checkbox" id="fTunnel"> 端口隧道</label>
         <label><input type="checkbox" id="fBridge"> 内网桥接</label>
         <div class="hint">远程终端等于把这台机器的命令行交给能连进来的人；只想让别人用隧道时请关掉它。</div></div></div>
+      <div class="row"><label class="k" for="fWall">桌面壁纸</label><div class="v"><select id="fWall">
+        <option value="account">只给同账号的控制端</option>
+        <option value="all">连进来的都给</option>
+        <option value="off">都不给</option>
+        </select><div class="hint">控制端的设备列表里用它做这台设备的封面。远控时直接发给对方、存在对方电脑上，不经服务器。</div></div></div>
     </div>
 
     <div class="card">
@@ -204,7 +209,7 @@ table { border-collapse: collapse; width: 100%; } td, th { text-align: left; pad
     text('fKeyHint', s.hasKey ? '已设置。留空表示不改' : '没有设置。服务器要求接入密钥时才需要填');
     $('fMode').value = m; $('fPass').value = '';
     text('fPassHint', s.access.fixed ? '已设置。留空表示不改' : '还没有设置（至少 6 位）');
-    $('fTerm').checked = !!s.term; $('fTunnel').checked = !!s.tunnel; $('fBridge').checked = !!s.bridge;
+    $('fTerm').checked = !!s.term; $('fTunnel').checked = !!s.tunnel; $('fBridge').checked = !!s.bridge; $('fWall').value = s.wallShare || 'account';
     $('fNet').checked = !!n.want;
     $('fIce').value = s.iceExtra || ''; $('fExtra').value = s.serversExtra || '';
     $('fWebui').value = s.webui === 'lan' ? 'lan' : 'local'; $('fAdmin').value = '';
@@ -235,6 +240,7 @@ table { border-collapse: collapse; width: 100%; } td, th { text-align: left; pad
     if ($('fTerm').checked !== !!cur.term) b.term = $('fTerm').checked;
     if ($('fTunnel').checked !== !!cur.tunnel) b.tunnel = $('fTunnel').checked;
     if ($('fBridge').checked !== !!cur.bridge) b.bridge = $('fBridge').checked;
+    if ($('fWall').value !== (cur.wallShare || 'account')) b.wallShare = $('fWall').value;
     if ($('fNet').checked !== !!(cur.net || {}).want) b.net = $('fNet').checked;
     if ((v = $('fIce').value) !== (cur.iceExtra || '')) b.iceExtra = v;
     if ((v = $('fExtra').value) !== (cur.serversExtra || '')) b.serversExtra = v;

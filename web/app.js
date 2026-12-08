@@ -532,6 +532,77 @@ async function guestProve(device, pass) {
   const how = await SDPAIR.guest(device, pass, ctl, (data) => pairAsk(device, data));
   if (how === 'nogp') throw new Error('对方的客户端版本太旧，请让对方先升级');
 }
+// 对方的桌面壁纸（设备列表里那张封面）：不经服务器。连上后向对方要一次（控制通道 {t:'wall'}），对方按自己的设置决定给不给
+// （默认只给同账号的）；分块收齐后缩成小图，存在这台电脑上——客户端的窗口报给程序（clipnative 的 /wall），
+// 浏览器里存进 IndexedDB（控制台的设备卡片读的同一个库，见 frontend/src/web/walls.js）。一天内存过的不再要
+const wallKeep = (() => {
+  const DAY = 86400e3;
+  let dev = '', parts = null, total = 0, mime = '';
+  const viaApp = () => !!(EMBED && EMBED.clipBase);
+  const idb = (mode, fn) => new Promise((ok) => {
+    try {
+      const rq = indexedDB.open('sd-console', 1);
+      rq.onupgradeneeded = () => { try { rq.result.createObjectStore('walls'); } catch (e) {} };
+      rq.onerror = rq.onblocked = () => ok(null);
+      rq.onsuccess = () => {
+        try {
+          const tx = rq.result.transaction('walls', mode), r = fn(tx.objectStore('walls'));
+          r.onsuccess = () => ok(r.result == null ? null : r.result);
+          r.onerror = tx.onabort = () => ok(null);
+        } catch (e) { ok(null); }
+      };
+    } catch (e) { ok(null); }
+  });
+  const lastAt = async (id) => {
+    if (viaApp()) { try { return (await (await fetch(EMBED.clipBase + '/wall')).json()).at || 0; } catch (e) { return 0; } }
+    const hit = await idb('readonly', (s) => s.get(id));
+    return (hit && hit.at) || 0;
+  };
+  // 缩成 640×360（居中裁满），几十 KB
+  const shrink = async (url) => {
+    const img = new Image();
+    img.src = url;
+    await (img.decode ? img.decode() : new Promise((ok, err) => { img.onload = ok; img.onerror = err; }));
+    const W = 640, H = 360, iw = img.naturalWidth, ih = img.naturalHeight;
+    if (!iw || !ih) throw new Error('图片是空的');
+    const k = Math.max(W / iw, H / ih), sw = W / k, sh = H / k;
+    const c = document.createElement('canvas');
+    c.width = W; c.height = H;
+    const g = c.getContext('2d');
+    g.imageSmoothingQuality = 'high';
+    g.drawImage(img, (iw - sw) / 2, (ih - sh) / 2, sw, sh, 0, 0, W, H);
+    return c.toDataURL('image/jpeg', 0.82);
+  };
+  return {
+    async ask(id, send) {
+      dev = id; parts = null;
+      if (Date.now() - (await lastAt(id)) < DAY) return;
+      if (dev === id) send({ t: 'wall' });
+    },
+    async got(m) {
+      if (!dev) return;
+      if (!m.ok) { tele('log', 'wall.none', { why: String(m.why || '').slice(0, 60) }); return; }
+      const n = m.n | 0, i = m.i | 0;
+      if (i === 0) { parts = []; total = n; mime = m.mime === 'image/png' ? 'image/png' : 'image/jpeg'; }
+      if (!parts || n !== total || i !== parts.length || n < 1 || n > 400 || typeof m.d !== 'string') { parts = null; return; }
+      parts.push(m.d);
+      if (parts.length < total) return;
+      const id = dev, chunks = parts;
+      parts = null;
+      try {
+        const bin = chunks.map((d) => atob(d));
+        const blob = new Blob(bin.map((b) => Uint8Array.from(b, (ch) => ch.charCodeAt(0))), { type: mime });
+        const src = URL.createObjectURL(blob);
+        let url;
+        try { url = await shrink(src); } finally { URL.revokeObjectURL(src); }
+        if (!/^data:image\/jpeg;base64,/.test(url) || url.length > 600 * 1024) throw new Error('缩图失败');
+        if (viaApp()) await fetch(EMBED.clipBase + '/wall', { method: 'POST', body: JSON.stringify({ data: url }) });
+        else await idb('readwrite', (s) => s.put({ url, at: Date.now() }, id));
+        tele('log', 'wall.kept', { kb: Math.round(url.length / 1024), src: Math.round(blob.size / 1024) });
+      } catch (e) { tele('log', 'wall.fail', { err: String(e).slice(0, 80) }); }
+    },
+  };
+})();
 // 客户端的远控窗口：密码可以报回程序记在本机（clipnative 的 /pass，只在本机、不经服务器）
 const canKeep = () => !!(EMBED && EMBED.idn && EMBED.clipBase && !EMBED.preview);
 function keepPass(pass, remember) {
@@ -931,7 +1002,7 @@ const remote = (() => {
   // 观看模式：只看不动，键鼠和剪贴板都不发，只保留画质设置。
   // noCtl：设备的授权名单没给本控制端“键鼠控制”（协议第 3.5 节，设备回 {t:'scope'}），发了对方也不执行，同样不发
   let noCtl = false;
-  const send = (o) => dc && dc.readyState === 'open' && !((VIEW || noCtl) && o.t !== 'cfg' && o.t !== 'disp' && o.t !== 'cstat' && o.t !== 'audio' && o.t !== 'kf' && o.t !== 'sec') && dc.send(JSON.stringify(o));
+  const send = (o) => dc && dc.readyState === 'open' && !((VIEW || noCtl) && o.t !== 'cfg' && o.t !== 'disp' && o.t !== 'cstat' && o.t !== 'audio' && o.t !== 'kf' && o.t !== 'sec' && o.t !== 'wall') && dc.send(JSON.stringify(o));
   const setMsg = (t) => {
     msg.textContent = t || '';
     msg.hidden = !t;
@@ -1041,22 +1112,6 @@ const remote = (() => {
     diag: diagging(),
     // 远程终端：在普通浏览器里请被控端多开一条 term 通道（SuperDesk 自己的窗口另开独立终端窗口，不需要）
     term: !((EMBED && EMBED.tb) || VIEW) });
-  // 最后一帧缩略图：会话中每 20 秒交一张小图给服务器（只放在服务器内存里），“我的设备”页的预览框默认显示它
-  let thumbTick = 0;
-  function sendThumb() {
-    if (!sid || !video.videoWidth) return;
-    try {
-      // 设备卡片上铺满显示，480 宽太糊：先按 1280 宽、质量 0.75 出，超了再逐级缩小
-      for (const [w, q] of [[1280, 0.75], [960, 0.7], [640, 0.6]]) {
-        const c = document.createElement('canvas');
-        c.width = Math.min(w, video.videoWidth); c.height = Math.round((c.width * video.videoHeight) / video.videoWidth);
-        // 自己画画面时 <video> 里只有黑的占位画面，从画布取
-        c.getContext('2d').drawImage((wcRx && wcRx.source && wcRx.source()) || video, 0, 0, c.width, c.height);
-        const data = c.toDataURL('image/jpeg', q);
-        if (data.length < 230 * 1024) { sigSend({ type: 'thumb', sid, data }); break; }
-      }
-    } catch {}
-  }
   if (PREVIEW) {
     // 告诉外层页面“我加载出来了”：外层等不到这句话就知道嵌入被系统拦了，会改用独立窗口
     parent.postMessage({ sd: 'hello' }, '*');
@@ -1085,7 +1140,6 @@ const remote = (() => {
     $('#r-tabs').hidden = true;
     delete $('#r-display').dataset.cur;
     delete $('#r-display').dataset.n;
-    thumbTick = 0;
     setSwap(isMacLocal !== (device.platform === 'darwin') && swapWanted());
     setMsg('正在连接…');
     bar.classList.remove('hide');
@@ -1421,6 +1475,8 @@ const remote = (() => {
       }
       // 虚拟屏那边已经用询问框说过的不再弹；太长的（老版本客户端带整段诊断）只留开头
       if (m.error && window.vdErrShown !== m.error) toast(m.error.length > 140 ? m.error.slice(0, 140) + '…' : m.error, 6000);
+    } else if (m.t === 'wall') {
+      wallKeep.got(m);
     } else if (m.t === 'notice') {
       if (m.kick || /在本机断开/.test(m.text || '')) kicked = true;
       toast(m.text, 4000);   // 被控端的提示（比如正在等对方在本机确认，远程键鼠暂停）
@@ -1432,6 +1488,7 @@ const remote = (() => {
       // 被控端的属性和状态：连上时 "host" 一次说清（版本、编码格式、硬件编码、刷新率、真彩），之后真变了才发 "state"
       hostInfo = { ...(m.t === 'host' ? {} : hostInfo), ...m };
       delete hostInfo.t;
+      if (m.t === 'host' && lastDev && !EXTEND) wallKeep.ask(lastDev.id, send);
       profHost();
       if (m.c444 && typeof m.c444 === 'object') {
         hostC444 = m.c444;
@@ -1528,9 +1585,6 @@ const remote = (() => {
       if (['retry', 'relay', 'peer', 'h265', 'c444', 'relay-revert', 'peer-end', 'sig-lost', 'failed', 'closed'].includes(why)) tele('incident', 'sess.' + why, { msg: reason || (pendingReconnect && pendingReconnect.text) || why, device: lastDev && lastDev.id });
       tele('session', null);
     }
-    // 缩略图是给设备卡片用的：马上要原地重连就不截。截图要从显卡读回画面，显卡解码卡死时（H.265 退回 H.264 那种）
-    // 会把页面卡住十来秒，“结束”都发不出去
-    if (!pendingReconnect) sendThumb();
     if (sid) sigSend({ type: 'end', sid });
     clearInterval(statTimer);
     if (extPtr) extPtr.hidden = true;
@@ -1664,8 +1718,6 @@ const remote = (() => {
     // 把这边实际解出的情况回报给被控端（写进它的日志，排查“有数据但画面不动”用）
     statTick = (statTick + 1) % 2;
     if (statTick === 0) send({ t: 'cstat', fps, w, h, ...(hostInfo ? extraLive : extra) });
-    // 连上 3 秒后交第一张缩略图，之后每 20 秒一张
-    if (decoded && (++thumbTick === 3 || thumbTick % 20 === 0)) sendThumb();
     // 每 2 秒一条线路数据：没开诊断时只进本机的环形缓冲（不带逐条通路的明细），开了诊断照旧带明细实时上报
     if (statTick === 0) {
       const pairs = [];

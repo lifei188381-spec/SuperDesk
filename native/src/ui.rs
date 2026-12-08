@@ -86,6 +86,7 @@ fn get_state() -> Value {
         "privacyImage": crate::overlay::privacy_image().is_some(),
         "lockConnect": cfg.lock_on_connect,
         "indicator": !cfg.hide_indicator,
+        "wallShare": crate::wallpaper::share_mode(&cfg),
         "muteLocal": cfg.mute_local,
         // 显示设置被别的程序改了（不是本机的人在系统设置里改的）：首页提示恢复 / 保留
         "displayChanged": crate::vdisplay::guard_changed().map(|(from, to)| json!({ "from": from, "to": to })),
@@ -420,36 +421,18 @@ async fn tunnel_open(app: tauri::AppHandle, id: u64, title: Option<String>, plug
     Ok(format!("已用{what}打开 {local}"))
 }
 
-/// 取一台设备的桌面壁纸（“我的设备”里的大图）。本机磁盘上有缓存就直接用——文件名里带着壁纸的版本号，
-/// 对方换了壁纸版本号会变，自然取新的；没有缓存才向服务器要，要到后存下来。这样界面重启后不用再等
+/// 取一台设备的桌面壁纸（“我的设备”里的大图）：只读本机缓存。壁纸是远控那台设备时它直接发来的（clipnative 的 /wall），
+/// 不经服务器，所以没连过的设备没有图，不登录也照样能看以前缓存的
 #[tauri::command]
-async fn wall_get(id: String, wp: u64) -> R<Value> {
-    if id.len() != 9 || !id.bytes().all(|b| b.is_ascii_digit()) {
-        return Err("设备码不对".into());
-    }
-    let dir = config::effective_path().with_file_name("wallcache");
-    // 缓存放在当前用户自己的目录里（Windows 上配置在全机共享目录，普通用户不一定能写）
-    let dir = dirs::cache_dir().map(|d| d.join("SuperDesk").join("wallcache")).unwrap_or(dir);
-    let file = dir.join(format!("{id}-{wp}"));
-    if let Ok(data) = std::fs::read_to_string(&file) {
-        if data.starts_with("data:image/") {
-            return Ok(json!({ "wp": wp, "data": data }));
+fn wall_get(id: String) -> R<Value> {
+    let file = crate::wallpaper::cache_file(&id).ok_or("设备码不对")?;
+    match std::fs::read_to_string(&file) {
+        Ok(data) if data.starts_with("data:image/") => {
+            let at = std::fs::metadata(&file).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis() as u64).unwrap_or(0);
+            Ok(json!({ "at": at, "data": data }))
         }
+        _ => Ok(Value::Null),
     }
-    let r = crate::tunnel_client::request(json!({ "type": "wallpaper-get", "device": id })).await?;
-    if let Some(data) = r["data"].as_str() {
-        let _ = std::fs::create_dir_all(&dir);
-        // 这台设备以前的旧壁纸删掉
-        if let Ok(rd) = std::fs::read_dir(&dir) {
-            for e in rd.flatten() {
-                if e.file_name().to_string_lossy().starts_with(&format!("{id}-")) {
-                    let _ = std::fs::remove_file(e.path());
-                }
-            }
-        }
-        let _ = std::fs::write(dir.join(format!("{id}-{}", r["wp"].as_u64().unwrap_or(wp))), data);
-    }
-    Ok(r)
 }
 
 // ---------- 插件 ----------
@@ -1041,6 +1024,27 @@ async fn set_host_option(name: String, on: bool) -> R<()> {
     .map_err(es)?
 }
 
+/// 桌面壁纸给谁：account（只给同账号的控制端）/ all / off。被控端每次会话里现读配置，不用重启
+#[tauri::command]
+async fn set_wall_share(mode: String) -> R<()> {
+    if !matches!(mode.as_str(), "account" | "all" | "off") {
+        return Err("参数不对".into());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        #[cfg(windows)]
+        if crate::setup_win::is_installed() {
+            let args = vec!["--apply".to_string(), "--wall-share".into(), mode.clone()];
+            let code = crate::setup_win::run_elevated(&crate::setup_win::installed_exe(), &crate::setup_win::quote(&args)).map_err(es)?;
+            return if code == 0 { Ok(()) } else { Err("保存失败".into()) };
+        }
+        let mut cfg = config::load().map_err(es)?;
+        cfg.wall_share = mode;
+        cfg.save().map_err(es)
+    })
+    .await
+    .map_err(es)?
+}
+
 /// 隐私屏开 / 关：on / off
 #[tauri::command]
 async fn set_privacy_policy(policy: String) -> R<()> {
@@ -1395,7 +1399,7 @@ pub fn run() -> anyhow::Result<()> {
             sites_list, site_add, site_remove, site_login, site_logout, site_devices,
             get_state, open_console, open_browser, latest_version, save_settings, install_agent, uninstall_agent, open_perm, net_diagnose, tunnel_state, tunnel_login, tunnel_logout, tunnel_add, tunnel_remove, open_remote, book_set, book_remove, tunnel_register, set_access, refresh_code, net_quick, set_tunnel_policy, server_call, restart_if_updated, tunnel_rename, embed_params, set_control, tunnel_open, wall_get, plugins_list, plugin_install, plugin_remove, plugin_open,
             ident_forget, mesh_state, pass_check, pass_set, open_files, ft_state, ft_ls, ft_mkdir, ft_send, ft_cancel, ft_pause, ft_clear, ft_test_report, ft_places,
-            open_term, term_state, term_send, term_input, term_clip, term_test_report, set_term_policy, ice_extra_get, ice_extra_set, servers_extra_get, servers_extra_set, set_lock_policy, tunnels_in, set_privacy_policy, set_host_option, display_guard, set_privacy_look, privacy_preview, set_ui_theme
+            open_term, term_state, term_send, term_input, term_clip, term_test_report, set_term_policy, ice_extra_get, ice_extra_set, servers_extra_get, servers_extra_set, set_lock_policy, set_wall_share, tunnels_in, set_privacy_policy, set_host_option, display_guard, set_privacy_look, privacy_preview, set_ui_theme
         ])
         .setup(|app| {
             crate::tunnel_client::start();
