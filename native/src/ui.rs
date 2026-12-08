@@ -510,7 +510,7 @@ async fn net_quick() -> R<Value> {
 /// 在程序自己的窗口里远程控制一台设备：窗口直接进入会话，不经过登录页和设备列表。
 /// mode：office 办公 / game 游戏；view 只看不操作；files 连上后直接打开文件面板
 #[tauri::command]
-async fn open_remote(app: tauri::AppHandle, device: String, name: String, mode: String, view: bool, files: bool, pass: Option<String>) -> R<()> {
+async fn open_remote(app: tauri::AppHandle, device: String, name: String, mode: String, view: bool, files: bool, pass: Option<String>, remember: Option<bool>) -> R<()> {
     let cfg = config::read();
     let token = crate::tunnel_client::token();
     if token.is_empty() {
@@ -534,12 +534,15 @@ async fn open_remote(app: tauri::AppHandle, device: String, name: String, mode: 
     } else {
         WebviewUrl::External(format!("{server}/").parse().map_err(es)?)
     };
-    // 别人的设备要带访问密码：界面给了就用界面给的，否则用设备簿里记住的
-    let pass = pass.filter(|p| !p.is_empty()).unwrap_or_else(|| crate::tunnel_client::book()[device.as_str()]["pass"].as_str().unwrap_or_default().to_string());
+    // 谁的设备都要带验证码 / 固定密码：界面给了就用界面给的，否则用本机记住的。
+    // remember：密码不对时窗口里重新问，那个“记住密码”框默认勾不勾（记住过的、这次勾了的都默认勾上）
+    let saved = crate::tunnel_client::saved_pass(&device);
+    let remember = remember.unwrap_or(false) || !saved.is_empty();
+    let pass = pass.filter(|p| !p.is_empty()).unwrap_or(saved);
     let _ = files; // 老的“远控窗口里的文件面板”已经去掉，文件传输走独立窗口
     // tb：页面最上面那条工具栏怎么和窗口配合。macOS 上它就是窗口的标题栏（系统标题栏透明、不显示文字）；
     // 其他系统保留系统标题栏，那一条排在它下面
-    let embed = serde_json::json!({ "token": token, "device": device, "mode": mode, "view": view, "pass": pass, "tb": if cfg!(target_os = "macos") { "mac" } else { "win" },
+    let embed = serde_json::json!({ "token": token, "device": device, "mode": mode, "view": view, "pass": pass, "remember": remember, "tb": if cfg!(target_os = "macos") { "mac" } else { "win" },
         // server：信令和诊断上报往哪里连（本地页面没法按自己的地址推算）
         "server": server,
         // clip：本机程序可以替页面读写系统剪贴板（页面自己做不到，只能弹输入框）
@@ -1071,55 +1074,15 @@ fn book_set(id: String, patch: Value) {
 fn mesh_state() -> Value {
     crate::mesh::state()
 }
-/// 授权名单（authz.rs）：模式、已授权的控制端、待允许的
+/// 输密码的窗口点了“连接”：先和对方核对这个验证码 / 固定密码，对了并且勾了“记住密码”才记在本机（不同步到服务器）
 #[tauri::command]
-fn auth_state() -> Value {
-    crate::authz::state()
+async fn pass_check(device: String, pass: String, remember: bool) -> R<()> {
+    crate::tunnel_client::check_pass(&device, &pass, remember).await
 }
-/// 改授权名单：op = mode（value 是 auto / locked）/ allow / remove（value 是控制端公钥）/
-/// scope（value 是 “公钥=view,control,…”，权限范围见 authz::Scope；allow 也可以这样带范围）
+/// 改 / 清掉本机记住的某台设备的访问密码（pass 为空 = 清掉）
 #[tauri::command]
-async fn auth_set(op: String, value: String) -> R<()> {
-    let flag = match op.as_str() {
-        "mode" => "--auth-mode",
-        "allow" => "--auth-allow",
-        "remove" => "--auth-remove",
-        "scope" => "--auth-scope",
-        _ => return Err("参数不对".into()),
-    };
-    tauri::async_runtime::spawn_blocking(move || {
-        #[cfg(windows)]
-        if crate::setup_win::is_installed() {
-            let args = vec!["--apply".to_string(), flag.into(), value.clone()];
-            let code = crate::setup_win::run_elevated(&crate::setup_win::installed_exe(), &crate::setup_win::quote(&args)).map_err(es)?;
-            return if code == 0 { Ok(()) } else { Err("保存失败".into()) };
-        }
-        let _ = flag;
-        // 被控端每次连接时现读配置和名单，不用重启
-        let p = config::effective_path();
-        match op.as_str() {
-            "mode" => {
-                let mut cfg = config::load().map_err(es)?;
-                cfg.auth_mode = if value == "locked" { value } else { "auto".into() };
-                cfg.save().map_err(es)
-            }
-            "allow" => Ok(crate::authz::allow_at(&p, &value)),
-            "scope" => Ok(crate::authz::set_scope_at(&p, &value)),
-            _ => Ok(crate::authz::remove_at(&p, &value)),
-        }
-    })
-    .await
-    .map_err(es)?
-}
-/// 短码配对（pair.rs）：生成新的配对码（旧的作废）/ 读现在有效的那个（没有是 null）。
-/// scope：配对进来的控制端的权限范围（名字数组），不传是全部
-#[tauri::command]
-fn pair_code_new(scope: Option<Value>) -> R<Value> {
-    crate::pair::new_code_at(&config::effective_path(), crate::authz::Scope::from_json(&scope.unwrap_or(Value::Null)))
-}
-#[tauri::command]
-fn pair_code_status() -> Value {
-    crate::pair::status_at(&config::effective_path())
+fn pass_set(device: String, pass: String) {
+    crate::tunnel_client::pass_set(&device, &pass)
 }
 /// 忘掉钉住的这台设备的身份公钥（对方重装 / 重置后，核对过新指纹再点）
 #[tauri::command]
@@ -1172,7 +1135,7 @@ fn embed_params(app: tauri::AppHandle, device: String) -> R<Value> {
     if token.is_empty() {
         return Err("请先登录".into());
     }
-    let pass = crate::tunnel_client::book()[device.as_str()]["pass"].as_str().unwrap_or_default().to_string();
+    let pass = crate::tunnel_client::saved_pass(&device);
     let server = update::http_base(&cfg.server);
     // 和远控窗口一样用打包在程序里的页面（主窗口同源的 /r/），没有才从服务器加载
     let url = if app.asset_resolver().get("r/remote.html".into()).is_some() { "/r/remote.html?frame=1".to_string() } else { format!("{server}/?frame=1") };
@@ -1271,7 +1234,7 @@ pub fn run() -> anyhow::Result<()> {
             if let Some(device) = args.iter().position(|a| a == "--connect").and_then(|i| args.get(i + 1)).cloned() {
                 let (handle, view) = (app.clone(), args.iter().any(|a| a == "--view"));
                 tauri::async_runtime::spawn(async move {
-                    let _ = open_remote(handle, device.clone(), device, "office".into(), view, false, None).await;
+                    let _ = open_remote(handle, device.clone(), device, "office".into(), view, false, None, None).await;
                 });
             } else if !args.iter().any(|a| a == "--hidden") {
                 show_main(app);
@@ -1301,7 +1264,7 @@ pub fn run() -> anyhow::Result<()> {
         })
         .invoke_handler(tauri::generate_handler![
             get_state, open_console, open_browser, latest_version, save_settings, install_agent, uninstall_agent, open_perm, net_diagnose, tunnel_state, tunnel_login, tunnel_logout, tunnel_add, tunnel_remove, open_remote, book_set, book_remove, tunnel_register, set_access, refresh_code, net_quick, set_tunnel_policy, server_call, restart_if_updated, tunnel_rename, embed_params, set_control, tunnel_open, wall_get, plugins_list, plugin_install, plugin_remove, plugin_open,
-            ident_forget, auth_state, mesh_state, auth_set, pair_code_new, pair_code_status, open_files, ft_state, ft_ls, ft_mkdir, ft_send, ft_cancel, ft_pause, ft_clear, ft_test_report, ft_places,
+            ident_forget, mesh_state, pass_check, pass_set, open_files, ft_state, ft_ls, ft_mkdir, ft_send, ft_cancel, ft_pause, ft_clear, ft_test_report, ft_places,
             open_term, term_state, term_send, term_input, term_clip, term_test_report, set_term_policy, set_lock_policy, tunnels_in, set_privacy_policy, set_host_option, display_guard, set_privacy_look, privacy_preview, set_ui_theme
         ])
         .setup(|app| {
@@ -1312,7 +1275,7 @@ pub fn run() -> anyhow::Result<()> {
                 let view = args.iter().any(|a| a == "--view");
                 let handle = app.handle().clone();
                 tauri::async_runtime::spawn(async move {
-                    if let Err(e) = open_remote(handle, device.clone(), device, "office".into(), view, false, None).await {
+                    if let Err(e) = open_remote(handle, device.clone(), device, "office".into(), view, false, None, None).await {
                         log::warn!("打开远控窗口失败：{e}");
                     }
                 });

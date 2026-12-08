@@ -115,6 +115,12 @@ pub fn handle(label: &str, wins: Vec<String>, req: Request<Vec<u8>>, respond: im
                 None => respond(err_reply("签不了")),
             }
         }
+        // 页面核对密码成功后报上来：勾了“记住密码”就记在本机，没勾就忘掉以前记的（这次输的只留在内存里）。设备码取自窗口标签，页面改不了
+        "/pass" => {
+            let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+            crate::tunnel_client::pass_keep(&device, v["pass"].as_str().unwrap_or_default(), v["remember"] == true);
+            respond(json_reply(json!({ "ok": true })))
+        }
         // GET：上次 /read 读到的图片；POST：正文是 PNG，写进剪贴板
         "/image" if req_get => {
             let png = IMAGE.lock().unwrap().as_ref().map(|(_, p)| p.clone());

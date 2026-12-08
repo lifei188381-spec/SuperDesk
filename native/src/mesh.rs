@@ -853,16 +853,14 @@ fn real_env(cfg: &crate::config::Config) -> Env {
             }
         }),
         authorize: Box::new(|device, pk, name| {
+            // 对方的公钥和以前钉住的一致（第一次见就钉住）。授权名单已经去掉：能不能互通由服务器按账号定
+            // （net-peers 只给同账号、都开着组网的设备），这一期先这样，以后再给组网单独做设备之间的认证
+            let _ = name;
             crate::identity::pin_device(device, pk)?;
-            let who = if name.is_empty() { format!("设备 {device}") } else { format!("{name}（设备 {device}）") };
-            crate::authz::decide_net(crate::config::read().auth_mode == "locked", pk, &who).map_err(|e| {
-                // 给对方看的话换成组网的说法（authz 里那句是写给控制端的）
-                if e.starts_with(crate::authz::NOT_LISTED) {
-                    "对方是锁定模式，本机不在它的授权名单里。在本机的客户端里连它一次、输入它显示的配对码，把本机加进它的名单".to_string()
-                } else {
-                    format!("对方的授权名单里没有给本机“组网”权限（{e}）")
-                }
-            })
+            if !crate::authz::valid_pub(pk) {
+                return Err("对方出示的公钥格式不对".into());
+            }
+            Ok(())
         }),
         publish: Box::new(|v| {
             let _ = std::fs::write(state_path(), v.to_string());

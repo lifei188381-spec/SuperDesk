@@ -284,6 +284,8 @@ fn sync_userdata(ud: &Value) {
     match ud.get("book").filter(|v| v.is_object()) {
         Some(b) => {
             let _ = std::fs::write(file("book.json"), b.to_string());
+            // 服务器上还留着老的密码（老服务器）：book() 会把它挪到本机、从设备簿里去掉并同步回去
+            let _ = book();
         }
         None => {
             // 第一次用设备簿：把以前的“收藏”搬进来，归到“常用”这个分组
@@ -452,20 +454,13 @@ pub fn logout() {
 //   3. 直连一建成就把它换成这台设备的当前通道：之后的新连接都走直连；
 //      还在转发通道上的旧连接不打断，等它们自己结束后转发通道自动关闭。
 //   4. 直连这次没建成：只要转发通道还在用，就隔一阵再试（30 秒起，逐次加倍，最长 10 分钟）。
-/// 对方锁定、本机不在它的授权名单里：记下来，一分钟内不再去敲门。
-/// 以前每来一条本地连接就重新握手一次，对方的日志、服务器的会话记录被几秒一次地刷（实测一分钟十几次），
-/// 0.12.91 起对方还会为被拒的控制端在屏幕上亮配对码
-static NOT_LISTED: std::sync::LazyLock<Mutex<HashMap<String, (Instant, String)>>> = std::sync::LazyLock::new(Default::default);
+/// 没有记住的密码、或者记住的密码已经不对：记下来，一分钟内不再去敲门。
+/// 隧道每来一条本地连接就会建一次通道，拿着错的密码反复去试，会把对方的“连错 5 次锁 10 分钟”触发掉
+static NEED_PASS: std::sync::LazyLock<Mutex<HashMap<String, (Instant, String)>>> = std::sync::LazyLock::new(Default::default);
 
-/// 把“对方明确拒绝”的原因交给调用方；是“不在授权名单里”就顺手记下
-fn denied(device: &str, e: &str) -> String {
-    let why = e[DENIED.len()..].to_string();
-    if why.starts_with(crate::authz::NOT_LISTED) {
-        let msg = format!("对方还没有授权这台电脑：先远程控制它一次，按提示输入配对码，之后隧道就能用（{why}）");
-        NOT_LISTED.lock().unwrap().insert(device.to_string(), (Instant::now(), msg.clone()));
-        return msg;
-    }
-    why
+/// 把“对方明确拒绝”的原因交给调用方
+fn denied(_device: &str, e: &str) -> String {
+    e[DENIED.len()..].to_string()
 }
 
 async fn ensure_link(device: &str) -> Result<Link, String> {
@@ -474,7 +469,7 @@ async fn ensure_link(device: &str) -> Result<Link, String> {
     if let Some(l) = live() {
         return Ok(l);
     }
-    if let Some((_, msg)) = NOT_LISTED.lock().unwrap().get(device).filter(|(t, _)| t.elapsed() < Duration::from_secs(60)) {
+    if let Some((_, msg)) = NEED_PASS.lock().unwrap().get(device).filter(|(t, _)| t.elapsed() < Duration::from_secs(60)) {
         return Err(msg.clone());
     }
     // 同一台设备同时只让一个任务去建通道，其余的等它建好直接用
@@ -483,46 +478,14 @@ async fn ensure_link(device: &str) -> Result<Link, String> {
     if let Some(l) = live() {
         return Ok(l);
     }
-    let adopt = |l: Link| {
-        c.inner.lock().unwrap().links.insert(device.to_string(), l.clone());
-        l
-    };
-    // 调试开关：跳过点对点，直接走服务器转发
-    if std::env::var_os("SUPERDESK_TUNNEL_FORCE_TCP").is_some() {
-        return relay(device).await.map(adopt);
-    }
-    let dev = device.to_string();
-    let mut direct = c.rt.spawn(async move { p2p(&dev, P2P_WAIT).await });
-    let flat = |r: Result<Result<Link, String>, tokio::task::JoinError>| r.unwrap_or_else(|_| Err("建立直连的任务意外结束".into()));
-    let first = match tokio::time::timeout(Duration::from_secs(3), &mut direct).await {
-        Ok(r) => Some(flat(r)),
-        // 对方电脑上正在弹窗等人确认：这时不另开转发（那会再弹一次），等它出结果
-        Err(_) if c.inner.lock().unwrap().waiting.contains(device) => Some(flat((&mut direct).await)),
-        Err(_) => None,
-    };
-    match first {
-        Some(Ok(l)) => Ok(adopt(l)),
-        // 对方明确拒绝了：不再换别的路去试
-        Some(Err(e)) if e.starts_with(DENIED) => Err(denied(device, &e)),
-        Some(Err(e)) => {
-            log::info!("到 {device} 的点对点通道没建成（{e}），先走服务器转发，稍后在后台再试直连");
-            let l = relay(device).await.map_err(|e2| format!("点对点失败：{e}；服务器转发也失败：{e2}"))?;
-            spawn_upgrade(device, None);
-            Ok(adopt(l))
+    // 经服务器转发的隧道已经停用（带不了控制端身份、核对不了密码）：只走点对点（含打洞失败时的 TURN 中继）
+    match p2p(device, P2P_WAIT).await {
+        Ok(l) => {
+            c.inner.lock().unwrap().links.insert(device.to_string(), l.clone());
+            Ok(l)
         }
-        None => match relay(device).await {
-            Ok(l) => {
-                log::info!("到 {device} 的直连 3 秒内还没通，先走服务器转发，直连继续在后台建");
-                spawn_upgrade(device, Some(direct));
-                Ok(adopt(l))
-            }
-            // 转发也走不了：那就只能等直连的结果
-            Err(e2) => match flat(direct.await) {
-                Ok(l) => Ok(adopt(l)),
-                Err(e) if e.starts_with(DENIED) => Err(denied(device, &e)),
-                Err(e) => Err(format!("点对点失败：{e}；服务器转发也失败：{e2}")),
-            },
-        },
+        Err(e) if e.starts_with(DENIED) => Err(denied(device, &e)),
+        Err(e) => Err(e),
     }
 }
 
@@ -530,70 +493,6 @@ async fn ensure_link(device: &str) -> Result<Link, String> {
 const P2P_WAIT: Duration = Duration::from_secs(20);
 /// 每台设备一把“正在建通道”的锁
 static BUILDING: std::sync::LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> = std::sync::LazyLock::new(Default::default);
-/// 正在后台争取直连的设备（每台只跑一个任务）
-static UPGRADING: Mutex<std::collections::BTreeSet<String>> = Mutex::new(std::collections::BTreeSet::new());
-
-/// 后台把一台设备的通道从“服务器转发”换成直连。`pending` 是已经在建的那次直连（有的话先等它）
-fn spawn_upgrade(device: &str, pending: Option<tokio::task::JoinHandle<Result<Link, String>>>) {
-    if !UPGRADING.lock().unwrap().insert(device.to_string()) {
-        if let Some(h) = pending {
-            h.abort();
-        }
-        return;
-    }
-    let device = device.to_string();
-    client().rt.spawn(async move {
-        let mut pending = pending;
-        let mut delay = Duration::from_secs(30);
-        loop {
-            let r = match pending.take() {
-                Some(h) => h.await.unwrap_or_else(|_| Err("建立直连的任务意外结束".into())),
-                None => {
-                    tokio::time::sleep(delay).await;
-                    delay = (delay * 2).min(Duration::from_secs(600));
-                    // 转发通道已经不在了（断了，或已经换成直连）：不用再试，下次有人用隧道时会从头再走一遍
-                    let on_relay = client().inner.lock().unwrap().links.get(&device).is_some_and(|l| l.kind == "tcp" && !l.mux.is_closed());
-                    if !on_relay {
-                        break;
-                    }
-                    p2p(&device, P2P_WAIT).await
-                }
-            };
-            match r {
-                Ok(l) => {
-                    log::info!("到 {device} 的直连已建成（{}），之后的新连接改走它", l.kind);
-                    let old = client().inner.lock().unwrap().links.insert(device.clone(), l);
-                    if let Some(old) = old {
-                        retire(old);
-                    }
-                    break;
-                }
-                Err(e) if e.starts_with(DENIED) => break,
-                Err(e) => log::info!("后台再试到 {device} 的直连没成（{e}），{} 秒后再试", delay.as_secs()),
-            }
-        }
-        UPGRADING.lock().unwrap().remove(&device);
-    });
-}
-
-/// 被换下来的旧通道：上面的连接都结束后把它关掉（最长留一天）
-fn retire(old: Link) {
-    client().rt.spawn(async move {
-        let mut idle = 0;
-        for _ in 0..28800 {
-            tokio::time::sleep(Duration::from_secs(3)).await;
-            if old.mux.is_closed() {
-                return;
-            }
-            idle = if old.mux.active.load(Ordering::Relaxed) == 0 { idle + 1 } else { 0 };
-            if idle >= 2 {
-                break;
-            }
-        }
-        old.mux.shutdown();
-    });
-}
-
 const DENIED: &str = "DENIED:";
 
 async fn p2p(device: &str, wait: Duration) -> Result<Link, String> {
@@ -618,7 +517,8 @@ pub async fn open_session(
         let (stx, srx) = oneshot::channel();
         c.inner.lock().unwrap().pending_session = Some(stx);
         let mut msg = json!({ "type": "connect", "device": device, "opts": opts });
-        guest_proof(device, &out).await?.put(&mut msg);
+        guest_proof(device, &out).await?;
+        msg["gp"] = json!(true);
         out.send(msg.to_string()).map_err(|_| "还没有连上服务器")?;
         tokio::time::timeout(Duration::from_secs(8), srx).await.map_err(|_| "服务器没有回应")?.map_err(|_| "已取消")??
     };
@@ -653,7 +553,8 @@ async fn p2p_inner(device: &str, wait: Duration) -> Result<Link, String> {
         let (stx, srx) = oneshot::channel();
         c.inner.lock().unwrap().pending_session = Some(stx);
         let mut msg = json!({ "type": "connect", "device": device, "opts": { "tunnel": true } });
-        guest_proof(device, &out).await?.put(&mut msg);
+        guest_proof(device, &out).await?;
+        msg["gp"] = json!(true);
         out.send(msg.to_string()).map_err(|_| "还没有连上服务器")?;
         tokio::time::timeout(Duration::from_secs(8), srx).await.map_err(|_| "服务器没有回应")?.map_err(|_| "已取消")??
     };
@@ -781,43 +682,6 @@ async fn p2p_inner(device: &str, wait: Duration) -> Result<Link, String> {
         client().inner.lock().unwrap().routes.remove(&sid);
     });
     Ok(Link { mux: m, kind: if relayed { "relay" } else { "direct" }, until })
-}
-
-async fn relay(device: &str) -> Result<Link, String> {
-    // 这条路上的数据经服务器转发、没有端到端加密：对方锁定时不接受（设备列表里的 norelay），不去试；
-    // 凭密码访问、而对方能不经服务器核对密码的设备也不走——走的话密码得写在地址里交给服务器
-    let (norelay, mine) = {
-        let g = client().inner.lock().unwrap();
-        let d = g.devices.iter().find(|d| d["id"] == device);
-        (d.is_some_and(|d| d["norelay"] == true), d.is_some_and(|d| d["acc"] == true || d["mine"] == true || d["admin"] == true))
-    };
-    if norelay {
-        return Err("对方开了锁定模式，端口隧道只走点对点".into());
-    }
-    if !mine && !saved_pass(device).is_empty() && gp_seen(device) {
-        return Err("凭密码访问的设备只走点对点（不把密码交给服务器）".into());
-    }
-    let token = client().inner.lock().unwrap().token.clone();
-    let server = config::read().server;
-    let pass: String = saved_pass(device).bytes().map(|b| format!("%{b:02X}")).collect();
-    let url = format!("{}/tunnel?token={token}&device={device}&pass={pass}", server.trim_end_matches('/'));
-    let (ws, _) = tokio::time::timeout(Duration::from_secs(10), tokio_tungstenite::connect_async(&url))
-        .await
-        .map_err(|_| "连接服务器超时".to_string())?
-        .map_err(|e| e.to_string())?;
-    let (tx, rx, guard) = mux::link_ws(ws);
-    let m = Mux::new(tx);
-    let m2 = m.clone();
-    tokio::spawn(async move {
-        let _link = guard;
-        // 通道被 shutdown()（换成了直连、或者发现它已经死了）时也要退出，底层连接才会真正关掉
-        tokio::select! {
-            _ = m2.clone().run(rx, false) => {}
-            _ = m2.stopped() => {}
-        }
-        m2.shutdown();
-    });
-    Ok(Link { mux: m, kind: "tcp", until: None })
 }
 
 // ---------------- 本地端口 ----------------
@@ -949,9 +813,74 @@ fn old_favorites() -> Vec<Value> {
 }
 
 /// 设备簿：这个账号对每台设备记的东西——备注名 remark、分组标记 tag、最近连接时间 last、
-/// 记住的访问密码 pass（别人的设备才有）、以及设备离线时用来显示的 name / platform。跟着账号走
+/// 以及设备离线时用来显示的 name / platform。跟着账号走。
+/// 访问密码不在这里（以前在，跟着账号同步到了服务器）：记在本机的 passes.json，见 `saved_pass`
 pub fn book() -> Value {
-    std::fs::read(file("book.json")).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).filter(|v| v.is_object()).unwrap_or_else(|| json!({}))
+    let mut b = std::fs::read(file("book.json")).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).filter(|v| v.is_object()).unwrap_or_else(|| json!({}));
+    // 老设备簿里的密码：挪到本机的密码表，设备簿里去掉，再同步一次（服务器那边也就没了）
+    let old: Vec<(String, String)> = b.as_object().into_iter().flatten().filter_map(|(id, e)| Some((id.clone(), e["pass"].as_str()?.to_string()))).collect();
+    if !old.is_empty() {
+        let mut p = passes();
+        for (id, pass) in &old {
+            if p[id.as_str()].is_null() && !pass.is_empty() {
+                p[id.as_str()] = json!(pass);
+            }
+            b[id.as_str()].as_object_mut().map(|o| o.remove("pass"));
+        }
+        save_passes(&p);
+        save_book(&b);
+    }
+    b
+}
+
+/// 本机记住的访问密码（设备码 → 验证码或固定密码）。只存在这台电脑上，不跟着账号同步；文件只有本人能读。
+/// 连接成功、并且输密码时勾了“记住密码”才记；核对时发现不对就忘掉
+fn passes() -> Value {
+    std::fs::read(file("passes.json")).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).filter(|v| v.is_object()).unwrap_or_else(|| json!({}))
+}
+fn save_passes(p: &Value) {
+    let _ = std::fs::write(file("passes.json"), p.to_string());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(file("passes.json"), std::fs::Permissions::from_mode(0o600));
+    }
+}
+/// 输密码时没勾“记住密码”的：只留在内存里，这次运行期间文件、终端、隧道还能用，退出程序就没了
+static SESSION_PASS: std::sync::LazyLock<Mutex<HashMap<String, String>>> = std::sync::LazyLock::new(Default::default);
+
+/// 记住 / 忘掉一台设备的访问密码（pass 为空 = 忘掉，连同内存里的）
+pub fn pass_set(device: &str, pass: &str) {
+    if device.len() != 9 || !device.bytes().all(|b| b.is_ascii_digit()) {
+        return;
+    }
+    SESSION_PASS.lock().unwrap().remove(device);
+    let mut p = passes();
+    let pass = pass.trim();
+    if pass.is_empty() {
+        p.as_object_mut().map(|o| o.remove(device));
+    } else {
+        p[device] = json!(pass.chars().take(64).collect::<String>());
+    }
+    save_passes(&p);
+    NEED_PASS.lock().unwrap().remove(device);
+}
+/// 核对通过的密码：勾了“记住密码”记进本机；没勾的忘掉以前记的，这次输的只留在内存里
+pub fn pass_keep(device: &str, pass: &str, remember: bool) {
+    if remember {
+        pass_set(device, pass);
+    } else {
+        pass_set(device, "");
+        if !pass.trim().is_empty() {
+            SESSION_PASS.lock().unwrap().insert(device.to_string(), pass.trim().to_string());
+        }
+    }
+}
+/// 哪些设备有密码可用（记住的 + 这次运行里输过的；只给“有没有”，密码本身不交给界面）
+fn pass_flags() -> Vec<String> {
+    let mut v: Vec<String> = passes().as_object().map(|o| o.keys().cloned().collect()).unwrap_or_default();
+    v.extend(SESSION_PASS.lock().unwrap().keys().filter(|k| !v.contains(k)).cloned().collect::<Vec<_>>());
+    v
 }
 
 fn save_book(b: &Value) {
@@ -972,7 +901,12 @@ pub fn book_set(id: &str, patch: &Value) {
     let mut b = book();
     let mut e = b.get(id).cloned().filter(|v| v.is_object()).unwrap_or_else(|| json!({}));
     for (k, v) in patch.as_object().into_iter().flatten() {
-        if !matches!(k.as_str(), "name" | "platform" | "remark" | "tag" | "pass" | "last") {
+        // 密码不进设备簿：改记在本机（界面老写法还会把它放在 patch 里）
+        if k == "pass" {
+            pass_set(id, v.as_str().unwrap_or_default());
+            continue;
+        }
+        if !matches!(k.as_str(), "name" | "platform" | "remark" | "tag" | "last") {
             continue;
         }
         if v.is_null() || v == "" {
@@ -996,42 +930,16 @@ pub fn book_remove(id: &str) {
     save_book(&b);
 }
 
-/// 连别人的设备时用的、记住的访问密码（自己账号的设备不需要）
-fn saved_pass(device: &str) -> String {
-    book()[device]["pass"].as_str().unwrap_or_default().to_string()
+/// 连一台设备时用的、本机记住的访问密码
+pub fn saved_pass(device: &str) -> String {
+    if let Some(p) = SESSION_PASS.lock().unwrap().get(device) {
+        return p.clone();
+    }
+    passes()[device].as_str().unwrap_or_default().to_string()
 }
 
-/// 连别人的设备前怎么证明自己知道密码
-enum GuestProof {
-    /// 自己账号的设备，或者没记密码：什么都不带
-    None,
-    /// 密码已经和对方直接核对过（不经服务器），connect 里只带个标记
-    Proved,
-    /// 对方版本太旧，只会让服务器把密码带过去
-    Plain(String),
-}
-impl GuestProof {
-    fn put(self, msg: &mut Value) {
-        match self {
-            Self::None => {}
-            Self::Proved => msg["gp"] = json!(true),
-            Self::Plain(p) => msg["pass"] = json!(p),
-        }
-    }
-}
-
-/// 核对过一次“不经服务器”的设备记在本机（不跟着账号同步）：之后服务器再说“这台设备太旧、把密码明文发来”就不信了
-fn gp_seen(device: &str) -> bool {
-    std::fs::read(file("gp-seen.json")).ok().and_then(|b| serde_json::from_slice::<Vec<String>>(&b).ok()).is_some_and(|v| v.iter().any(|d| d == device))
-}
-fn gp_mark(device: &str) {
-    if gp_seen(device) {
-        return;
-    }
-    let mut v: Vec<String> = std::fs::read(file("gp-seen.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-    v.push(device.to_string());
-    let _ = std::fs::write(file("gp-seen.json"), json!(v).to_string());
-}
+/// 没有密码时给的话（界面据此弹出输密码的窗口）
+pub const NEED_PASS_MSG: &str = "需要这台设备的验证码或固定密码";
 
 /// 访客密码核对里的一问一答：经服务器转给设备，按这一轮的编号等应答
 async fn pair_ask(device: &str, out: &mpsc::UnboundedSender<String>, data: Value) -> Result<Value, String> {
@@ -1047,25 +955,50 @@ async fn pair_ask(device: &str, out: &mpsc::UnboundedSender<String>, data: Value
     r
 }
 
-/// 连别人的设备前：拿记住的验证码 / 访问密码和对方跑一轮 CPace（协议第 3.6 节），密码不经过服务器。
-/// 对方核对通过后给本机的公钥记一张通行票，随后的会话凭 answer 上的身份签名兑掉
-async fn guest_proof(device: &str, out: &mpsc::UnboundedSender<String>) -> Result<GuestProof, String> {
-    let pass = saved_pass(device).trim().to_string();
-    let mine = client().inner.lock().unwrap().devices.iter().any(|d| d["id"] == device && (d["acc"] == true || d["mine"] == true || d["admin"] == true));
-    if pass.is_empty() || mine {
-        return Ok(GuestProof::None);
+/// 连设备前：拿本机记住的验证码 / 固定密码和对方跑一轮 CPace（协议第 3.6 节），密码不经过服务器。
+/// 对方核对通过后给本机的公钥记一张通行票，随后的会话凭 answer 上的身份签名兑掉；connect 里只带 gp 标记。
+/// 自己账号的设备也一样要过这一关。没记密码、或者记的密码已经不对，返回 NEED_PASS_MSG 开头的话（记的不对的同时忘掉它）
+async fn guest_proof(device: &str, out: &mpsc::UnboundedSender<String>) -> Result<(), String> {
+    let pass = saved_pass(device);
+    if pass.is_empty() {
+        let msg = format!("{NEED_PASS_MSG}：在“我的设备”里连它一次，输密码时勾上“记住密码”");
+        NEED_PASS.lock().unwrap().insert(device.to_string(), (Instant::now(), msg.clone()));
+        return Err(msg);
     }
-    let Some(ctl) = crate::identity::public(&config::read().sk) else { return Ok(GuestProof::Plain(pass)) };
+    match prove(device, &pass, out).await {
+        Err(e) if e.wrong => {
+            log::warn!("记住的 {device} 的访问密码不对了（{}），已经忘掉", e.msg);
+            pass_set(device, "");
+            let msg = format!("{NEED_PASS_MSG}：记住的密码不对了（{}），请重新输入", e.msg);
+            NEED_PASS.lock().unwrap().insert(device.to_string(), (Instant::now(), msg.clone()));
+            Err(msg)
+        }
+        r => r.map_err(|e| e.msg),
+    }
+}
+
+/// 核对失败：wrong = 对方明确说密码不对（不是网络、版本这类问题）
+struct ProveErr {
+    msg: String,
+    wrong: bool,
+}
+impl From<String> for ProveErr {
+    fn from(msg: String) -> Self {
+        Self { msg, wrong: false }
+    }
+}
+
+/// 拿 pass 和对方核对一次
+async fn prove(device: &str, pass: &str, out: &mpsc::UnboundedSender<String>) -> Result<(), ProveErr> {
+    let pass = pass.trim().to_string();
+    let Some(ctl) = crate::identity::public(&config::read().sk) else { return Err("本机还没有身份密钥".to_string().into()) };
     let sid = crate::pake::new_sid();
     let hello = pair_ask(device, out, json!({ "v": 1, "k": "guest", "step": 0, "sid": sid })).await?;
     if hello["code"] == "nogp" {
-        if gp_seen(device) {
-            return Err("这台设备以前是不经服务器核对密码的，现在服务器却说它不支持：为了不把密码交给服务器，已中止".into());
-        }
-        return Ok(GuestProof::Plain(pass));
+        return Err("对方的客户端版本太旧，请让对方先升级".to_string().into());
     }
     if let Some(e) = hello["err"].as_str() {
-        return Err(e.to_string());
+        return Err(e.to_string().into());
     }
     let has = |k: &str| hello["kinds"].as_array().is_some_and(|a| a.iter().any(|x| x == k));
     let digits: String = pass.chars().filter(|c| !c.is_whitespace()).collect();
@@ -1079,15 +1012,15 @@ async fn guest_proof(device: &str, out: &mpsc::UnboundedSender<String>) -> Resul
         tries.push(("fixed", format!("f:{}", crate::access::hash(hello["salt"].as_str().unwrap_or_default(), &pass))));
     }
     if tries.is_empty() {
-        return Err(if has("temp") { "对方只认 6 位数字的验证码" } else { "对方不接受凭设备码访问" }.into());
+        return Err(ProveErr { msg: if has("temp") { "对方只认 6 位数字的验证码" } else { "对方没有可用的验证方式" }.into(), wrong: true });
     }
-    let mut last = String::from("验证码或访问密码不对");
+    let mut last = String::from("验证码或固定密码不对");
     for (kind, secret) in tries {
         let sid = crate::pake::new_sid();
         let b = crate::pake::begin_as("guest", &secret, device, &sid, &ctl, &crate::pake::random_scalar());
         let r = pair_ask(device, out, json!({ "v": 1, "k": "guest", "step": 1, "sid": sid, "ctl": ctl, "kind": kind, "y": b.y })).await?;
         if let Some(e) = r["err"].as_str() {
-            return Err(e.to_string());
+            return Err(e.to_string().into());
         }
         let dev = r["dev"].as_str().unwrap_or_default();
         let Some(mac) = crate::pake::finish_as("guest", &b, &sid, &ctl, dev, r["y"].as_str().unwrap_or_default(), r["mac"].as_str().unwrap_or_default()) else {
@@ -1095,14 +1028,24 @@ async fn guest_proof(device: &str, out: &mpsc::UnboundedSender<String>) -> Resul
         };
         let done = pair_ask(device, out, json!({ "v": 1, "k": "guest", "step": 3, "sid": sid, "mac": mac })).await?;
         if done["ok"] == true {
-            gp_mark(device);
-            return Ok(GuestProof::Proved);
+            return Ok(());
         }
         if let Some(e) = done["err"].as_str() {
             last = e.to_string();
         }
     }
-    Err(last)
+    Err(ProveErr { msg: last, wrong: true })
+}
+
+/// 界面输密码的窗口：先拿这个密码和对方核对一次，对了（并且勾了“记住密码”）才记下来
+pub async fn check_pass(device: &str, pass: &str, remember: bool) -> Result<(), String> {
+    let out = client().inner.lock().unwrap().out.clone().ok_or("还没有连上服务器")?;
+    if pass.trim().is_empty() {
+        return Err("请输入验证码或固定密码".into());
+    }
+    prove(device, pass, &out).await.map_err(|e| e.msg)?;
+    pass_keep(device, pass, remember);
+    Ok(())
 }
 
 pub fn state() -> Value {
@@ -1127,7 +1070,7 @@ pub fn state() -> Value {
             })
         })
         .collect();
-    json!({ "state": g.state, "message": g.message, "devices": g.devices, "tunnels": tunnels, "book": book(), "user": g.user })
+    json!({ "state": g.state, "message": g.message, "devices": g.devices, "tunnels": tunnels, "book": book(), "passes": pass_flags(), "user": g.user })
 }
 
 /// 一条隧道的类型、本机端口和目标（“打开”按钮用）

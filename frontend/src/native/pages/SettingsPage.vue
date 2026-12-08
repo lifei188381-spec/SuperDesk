@@ -1,7 +1,7 @@
 <script setup>
 // 设置：本机、来访验证、远程功能（隐私屏 / 终端 / 隧道的开关）、隐私屏样式、安全、外观、内网安装、插件、登录密码
-import { ref, computed, watch, onMounted, onUnmounted } from 'vue';
-import { NCard, NButton, NInput, NRadioGroup, NRadio, NTag, NSwitch, NSelect, NCheckboxGroup, NCheckbox } from 'naive-ui';
+import { ref, computed, watch, onMounted } from 'vue';
+import { NCard, NButton, NInput, NRadioGroup, NRadio, NTag, NSwitch, NSelect } from 'naive-ui';
 import { st, loggedIn, invoke, call, refresh, syncPlugins } from '../store';
 import { toast, themeState, setTheme } from '@/common/theme';
 
@@ -83,43 +83,6 @@ async function setLook(patch) {
 // ---------- 安全：连上先锁屏 / 断开后锁屏 / 连接浮窗 / 远控时静音 ----------
 const lkMsg = ref(Msg());
 
-// ---------- 已授权的控制端（被控端本机的授权名单，见 native/src/authz.rs）----------
-const az = ref({ locked: false, controllers: [], pending: [] }), azMsg = ref(Msg());
-async function azLoad() { try { az.value = await invoke('auth_state'); } catch {} }
-async function azSet(op, value, okText) {
-  azMsg.value = Msg();
-  try { await invoke('auth_set', { op, value }); azMsg.value = Msg(okText || '已保存', true); } catch (e) { azMsg.value = Msg(String(e)); }
-  azLoad();
-}
-const azWhen = (t) => (t ? new Date(t * 1000).toLocaleString() : '—');
-azLoad();
-// 权限范围（协议第 3.5 节）：每个已授权的控制端能做什么。能键鼠就一定能看画面，这一条由被控端补上
-const scopeNames = [['view', '看画面'], ['control', '键鼠'], ['term', '终端'], ['file', '文件'], ['tunnel', '隧道'], ['net', '组网']];
-function azScope(c, list) {
-  const v = list.includes('control') && !list.includes('view') ? ['view', ...list] : list;
-  c.scope = v;
-  azSet('scope', c.pub + '=' + v.join(','), v.length ? '权限已改' : '已改成什么都不能做（相当于暂停授权）');
-}
-// 配对码带的权限范围：配对进来的控制端就是这个范围
-const pcPresets = [
-  { label: '完全控制', value: 'all' },
-  { label: '只看画面', value: 'view' },
-  { label: '键鼠控制', value: 'view,control' },
-  { label: '只传文件', value: 'file' },
-];
-const pcScope = ref('all');
-// 配对码（native/src/pair.rs）：新控制端凭它加进名单，不用在这里核对指纹。有码时每 3 秒刷一次，配对成功后名单里马上能看到
-const pc = ref(null);
-async function pcLoad() { try { pc.value = await invoke('pair_code_status'); } catch {} }
-async function pcNew() {
-  azMsg.value = Msg();
-  const scope = pcScope.value === 'all' ? null : pcScope.value.split(',');
-  try { pc.value = await invoke('pair_code_new', { scope }); } catch (e) { azMsg.value = Msg(String(e)); }
-}
-const pcTime = (t) => new Date(t * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-pcLoad();
-const pcTimer = setInterval(() => { if (pc.value) { pcLoad(); azLoad(); } }, 3000);
-onUnmounted(() => clearInterval(pcTimer));
 async function setOpt(name, on) {
   lkMsg.value = Msg();
   try { await invoke('set_host_option', { name, on }); lkMsg.value = Msg('已保存', true); } catch (e) { lkMsg.value = Msg(String(e)); }
@@ -161,7 +124,7 @@ const copyLan = () => s.value.lanGet && navigator.clipboard.writeText(s.value.la
     </n-card>
 
     <n-card title="来访验证">
-      <div class="muted">同账号免验证；其他人凭设备码来访时按此核对，连错 5 次锁 10 分钟。</div>
+      <div class="muted">谁要连这台电脑都要按这里核对，同账号的设备也一样，连错 5 次锁 10 分钟。人不在这台电脑跟前时，只能靠固定密码连回来。</div>
       <n-radio-group :value="am" class="radios" @update:value="(v) => { am = v; st.amDirty = true; }">
         <n-radio value="temp"><b>临时验证码</b>（推荐）<small>首页显示，每次启动更换</small></n-radio>
         <n-radio value="fixed"><b>固定密码</b><small>适合无人值守</small></n-radio>
@@ -214,23 +177,6 @@ const copyLan = () => s.value.lanGet && navigator.clipboard.writeText(s.value.la
       <div class="sw"><span class="grow"><b>连接浮窗</b><small>本机显示谁在看、可一键断开</small></span><n-switch :value="!!(s && s.indicator)" @update:value="(v) => setOpt('indicator', v)" /></div>
       <div class="sw"><span class="grow"><b>远控时静音</b><small>本机不出声，声音照传对方</small></span><n-switch :value="!!(s && s.muteLocal)" @update:value="(v) => setOpt('mute', v)" /></div>
       <p class="err" :class="{ 'ok-msg': lkMsg.ok }">{{ lkMsg.text }}</p>
-    </n-card>
-
-    <n-card title="已授权的控制端">
-      <div class="sw"><span class="grow"><b>只允许已授权的控制端</b><small>关着时，同账号的控制端第一次连上来会自动记进下面的名单；打开后只认名单里的，新的控制端要在这里点“允许”。凭验证码 / 访问密码来访的不受影响</small></span><n-switch :value="!!az.locked" @update:value="(v) => azSet('mode', v ? 'locked' : 'auto')" /></div>
-      <div class="sw"><span class="grow"><b>配对码<span v-if="pc" class="sel-text" style="margin-left:10px;font-size:20px;letter-spacing:3px">{{ pc.code.slice(0, 3) }} {{ pc.code.slice(3) }}</span></b>
-        <small v-if="pc">在新的浏览器或手机上连这台设备时输入；{{ pcTime(pc.exp) }} 前有效，只能用一次<template v-if="pc.scope && pc.scope.length < scopeNames.length">；配对进来的只能：{{ pc.scope.map((k) => (scopeNames.find((n) => n[0] === k) || [k, k])[1]).join('、') || '无' }}</template></small>
-        <small v-else>人不在这台电脑前也能加新的控制端：在这里或已授权的控制端（远控的安全面板）生成，对方连接时输入。配对码不经过服务器</small></span>
-        <n-select v-model:value="pcScope" size="small" style="width:110px;margin-right:6px" :options="pcPresets" />
-        <n-button size="small" @click="pcNew">{{ pc ? '换一个' : '生成' }}</n-button></div>
-      <div v-if="az.pending.length" class="muted" style="margin-top:10px">待允许（先在对方那边核对指纹一致再点）</div>
-      <div v-for="c in az.pending" :key="c.pub" class="sw"><span class="grow"><b class="sel-text">{{ c.fp }}</b><small>{{ c.name || '未知' }} · {{ azWhen(c.at) }} 来过</small></span>
-        <n-button size="small" type="primary" @click="azSet('allow', c.pub, '已允许')">允许</n-button><n-button size="small" quaternary @click="azSet('remove', c.pub, '已忽略')">忽略</n-button></div>
-      <div class="muted" style="margin-top:10px">{{ az.controllers.length ? '已授权' : '名单还是空的：有控制端连上来后会出现在这里' }}</div>
-      <div v-for="c in az.controllers" :key="c.pub" class="sw"><span class="grow"><b class="sel-text">{{ c.fp }}</b><small>{{ c.name || '未知' }} · {{ c.via === 'manual' ? '手动允许' : c.via === 'pair' ? '配对码加入' : '自动记入' }} · 上次 {{ azWhen(c.last) }}</small>
-          <n-checkbox-group :value="c.scope || []" size="small" style="margin-top:4px" @update:value="(v) => azScope(c, v)"><n-checkbox v-for="n in scopeNames" :key="n[0]" :value="n[0]" :label="n[1]" style="margin-right:10px" /></n-checkbox-group></span>
-        <n-button size="small" quaternary @click="azSet('remove', c.pub, '已移除')">移除</n-button></div>
-      <p class="err" :class="{ 'ok-msg': azMsg.ok }">{{ azMsg.text }}</p>
     </n-card>
 
     <n-card title="外观">

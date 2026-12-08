@@ -16,7 +16,8 @@ export const st = reactive({
   latest: null,         // latest_version
   net: { busy: true, result: null, error: '', when: '', pinned: false, full: null },
   loginOpen: false,
-  dlg: null,            // { dev, tip } 分组 / 访问密码对话框
+  dlg: null,            // { dev, tip } 分组 / 备注对话框
+  passAsk: null,        // { dev, then(pass, remember), tip } 输验证码 / 固定密码的窗口
   watching: false,      // 我的设备页里正在页内预览
   amDirty: false,
 });

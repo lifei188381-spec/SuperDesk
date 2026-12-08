@@ -159,16 +159,11 @@ async fn connect_once(cfg: &mut Config, via: Option<crate::bridge::Found>) -> Re
     let platform = if cfg!(target_os = "macos") { "darwin" } else if cfg!(windows) { "win32" } else { "linux" };
     // caps：告诉服务器本机认得哪些新消息。tele1 = 诊断上报（tele）、远程调级（debug）、拉日志（logs）；
     // 配置里关了上传就不报这个能力，服务器也就不会来要
-    // pair1 = 认得短码配对消息（pair，见 pair.rs）；scope1 = 授权名单按权限范围放行（authz.rs，协议第 3.5 节）
     let mut caps: Vec<&str> = if cfg.no_telemetry { vec![] } else { vec!["tele1"] };
-    caps.push("pair1");
-    caps.push("scope1");
-    // gpake1 = 访客的验证码 / 访问密码可以不经服务器核对（access::pake，协议第 3.6 节）
+    // gpake1 = 验证码 / 固定密码不经服务器核对（access::pake，协议第 3.6 节）。所有连接都要过这一关
     caps.push("gpake1");
     // norelay = 不接受“经服务器转发”的端口隧道（见下面的 tunnel-relay）：控制端看到就不去试，直接等点对点
-    if cfg.auth_mode == "locked" {
-        caps.push("norelay");
-    }
+    caps.push("norelay");
     // net1 = 能组网（mesh.rs，协议第 9 节）。只有带了虚拟网卡实现的才报
     if crate::mesh::supported() {
         caps.push("net1");
@@ -333,26 +328,26 @@ async fn connect_once(cfg: &mut Config, via: Option<crate::bridge::Found>) -> Re
                 }
                 break Err(anyhow!("服务器拒绝接入：{}", m["message"].as_str().unwrap_or("接入密钥错误")));
             }
-            // 短码配对：服务器转来的控制端消息，算完原路回给它（pair.rs）
+            // 验证码 / 固定密码的核对：服务器转来的控制端消息，算完原路回给它（access.rs，data.k = "guest"）
             Some("pair") => {
-                // 同一条转交通道上还走访客的密码核对（data.k = "guest"，access.rs）
                 let who = m["who"].as_str().unwrap_or_default();
-                let reply = if m["data"]["k"] == "guest" { crate::access::pake(cfg, who, &m["data"]) } else { crate::pair::handle(cfg, who, &m["data"]) };
+                let reply = if m["data"]["k"] == "guest" {
+                    crate::access::pake(cfg, who, m["acct"] == true, &m["data"])
+                } else {
+                    json!({ "v": 1, "sid": m["data"]["sid"], "err": "短码配对已经停用，请用这台设备的验证码或固定密码连接" })
+                };
                 let _ = out_tx.send(json!({ "type": "pair", "to": m["from"], "data": reply }).to_string());
             }
             Some("session") => {
                 let sid = m["sid"].as_str().unwrap_or_default().to_string();
-                // 不是同账号的人凭设备码来访：验证码 / 访问密码由本机核对。
-                // gp：控制端说密码已经和本机核对过了（不经服务器，access::pake），回 answer 时凭身份签名兑通行票（identity::check_answer）；
-                // 没有 gp 的是老控制端，密码明文经服务器带过来，当场核对——锁定模式不认这种（服务器看得到密码，就能冒充访客）
-                let gp = m["guest"] == true && m["gp"] == true;
-                if m["guest"] == true {
-                    let pass_ok = if gp {
-                        crate::access::disabled(cfg)
-                    } else if crate::config::read().auth_mode == "locked" {
-                        Err("这台设备开了锁定模式，凭验证码访问需要新版的控制端（验证码不再经过服务器）。请升级后再试".to_string())
+                // 谁来都要先和本机核对过验证码 / 固定密码（gp，不经服务器，access::pake），回 answer 时凭身份签名兑通行票
+                // （identity::check_answer）。guest = 服务器说来的人不是这台设备自己账号的：据此挡外人（“仅同账号”）、弹同意
+                let gp = m["gp"] == true;
+                {
+                    let pass_ok = if !gp {
+                        Err("这台设备要求先输验证码或固定密码，本控制端版本太旧。请升级后再试".to_string())
                     } else {
-                        crate::access::check(cfg, m["pass"].as_str().unwrap_or_default())
+                        crate::access::gate(cfg, m["guest"] != true)
                     };
                     if let Err(why) = pass_ok {
                         log::warn!("拒绝会话 {sid}（{}）：{why}", m["from"].as_str().unwrap_or("未知"));
@@ -380,7 +375,7 @@ async fn connect_once(cfg: &mut Config, via: Option<crate::bridge::Found>) -> Re
                         match crate::consent::check(&cfg2, &from, guest).await {
                             crate::consent::Decision::Allow(until) => {
                                 say(json!({ "consent": "granted", "until": until }));
-                                crate::tunnel::host_session(sid, from.clone(), guest, gp, ice2, out2.clone(), rx).await;
+                                crate::tunnel::host_session(sid, from.clone(), ice2, out2.clone(), rx).await;
                             }
                             crate::consent::Decision::Deny(why) => {
                                 log::warn!("拒绝隧道会话 {sid}：{why}");
@@ -402,24 +397,9 @@ async fn connect_once(cfg: &mut Config, via: Option<crate::bridge::Found>) -> Re
                 }
             }
             Some("tunnel-relay") => {
-                // 这条路上的数据经服务器转发、没有端到端加密，也不带控制端身份（查不了授权名单和权限范围）：
-                // 锁定模式下不接受，端口隧道只走点对点（协议第 8.1 节）
-                if crate::config::read().auth_mode == "locked" {
-                    log::warn!("拒绝隧道中继（{}）：锁定模式下端口隧道只走点对点", m["from"].as_str().unwrap_or("未知"));
-                    let _ = out_tx.send(json!({ "type": "tunnel-relay-deny", "rid": m["rid"], "message": "对方开了锁定模式，端口隧道只走点对点" }).to_string());
-                } else if m["guest"] == true && crate::access::check(cfg, m["pass"].as_str().unwrap_or_default()).is_err() {
-                    log::warn!("拒绝隧道中继（{}）：访问密码不对", m["from"].as_str().unwrap_or("未知"));
-                } else if let Some(rid) = m["rid"].as_str() {
-                    let from = m["from"].as_str().unwrap_or("未知").to_string();
-                    let guest = m["guest"] == true;
-                    let (cfg2, server2, rid) = (cfg.clone(), server.clone(), rid.to_string());
-                    let task = tokio::spawn(async move {
-                        if let crate::consent::Decision::Allow(_) = crate::consent::check(&cfg2, &from, guest).await {
-                            crate::tunnel::host_relay(server2, cfg2.id.clone(), cfg2.secret.clone(), rid, from.clone()).await;
-                        }
-                    });
-                    crate::consent::register(task.abort_handle());
-                }
+                // 这条路上的数据经服务器转发、没有端到端加密，也不带控制端身份、核对不了密码：一律不接受，端口隧道只走点对点
+                log::warn!("拒绝隧道中继（{}）：端口隧道只走点对点", m["from"].as_str().unwrap_or("未知"));
+                let _ = out_tx.send(json!({ "type": "tunnel-relay-deny", "rid": m["rid"], "message": "对方的端口隧道只走点对点" }).to_string());
             }
             // 服务器让本机替同一局域网里关着的电脑发开机魔术包
             Some("wake") => {

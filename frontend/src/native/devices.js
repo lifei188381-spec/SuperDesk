@@ -6,7 +6,7 @@ import { toast } from '@/common/theme';
 function deviceGroups(t, self) {
   const book = t.book || {};
   const byId = new Map(t.devices.map((d) => [d.id, d]));
-  const info = (id) => { const d = byId.get(id), b = book[id] || {}; return { id, name: (d && d.name) || b.name || id, platform: (d && d.platform) || b.platform || '', via: (d && d.via) || '', lan: (d && d.lan) || '', pub: (d && d.pub) || '', parent: (d && d.parent) || '', version: (d && d.version) || '', seen: (d && d.seen) || 0, online: !!(d && d.online !== false), mine: !!(d && d.mine), guestOk: !d || d.guestOk !== false, remark: b.remark || '', tag: b.tag || '', last: b.last || 0, pass: !!b.pass, admin: !!(d && d.admin), wp: (d && d.wp) || 0, wol: !!(d && d.wol) }; };
+  const info = (id) => { const d = byId.get(id), b = book[id] || {}; return { id, name: (d && d.name) || b.name || id, platform: (d && d.platform) || b.platform || '', via: (d && d.via) || '', lan: (d && d.lan) || '', pub: (d && d.pub) || '', parent: (d && d.parent) || '', version: (d && d.version) || '', seen: (d && d.seen) || 0, online: !!(d && d.online !== false), mine: !!(d && d.mine), guestOk: !d || d.guestOk !== false, remark: b.remark || '', tag: b.tag || '', last: b.last || 0, pass: (t.passes || []).includes(id), admin: !!(d && d.admin), wp: (d && d.wp) || 0, wol: !!(d && d.wol) }; };
   const sortFn = (a, b) => b.online - a.online || (a.remark || a.name).localeCompare(b.remark || b.name);
   const mine = t.devices.filter((d) => d.mine).map((d) => info(d.id)).sort((a, b) => (b.id === self) - (a.id === self) || sortFn(a, b));
   const others = Object.keys(book).filter((id) => !(byId.get(id) || {}).mine).map(info);
@@ -47,15 +47,21 @@ export const cur = computed(() => {
 });
 
 export function openDlg(dev, tip) { st.dlg = { dev, tags: grouped.value.tags, tip: tip || '' }; }
+// 谁的设备都要验证码 / 固定密码：本机没记（这次运行里也没输过）就先弹窗问，核对通过后再做 then
+export function askPass(dev, then, tip) { st.passAsk = { dev, then: then || (() => {}), tip: tip || '' }; }
+const needPassErr = (e) => String(e).includes('需要这台设备的验证码或固定密码');
 
 // 文件传输：对方是 0.12.15 及以上就开独立的双栏文件传输窗口；更老的版本不支持
 export const newEnough = (v) => { const p = String(v || '').split('.').map((x) => parseInt(x, 10) || 0); return p[0] > 0 || p[1] > 12 || (p[1] === 12 && p[2] >= 15); };
 export async function openRemote(d, mode, view, files) {
-  if (!d.mine && !d.admin && !d.pass) { openDlg(d, '先填上这台设备的验证码或访问密码'); return false; }
-  await invoke('open_remote', { device: d.id, name: d.remark || d.name, mode, view, files, pass: null });
+  const go = (pass, remember) => invoke('open_remote', { device: d.id, name: d.remark || d.name, mode, view, files, pass: pass || null, remember: !!remember });
+  if (!d.pass) return new Promise((done) => askPass(d, (p, r) => go(p, r).then(() => done(true), (e) => { toast(e); done(false); })));
+  await go();
   return true;
 }
 export async function openFiles(d) {
   if (!newEnough(d.version)) return toast('对方的版本太旧（' + (d.version || '未知') + '），升级到 0.12.15 以上才能传文件');
-  await invoke('open_files', { device: d.id, name: d.remark || d.name });
+  const go = () => invoke('open_files', { device: d.id, name: d.remark || d.name });
+  if (!d.pass) return askPass(d, () => go().catch(toast));
+  try { await go(); } catch (e) { if (needPassErr(e)) askPass(d, () => go().catch(toast), String(e)); else throw e; }
 }

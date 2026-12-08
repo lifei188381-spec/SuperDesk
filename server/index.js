@@ -124,6 +124,23 @@ if (!data.users) {
   saveData();
 }
 data.userdata = data.userdata || {};
+// 访问密码不再存在服务器上（所有连接都要设备的验证码 / 固定密码，由控制端本机记住）：
+// 设备簿里以前同步上来的密码，启动时清掉
+const stripPass = (book) => {
+  if (!book || typeof book !== 'object' || Array.isArray(book)) return book;
+  const out = {};
+  for (const [id, e] of Object.entries(book)) {
+    if (e && typeof e === 'object' && !Array.isArray(e) && 'pass' in e) { const { pass, ...rest } = e; out[id] = rest; } else out[id] = e;
+  }
+  return out;
+};
+{
+  let dirty = false;
+  for (const ud of Object.values(data.userdata)) {
+    if (ud && ud.book && Object.values(ud.book).some((e) => e && typeof e === 'object' && 'pass' in e)) { ud.book = stripPass(ud.book); dirty = true; }
+  }
+  if (dirty) saveData();
+}
 data.devices = data.devices || {};
 data.invites = data.invites || [];
 // 0.10 起“谁的设备”按账号归属算：在哪个账号下登录了客户端，这台设备就归谁。
@@ -1238,10 +1255,10 @@ const deviceList = (u) => {
     out.push({
       id, name: (h && h.info.name) || d.name || '', platform: (h && h.info.platform) || d.platform || '', via: (h && h.info.via) || '', version: (h && h.info.version) || '',
       online: !!h, mine, guestOk: !!h && verAtLeast(h.info.version, 0, 10),
-      // acc：这个账号连它不用密码（自己的、被授权的、管理员）；gp：它能不经服务器核对访客密码（协议第 3.6 节）
-      acc: canAccess(u, id), gp: !!h && h.info.caps.includes('gpake1'),
-      // norelay：它不接受经服务器转发的端口隧道（锁定模式），只走点对点
-      norelay: !!h && h.info.caps.includes('norelay'),
+      // gp：它能不经服务器核对验证码 / 固定密码（协议第 3.6 节）。连接一律要过这一关，没有 gp 的老设备连不了
+      gp: !!h && h.info.caps.includes('gpake1'),
+      // norelay：端口隧道只走点对点（经服务器转发的隧道带不了控制端身份，已经停用）
+      norelay: true,
       // c444：它能编哪几种真彩 4:4:4（null = 没报 / 不在线）：控制端连接前据此决定请不请求真彩
       c444: (h && h.info.c444) || null,
       lan: (h && (h.info.lans || [])[0]) || '', parent,
@@ -1259,7 +1276,7 @@ const deviceList = (u) => {
   };
   for (const [id, d] of Object.entries(data.devices)) if ((d.owners || []).includes(u.id)) add(id, true);
   for (const id of Object.keys(bookOf(u))) add(id, false);
-  // 管理员还能看到其余所有登记过的设备（不算“同账号”，单独一组），连接不需要密码
+  // 管理员还能看到其余所有登记过的设备（不算“同账号”，单独一组）；连接照样要那台设备的验证码 / 固定密码
   if (u.role === 'admin') {
     const n = out.length;
     for (const id of Object.keys(data.devices)) add(id, false);
@@ -1446,7 +1463,8 @@ function api(u, m, ip) {
       // 跟着账号走的数据：收藏、隧道配置。换一台电脑登录还在
       if (!['favorites', 'tunnels', 'book'].includes(m.key)) throw new Error('不支持的项目');
       if (JSON.stringify(m.value || null).length > 64 * 1024) throw new Error('数据太大');
-      (data.userdata[u.id] = data.userdata[u.id] || {})[m.key] = m.value;
+      // 访问密码只记在控制端本机，不跟着账号走：设备簿里带着的一律去掉（老客户端还会传上来）
+      (data.userdata[u.id] = data.userdata[u.id] || {})[m.key] = m.key === 'book' ? stripPass(m.value) : m.value;
       saveData();
       // 设备簿变了，这个账号看到的设备列表也跟着变
       if (m.key === 'book') clients.forEach((c) => c.user === u && tx(c, { type: 'devices', list: deviceList(u) }));
@@ -1870,27 +1888,14 @@ wssSignal.on('connection', (ws, req) => {
       const h = hosts.get(m.device);
       if (!h) return tx(ws, { type: 'error', message: '设备不在线，或者设备码不对' });
       const tunnel = !!(m.opts && m.opts.tunnel);
-      // 自己账号名下的设备（和管理员）直接连；别人的设备要带访问密码，由那台设备自己校验
+      // 所有连接（自己账号的设备、管理员也一样）都要那台设备的验证码 / 固定密码：控制端先和设备直接核对
+      // （协议第 3.6 节，密码不经过这里），connect 里只带 gp 标记；放不放行由设备凭通行票和身份签名决定。
+      // guest 只表示“不是这个账号的设备”：设备据此决定要不要弹同意、能不能改它的设置
       const guest = !canAccess(ws.user, m.device);
-      let pass = '';
-      // gp：控制端已经和设备直接核对过密码（协议第 3.6 节），密码不经过这里；放不放行由设备凭通行票和身份签名决定
-      const gp = guest && m.gp === true && h.info.caps.includes('gpake1');
-      if (guest) {
-        pass = gp ? '' : String(m.pass || '').slice(0, 64);
-        if (!verAtLeast(h.info.version, 0, 10)) return tx(ws, { type: 'error', message: '对方的客户端版本太旧，不支持凭设备码访问，请让对方先升级' });
-        if (!pass && !gp) return tx(ws, { type: 'error', code: 'need-pass', gp: h.info.caps.includes('gpake1'), message: '需要这台设备的验证码或访问密码' });
-        // 隧道能进到对方内网：只给自己账号的设备，以及自己主动加了标记的设备
-        if (tunnel && !(bookOf(ws.user)[m.device] || {}).tag) return tx(ws, { type: 'error', message: '只有自己账号的设备，或者加了分组标记的设备才能开隧道' });
-        // 同一个账号 10 分钟内最多试 20 次，防止拿着设备码挨个猜密码
-        // （核对过的不在这里计数：每一轮核对已经在转交时计过了）
-        if (!gp) {
-          const now = Date.now();
-          const g = (guestTries.get(ws.user.id) || []).filter((t) => now - t < 600e3);
-          if (g.length >= 20) return tx(ws, { type: 'error', message: '尝试太频繁，请 10 分钟后再试' });
-          g.push(now);
-          guestTries.set(ws.user.id, g);
-        }
-      }
+      if (!h.info.caps.includes('gpake1')) return tx(ws, { type: 'error', message: '对方的客户端版本太旧，请让对方先升级' });
+      if (m.gp !== true) return tx(ws, { type: 'error', code: 'need-pass', gp: true, message: '需要这台设备的验证码或固定密码' });
+      // 隧道能进到对方内网：只给自己账号的设备，以及自己主动加了标记的设备
+      if (guest && tunnel && !(bookOf(ws.user)[m.device] || {}).tag) return tx(ws, { type: 'error', message: '只有自己账号的设备，或者加了分组标记的设备才能开隧道' });
       const sid = crypto.randomUUID();
       const o = m.opts && typeof m.opts === 'object' ? m.opts : {};
       const fromIp = ipOf(req).replace(/^::ffff:/, '');
@@ -1902,8 +1907,8 @@ wssSignal.on('connection', (ws, req) => {
         mode: String(o.mode || '').slice(0, 20), fps: Number(o.fps) || 0, kbps: Number(o.kbps) || 0, res: Number(o.res) || 0, h265: !!o.h265, view: !!o.view, tunnel,
       }, 'info', { sid, user: ws.user.name, ip: fromIp });
       tx(ws, { type: 'session', sid, device: h.info });
-      tx(h.ws, { type: 'session', sid, opts: m.opts || {}, from: `${ws.user.name}（${fromIp}）`, ...(guest ? (gp ? { guest: true, gp: true } : { guest: true, pass }) : {}) });
-      audit(ws.user, tunnel ? 'tunnel' : 'connect', h.info.name + (guest ? '（凭访问密码）' : ''), fromIp);
+      tx(h.ws, { type: 'session', sid, opts: m.opts || {}, from: `${ws.user.name}（${fromIp}）`, gp: true, ...(guest ? { guest: true } : {}) });
+      audit(ws.user, tunnel ? 'tunnel' : 'connect', h.info.name + (guest ? '（别人的设备）' : ''), fromIp);
       console.log(`[会话开始] ${ws.user.name}@${fromIp} -> ${h.info.name}`);
     } else if (m.type === 'signal') {
       const s = sessions.get(m.sid);
@@ -1929,7 +1934,7 @@ wssSignal.on('connection', (ws, req) => {
       if (!s || s.host !== ws || !['term-open', 'term-close', 'term-denied', 'privacy-on', 'privacy-off', 'privacy-denied', 'pair-code'].includes(m.action)) return;
       audit(s.user, m.action, `${s.dev}：${String(m.detail || '').slice(0, 200)}`, s.ip);
     } else if (m.type === 'pair' && role === 'client') {
-      // 短码配对（docs/protocol.md 第 3.4 节）：原样转给设备。配对码不经过这里，服务器只管“是不是自己账号的设备”和限流
+      // 验证码 / 固定密码的核对（docs/protocol.md 第 3.6 节）：原样转给设备。密码不经过这里，服务器只管限流
       const dev = String(m.device || ''), d = m.data && typeof m.data === 'object' && !Array.isArray(m.data) ? m.data : null;
       const sid = d ? String(d.sid || '').slice(0, 64) : '';
       const fail = (why) => tx(ws, { type: 'pair', device: dev, data: { v: 1, sid, err: why } });
@@ -1937,13 +1942,12 @@ wssSignal.on('connection', (ws, req) => {
       const h = hosts.get(dev);
       if (!h) return fail('设备不在线');
       const fromIp = ipOf(req).replace(/^::ffff:/, '');
-      // 访客的验证码 / 访问密码核对（data.k = "guest"，协议第 3.6 节）走同一条转交通道：密码不经过这里，
-      // 这里只管限流。谁都可以对别人的设备发起（本来就是给不同账号的人用的），设备自己决定认不认
+      // 只剩 data.k = "guest" 这一种（短码配对已经去掉）。谁都可以发起，设备自己决定认不认；
+      // acct 告诉设备来的是不是它自己账号（或管理员）的人：设备设成“仅同账号”时只认这些人
       if (d.k === 'guest') {
         const gfail = (why, code) => tx(ws, { type: 'pair', device: dev, data: { v: 1, k: 'guest', sid, err: why, ...(code ? { code } : {}) } });
-        if (!verAtLeast(h.info.version, 0, 10)) return gfail('对方的客户端版本太旧，不支持凭设备码访问，请让对方先升级');
-        // nogp：设备太旧，只会核对经服务器带过去的密码；控制端据此决定要不要退回老办法
-        if (!h.info.caps.includes('gpake1')) return gfail('这台设备的版本太旧，不支持不经服务器核对密码', 'nogp');
+        // nogp：设备太旧，只会核对经服务器带过去的密码——这条老路已经停用，控制端据此提示对方升级
+        if (!h.info.caps.includes('gpake1')) return gfail('对方的客户端版本太旧，请让对方先升级', 'nogp');
         if (d.step === 1) {
           // 和老办法同一个限额：同一个账号 10 分钟内最多试 20 次；另外每台设备每分钟 10 轮
           const now = Date.now();
@@ -1955,20 +1959,9 @@ wssSignal.on('connection', (ws, req) => {
           tele.srv('guest.try', { dev, user: ws.user.name }, 'info', { ip: fromIp, rate: 'guest', max: 60 });
         }
         ws.pairId = ws.pairId || rand(9);
-        return tx(h.ws, { type: 'pair', from: ws.pairId, who: `${ws.user.name}（${fromIp}）`, data: d });
+        return tx(h.ws, { type: 'pair', from: ws.pairId, who: `${ws.user.name}（${fromIp}）`, acct: canAccess(ws.user, dev), data: d });
       }
-      if (!canAccess(ws.user, dev)) return fail('只能给自己账号下的设备配对');
-      if (!h.info.caps.includes('pair1')) return fail('这台设备的版本太旧，不支持配对码，请先升级');
-      // 每一轮只能猜一个码，设备那边每个码最多给 5 轮；这里再限每台设备每分钟 10 轮
-      if (d.step === 1) {
-        const now = Date.now(), t = (pairTries.get(dev) || []).filter((x) => now - x < 60e3);
-        if (t.length >= 10) return fail('配对尝试太频繁，请稍后再试');
-        t.push(now);
-        pairTries.set(dev, t);
-        tele.srv('pair.try', { dev, user: ws.user.name }, 'info', { ip: fromIp, rate: 'pair', max: 60 });
-      }
-      ws.pairId = ws.pairId || rand(9);
-      tx(h.ws, { type: 'pair', from: ws.pairId, who: `${ws.user.name}（${fromIp}）`, data: d });
+      return fail('短码配对已经停用，请用这台设备的验证码或固定密码连接');
     } else if (m.type === 'tunnel-relay-deny' && role === 'host') {
       // 设备不接受这次经服务器转发的隧道（锁定模式）：马上关掉等着的那一头，不让它干等 15 秒
       const p = pendingRelays.get(String(m.rid || ''));
@@ -2231,17 +2224,8 @@ wssTunnel.on('connection', (ws, req) => {
   const h = hosts.get(device);
   const tu = checkToken(q.get('token') || '');
   if (!tu || !h) return ws.close(4001, 'unauthorized');
-  if (h.info.caps.includes('norelay')) return ws.close(4003, 'norelay');
-  const guest = !canAccess(tu, device);
-  const pass = guest ? String(q.get('pass') || '').slice(0, 64) : '';
-  if (guest && (!pass || !(bookOf(tu)[device] || {}).tag || !verAtLeast(h.info.version, 0, 10))) return ws.close(4001, 'unauthorized');
-  audit(tu, 'tunnel', h.info.name + '（服务器转发）' + (guest ? '（凭访问密码）' : ''), ipOf(req));
-  const rid = crypto.randomUUID();
-  ws.pause(); // 对接好之前先不读
-  const timer = setTimeout(() => pendingRelays.delete(rid) && ws.close(4002, 'timeout'), 15000);
-  pendingRelays.set(rid, { client: ws, device, timer });
-  ws.on('close', () => pendingRelays.delete(rid) && clearTimeout(timer));
-  tx(h.ws, { type: 'tunnel-relay', rid, from: `${tu.name}（${ipOf(req).replace(/^::ffff:/, '')}）`, ...(guest ? { guest: true, pass } : {}) });
+  // 经服务器转发的隧道带不了控制端身份、核对不了密码：所有连接都要密码以后一律不接（端口隧道只走点对点）
+  return ws.close(4003, 'norelay');
 });
 
 function onUpgrade(req, socket, head) {

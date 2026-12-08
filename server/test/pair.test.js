@@ -102,78 +102,27 @@ function sock(url) {
   return new Promise((r, j) => { w.on('open', () => r(w)); w.on('error', j); });
 }
 
-test('服务器把配对消息在控制端和设备之间原样转交，只给自己账号的、认得配对的设备', async () => {
+test('短码配对已经停用：服务器不再转交配对消息（验证码 / 固定密码的核对照常，见 guest.test.js）', async () => {
   const s = await startServer();
-  const P = load(), D = load();
-  const devId = '987654321', devPub = 'D'.repeat(43), CODE = '424242';
   let host, client;
   try {
-    // 假被控端：报 pair1 能力，用网页端那一半算法当设备一侧
     host = await sock(s.ws);
-    host.put({ type: 'host', key: s.hostKey, id: devId, secret: 'x'.repeat(24), name: '测试机', version: '0.12.80', caps: ['pair1'] });
+    host.put({ type: 'host', key: s.hostKey, id: '987654321', secret: 'x'.repeat(24), name: '测试机', version: '0.12.80', caps: ['pair1', 'gpake1'] });
     await host.next((m) => m.type === 'ok');
-    const expect = new Map();
-    let who = '';
-    host.on('message', async (b) => {
-      const m = JSON.parse(b);
-      if (m.type !== 'pair') return;
-      who = m.who;
-      if (m.data.step === 1) {
-        const r = await D.respond(devId, CODE, devPub, m.data);
-        expect.set(m.data.sid, r.expect);
-        host.put({ type: 'pair', to: m.from, data: r.msg });
-      } else if (m.data.step === 3) {
-        const ok = expect.get(m.data.sid) === m.data.mac;
-        host.put({ type: 'pair', to: m.from, data: ok ? { v: 1, step: 4, sid: m.data.sid, ok: true, fp: 'abcd' } : { v: 1, sid: m.data.sid, err: '配对码不对' } });
-      }
-    });
-
+    let forwarded = 0;
+    host.on('message', (b) => { if (JSON.parse(b).type === 'pair') forwarded++; });
     const login = await (await fetch(`${s.base}/api/login`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username: 'admin', password: s.pw }) })).json();
     client = await sock(s.ws);
     client.put({ type: 'auth', token: login.token });
     await client.next((m) => m.type === 'ok');
-
-    const b = await P.begin(devId, '424 242', 'C'.repeat(43));
-    client.put({ type: 'pair', device: devId, data: b.msg });
-    const r2 = await client.next((m) => m.type === 'pair' && m.data.sid === b.msg.sid);
-    assert.strictEqual(r2.device, devId);
-    const a = await P.answer(b.st, r2.data);
-    assert.strictEqual(a.dev, devPub);
-    client.put({ type: 'pair', device: devId, data: a.msg });
-    const r4 = await client.next((m) => m.type === 'pair' && m.data.sid === b.msg.sid);
-    assert.deepStrictEqual([r4.data.ok, r4.data.step], [true, 4]);
-    assert.match(who, /^admin（/);
-
+    client.put({ type: 'pair', device: '987654321', data: { v: 1, step: 1, sid: 'p1', ctl: 'C'.repeat(43), y: 'x' } });
+    assert.match((await client.next((m) => m.type === 'pair' && m.data.sid === 'p1')).data.err, /停用/);
     // 不在线 / 格式不对：服务器直接回错误
     client.put({ type: 'pair', device: '111111111', data: { v: 1, step: 1, sid: 'zz' } });
     assert.match((await client.next((m) => m.type === 'pair' && m.data.sid === 'zz')).data.err, /不在线/);
-    client.put({ type: 'pair', device: devId, data: { v: 1, step: 1 } });
+    client.put({ type: 'pair', device: '987654321', data: { v: 1, step: 1 } });
     assert.match((await client.next((m) => m.type === 'pair' && m.data.err)).data.err, /格式不对/);
-
-    // 每台设备每分钟 10 轮：已经用了 1 轮，再发 9 轮都转交，第 11 轮被拦
-    for (let i = 0; i < 9; i++) client.put({ type: 'pair', device: devId, data: { v: 1, step: 1, sid: 'r' + i, ctl: 'C'.repeat(43), y: b.msg.y } });
-    for (let i = 0; i < 9; i++) assert.ok(!(await client.next((m) => m.type === 'pair' && m.data.sid === 'r' + i)).data.err);
-    client.put({ type: 'pair', device: devId, data: { v: 1, step: 1, sid: 'r9', ctl: 'C'.repeat(43), y: b.msg.y } });
-    assert.match((await client.next((m) => m.type === 'pair' && m.data.sid === 'r9')).data.err, /太频繁/);
-  } finally {
-    try { host && host.close(); client && client.close(); } catch {}
-    s.stop();
-  }
-});
-
-test('老版本设备（没报 pair1）不转交', async () => {
-  const s = await startServer();
-  let host, client;
-  try {
-    host = await sock(s.ws);
-    host.put({ type: 'host', key: s.hostKey, id: '123123123', secret: 'y'.repeat(24), name: '老机器', version: '0.12.70', caps: [] });
-    await host.next((m) => m.type === 'ok');
-    const login = await (await fetch(`${s.base}/api/login`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username: 'admin', password: s.pw }) })).json();
-    client = await sock(s.ws);
-    client.put({ type: 'auth', token: login.token });
-    await client.next((m) => m.type === 'ok');
-    client.put({ type: 'pair', device: '123123123', data: { v: 1, step: 1, sid: 'old' } });
-    assert.match((await client.next((m) => m.type === 'pair')).data.err, /版本太旧/);
+    assert.strictEqual(forwarded, 0);
   } finally {
     try { host && host.close(); client && client.close(); } catch {}
     s.stop();

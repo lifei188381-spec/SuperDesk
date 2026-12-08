@@ -4,7 +4,7 @@
 // 备注名、分组来自跟着账号走的设备簿（在客户端里维护，这里只读）；收藏在这里和客户端里都能改。
 import { ref, computed, h, onMounted, onBeforeUnmount } from 'vue';
 import { NInput, NButton, NSpin } from 'naive-ui';
-import { st, devices, isAdmin, SELF_ID, openRemote, call, toggleFav, savedPass, api } from './sig';
+import { st, devices, isAdmin, SELF_ID, openRemote, call, toggleFav, api } from './sig';
 import { message, dialog, errText, copyText } from './ui';
 import { fmtCode, digits, lsGet, lsSet } from '@/common/fmt';
 import WolSetup from '@/common/WolSetup.vue';
@@ -22,7 +22,7 @@ async function goCode(view) {
   if (id === SELF_ID) return message.warning('这是本机的设备码，不能连接自己');
   if (codeBusy.value) return;
   const pass = codePass.value.trim();
-  // 列表里已经有这台：和点卡片一样处理（用备注名、自己的设备不用密码）
+  // 列表里已经有这台：和点卡片一样处理（用备注名）
   const known = devices.value.find((d) => d.id === id);
   if (known && !pass) return connect(known, 'office', !!view);
   let d = known || { id, name: '', title: fmtCode(id), mine: false, admin: false };
@@ -33,12 +33,12 @@ async function goCode(view) {
       const p = await call({ type: 'device-peek', device: id }, { timeout: 8000 });
       if (p && typeof p === 'object') {
         d = { ...d, name: p.name || '', title: p.name || fmtCode(id), platform: p.platform || '', mine: !!p.mine };
-        if (!p.mine && p.guestOk === false) { codeBusy.value = false; return message.warning('对方的客户端版本太旧，不支持凭密码访问，请让对方先升级'); }
+        if (p.guestOk === false || p.gp === false) { codeBusy.value = false; return message.warning('对方的客户端版本太旧，请让对方先升级'); }
       }
     } catch (e) { codeBusy.value = false; return message.warning(errText(e)); }
     codeBusy.value = false;
   }
-  if (!d.mine && !d.admin && !pass) return askPass(d, 'office', !!view);
+  if (!pass) return askPass(d, 'office', !!view);
   codePass.value = '';
   openRemote(d, 'office', pass, !!view);
 }
@@ -74,12 +74,9 @@ onMounted(() => { timer = setInterval(() => { tick.value++; }, 60000); });
 onBeforeUnmount(() => clearInterval(timer));
 
 // ---------- 连接 ----------
-// 别人的设备要报上验证码或访问密码（管理员、自己的设备不用）；客户端里记住过密码的直接用
+// 谁的设备都要报上验证码或固定密码（自己账号的、管理员也一样）。网页端不记密码：多半是在别人的电脑上临时用，每次都问
 function connect(d, mode, view) {
   if (d.self) return;
-  if (d.mine || d.admin) return openRemote(d, mode, '', view);
-  const p = savedPass(d.id);
-  if (p) return openRemote(d, mode, p, view);
   askPass(d, mode, view);
 }
 function askPass(d, mode, view) {
@@ -87,7 +84,7 @@ function askPass(d, mode, view) {
   let dd = null;
   const go = () => {
     const p = v.value.trim();
-    if (!p) { message.warning('请输入验证码或访问密码'); return false; }
+    if (!p) { message.warning('请输入验证码或固定密码'); return false; }
     if (dd) dd.destroy();
     openRemote(d, mode, p, view);
     return true;
@@ -95,9 +92,9 @@ function askPass(d, mode, view) {
   dd = dialog.create({
     title: `连接“${d.title || d.name || fmtCode(d.id)}”`, showIcon: false, positiveText: view ? '观看' : '连接', negativeText: '取消',
     content: () => h('div', { class: 'ask' }, [
-      h('p', '这不是你账号下的设备。请输入对方客户端上显示的验证码，或对方设置的访问密码。'),
+      h('p', '请输入那台设备 SuperDesk 首页上显示的验证码，或它设置的固定密码（同账号的设备也要输）。网页端不记密码，密码只在浏览器和那台设备之间核对，不经过服务器。'),
       h(NInput, {
-        value: v.value, 'onUpdate:value': (x) => { v.value = x; }, autofocus: true, type: 'password', showPasswordOn: 'click', placeholder: '验证码或访问密码',
+        value: v.value, 'onUpdate:value': (x) => { v.value = x; }, autofocus: true, type: 'password', showPasswordOn: 'click', placeholder: '验证码或固定密码',
         inputProps: { autocomplete: 'off', autocapitalize: 'off', spellcheck: false }, onKeydown: (e) => { if (e.key === 'Enter') go(); },
       }),
     ]),

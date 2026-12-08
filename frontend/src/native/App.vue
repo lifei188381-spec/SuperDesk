@@ -7,6 +7,7 @@ import { st, PAGES, showPage, startPolling } from './store';
 import SideBar from './components/SideBar.vue';
 import LoginDialog from './components/LoginDialog.vue';
 import DeviceDialog from './components/DeviceDialog.vue';
+import PassDialog from './components/PassDialog.vue';
 import HomePage from './pages/HomePage.vue';
 import DevicesPage from './pages/DevicesPage.vue';
 import SettingsPage from './pages/SettingsPage.vue';
@@ -56,5 +57,6 @@ onMounted(() => {
     </div>
     <login-dialog />
     <device-dialog />
+    <pass-dialog />
   </n-config-provider>
 </template>

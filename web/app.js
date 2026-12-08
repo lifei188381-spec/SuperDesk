@@ -489,7 +489,7 @@ function sigRefused(message) {
 }
 // 带回执的请求（服务器按 rid 回 reply）
 const sigPending = new Map();
-// 短码配对（web/pair.js，协议第 3.4 节）：一问一答经服务器转给设备，按这一轮的编号认应答
+// 验证码 / 固定密码的核对（web/pair.js，协议第 3.6 节）：一问一答经服务器转给设备，按这一轮的编号认应答
 let pairWait = null;
 const pairAsk = (device, data) => new Promise((ok, fail) => {
   if (!sig || sig.readyState !== 1) return fail(new Error('没连上服务器'));
@@ -497,55 +497,60 @@ const pairAsk = (device, data) => new Promise((ok, fail) => {
   pairWait = { sid: data.sid, ok: (d) => { clearTimeout(t); pairWait = null; ok(d); } };
   sigSend({ type: 'pair', device, data });
 });
-// 凭验证码 / 访问密码连别人的设备（协议第 3.6 节）：和对方直接核对密码，服务器只转交、看不到密码。
-// 返回 'ok'（核对通过）或 'plain'（对方版本太旧，只能让服务器把密码带过去）；密码不对时抛错。
-// 核对过一次的设备记在本机（sd_gp）：之后服务器再说“它太旧、把密码明文发来”就不信了
+// 连任何设备（自己账号的、管理员也一样）都要先和对方直接核对验证码 / 固定密码（协议第 3.6 节），服务器只转交、看不到密码。
+// 核对通过后 connect 里只带 gp 标记。密码不对时抛的错带 wrong
 async function guestProve(device, pass) {
   const ctl = window.SDPAIR && window.SDID && (await SDID.myPub());
-  if (!ctl) return 'plain';
-  let seen = [];
-  try { seen = JSON.parse(localStorage.getItem('sd_gp') || '[]'); } catch {}
+  if (!ctl) throw new Error('这个浏览器太旧，核对不了密码');
   const how = await SDPAIR.guest(device, pass, ctl, (data) => pairAsk(device, data));
-  if (how === 'nogp') {
-    if (seen.includes(device)) throw new Error('这台设备以前是不经服务器核对密码的，现在服务器却说它不支持：为了不把密码交给服务器，已中止');
-    tele('log', 'guest.plain', { device });
-    return 'plain';
-  }
-  if (!seen.includes(device)) { seen.push(device); try { localStorage.setItem('sd_gp', JSON.stringify(seen.slice(-200))); } catch {} }
-  return 'ok';
+  if (how === 'nogp') throw new Error('对方的客户端版本太旧，请让对方先升级');
 }
-// 问配对码的小窗（不用 prompt：有的内核不支持，调用直接抛错）。取消返回 null
-function askPairCode(why) {
-  if (!document.getElementById('pair-ask-css')) {
+// 客户端的远控窗口：密码可以报回程序记在本机（clipnative 的 /pass，只在本机、不经服务器）
+const canKeep = () => !!(EMBED && EMBED.idn && EMBED.clipBase && !EMBED.preview);
+function keepPass(pass, remember) {
+  if (!canKeep()) return;
+  fetch(EMBED.clipBase + '/pass', { method: 'POST', body: JSON.stringify({ pass, remember: !!remember }) }).catch(() => {});
+}
+// 问验证码 / 固定密码的小窗（不用 prompt：有的内核不支持，调用直接抛错）。取消返回 null，否则 { pass, remember }。
+// 网页端不记密码，没有“记住”框；客户端的远控窗口有，默认勾不勾由程序给（记住过的、连接时勾了的默认勾上）
+function askPass(name, why) {
+  if (!document.getElementById('pass-ask-css')) {
     const css = document.createElement('style');
-    css.id = 'pair-ask-css';
+    css.id = 'pass-ask-css';
     css.textContent = `
-#pair-ask { position: fixed; inset: 0; z-index: 9000; display: flex; align-items: center; justify-content: center; background: rgba(0,0,0,.55); padding: 16px; }
-#pair-ask form { width: min(420px, 100%); background: #1b2028; color: #e6e9ee; border: 1px solid #2a313b; border-radius: 12px; padding: 18px 18px 14px; box-shadow: 0 12px 40px rgba(0,0,0,.5); font-size: 13.5px; }
-#pair-ask h3 { margin: 0 0 8px; font-size: 16px; }
-#pair-ask .why { margin: 0 0 12px; color: #aab1bb; line-height: 1.5; }
-#pair-ask input { width: 100%; box-sizing: border-box; height: 44px; font-size: 24px; letter-spacing: 6px; text-align: center; background: #0f1318; color: #fff; border: 1px solid #39414d; border-radius: 8px; font-variant-numeric: tabular-nums; }
-#pair-ask input.bad { border-color: #e5484d; }
-#pair-ask .hint { margin: 8px 0 14px; color: #8b929c; font-size: 12px; line-height: 1.5; }
-#pair-ask .row { display: flex; gap: 8px; justify-content: flex-end; }
-#pair-ask button { height: 32px; padding: 0 14px; border-radius: 8px; border: 1px solid #39414d; background: transparent; color: #e6e9ee; cursor: pointer; width: auto; margin: 0; }
-#pair-ask button[type=submit] { background: #c8102e; border-color: #c8102e; color: #fff; }`;
+#pass-ask { position: fixed; inset: 0; z-index: 9000; display: flex; align-items: center; justify-content: center; background: rgba(0,0,0,.55); padding: 16px; }
+#pass-ask form { width: min(400px, 100%); background: #1b2028; color: #e6e9ee; border: 1px solid #2a313b; border-radius: 12px; padding: 18px 18px 14px; box-shadow: 0 12px 40px rgba(0,0,0,.5); font-size: 13.5px; }
+#pass-ask h3 { margin: 0 0 8px; font-size: 16px; }
+#pass-ask .why { margin: 0 0 10px; color: #ff8a8a; line-height: 1.5; }
+#pass-ask .why:empty { display: none; }
+#pass-ask input[type=password] { width: 100%; box-sizing: border-box; height: 40px; font-size: 16px; padding: 0 12px; background: #0f1318; color: #fff; border: 1px solid #39414d; border-radius: 8px; }
+#pass-ask label { display: flex; align-items: center; gap: 6px; margin-top: 10px; color: #c9cfd6; font-size: 13px; cursor: pointer; }
+#pass-ask .hint { margin: 10px 0 14px; color: #8b929c; font-size: 12px; line-height: 1.5; }
+#pass-ask .row { display: flex; gap: 8px; justify-content: flex-end; }
+#pass-ask button { height: 32px; padding: 0 14px; border-radius: 8px; border: 1px solid #39414d; background: transparent; color: #e6e9ee; cursor: pointer; width: auto; margin: 0; }
+#pass-ask button[type=submit] { background: #c8102e; border-color: #c8102e; color: #fff; }`;
     document.head.append(css);
   }
+  const old = document.getElementById('pass-ask');
+  if (old) old.remove();
   return new Promise((done) => {
     const box = document.createElement('div');
-    box.id = 'pair-ask';
-    box.innerHTML = '<form><h3>用配对码加入授权名单</h3><p class="why"></p><input inputmode="numeric" autocomplete="one-time-code" maxlength="7" placeholder="6 位数字" aria-label="配对码">'
-      + '<p class="hint">配对码会自动出现在那台电脑屏幕的右下角（有人正远程连着它时不会出现），请对方念给你；没出现的话，在那台电脑的客户端首页点“显示配对码”，或者由已授权的控制端在远控的安全面板里生成。10 分钟内有效，只能用一次。</p>'
-      + '<div class="row"><button type="button">取消</button><button type="submit">配对并连接</button></div></form>';
-    box.querySelector('.why').textContent = why;
-    const form = box.querySelector('form'), input = box.querySelector('input');
+    box.id = 'pass-ask';
+    box.innerHTML = '<form><h3></h3><p class="why"></p><input type="password" autocomplete="off" placeholder="验证码或固定密码" aria-label="验证码或固定密码">'
+      + (canKeep() ? '<label><input type="checkbox"> 记住密码</label>' : '')
+      + '<p class="hint">验证码在那台设备的 SuperDesk 首页上；人不在跟前时用它的固定密码。同账号的设备也要输。密码只在这里和那台设备之间核对，不经过服务器'
+      + (canKeep() ? '' : '，网页端也不记') + '。</p>'
+      + '<div class="row"><button type="button">取消</button><button type="submit">连接</button></div></form>';
+    box.querySelector('h3').textContent = '连接“' + (name || '这台设备') + '”';
+    box.querySelector('.why').textContent = why || '';
+    const form = box.querySelector('form'), input = box.querySelector('input[type=password]'), keep = box.querySelector('input[type=checkbox]');
+    if (keep) keep.checked = EMBED.remember !== false;
     const end = (v) => { box.remove(); done(v); };
     form.onsubmit = (e) => {
       e.preventDefault();
-      const c = SDPAIR.normCode(input.value);
-      if (c.length !== 6) { input.classList.add('bad'); input.focus(); return; }
-      end(c);
+      const p = input.value.trim();
+      if (!p) { input.focus(); return; }
+      end({ pass: p, remember: !!(keep && keep.checked) });
     };
     box.querySelector('button[type=button]').onclick = () => end(null);
     // 远控舞台在窗口上监听键盘：这里的按键不往外传
@@ -554,17 +559,6 @@ function askPairCode(why) {
     document.body.append(box);
     setTimeout(() => input.focus(), 0);
   });
-}
-// 凭配对码把本控制端加进设备的授权名单；成功后把配对中确认过的设备公钥钉住（比第一次见就信更可靠）
-async function pairDevice(device, code) {
-  const ctl = window.SDID && (await SDID.myPub());
-  if (!ctl || !window.SDPAIR) throw new Error('这个浏览器不支持配对（太旧）');
-  const b = await SDPAIR.begin(device, code, ctl);
-  const a = await SDPAIR.answer(b.st, await pairAsk(device, b.msg));
-  const fin = await pairAsk(device, a.msg);
-  if (fin.err || !fin.ok) throw new Error(fin.err || '配对没有完成');
-  SDID.pin(device, a.dev);
-  tele('log', 'pair.ok', { device, fp: String(fin.fp || '') });
 }
 const sigCall = (o) => new Promise((ok, fail) => {
   if (!sig || sig.readyState !== 1) return fail(new Error('没有连上服务器'));
@@ -622,9 +616,8 @@ function renderDevices(list) {
         b.disabled = true;
         b.title = '不能连接自己';
       } else b.onclick = () => {
-        // 别人的设备要报上验证码或访问密码
-        const pass = d.mine === false ? prompt(`“${d.name}”的验证码或访问密码`) : '';
-        if (pass !== null) remote.request({ ...d, pass }, b.dataset.m);
+        // 验证码 / 固定密码由远控舞台在连接前问（谁的设备都要）
+        remote.request({ ...d }, b.dataset.m);
       };
     });
     // 本机排在最后
@@ -890,26 +883,6 @@ const remote = (() => {
     pendingReconnect = { d: lastDev, m: mode, text, delay, kind: kind || 'manual' };
     close();
   }
-  // 先结束这次被拒的会话（之后对方发来的“结束”就对不上了，不会把页面带走），原地问配对码、配对，成功了重新发起；
-  // 不配或失败按普通的“被拒”收尾
-  function pairThenReconnect(why) {
-    const dev = lastDev, m0 = mode;
-    const fail = (t) => { setMsg(''); if (EMBED) embedMsg(t, true); else close(t, undefined, 'denied'); };
-    pendingReconnect = { d: dev, m: m0, text: '这台设备要先配对', kind: 'pair', run: async () => {
-      const code = await askPairCode(why);
-      if (!code) return fail(why);
-      setMsg('正在配对…');
-      try {
-        await pairDevice(dev.id, code);
-        setMsg('配对成功，正在重新连接…');
-        setTimeout(() => request(dev, m0), 300);
-      } catch (e) {
-        tele('log', 'pair.fail', { device: dev.id, err: String(e.message || e).slice(0, 200) }, 'warn');
-        fail('配对失败：' + (e.message || e));
-      }
-    } };
-    close();
-  }
   // 对方那边结束了会话：连上过的就自动重连（最多连续 3 次）。Windows 上解锁、登录会换到另一个用户会话，
   // 被控端的工作进程随之重启，一两秒后就又在线了——不该让人对着“对方已断开”手动点重试
   let peerRetry = 0, peerRetryAt = 0, kicked = false;
@@ -980,19 +953,40 @@ const remote = (() => {
     if (softFps) tele('log', 'c444.soft', { fps: softFps, res: softCap().res });
     const connectOpts = { ...cfg(), clip2: true, h265: !ndecAll && canH265(device.id), h265wc: wcWant, c444: c444Want ? c444Ok : undefined, view: !!(PREVIEW || VIEW), extend: EXTEND };
     const pass = device.pass || (EMBED && EMBED.device === device.id && EMBED.pass) || (LAUNCH && LAUNCH.device === device.id && LAUNCH.pass) || '';
-    // 连别人的设备：验证码 / 访问密码先和对方直接核对（guestProve），密码不经过服务器；核对通过后 connect 里只带个标记
-    if (!pass || device.acc || device.mine || device.admin) return void sigSend({ type: 'connect', device: device.id, opts: connectOpts, pass });
+    // 谁的设备都要先和对方直接核对验证码 / 固定密码（guestProve），密码不经过服务器；核对通过后 connect 里只带个标记。
+    // 没有密码、或者密码不对：在这一页里问（客户端的远控窗口可以顺手勾“记住密码”报回程序）
     if (proving) return;
     proving = true;
     const tok = ++proveTok;
-    guestProve(device.id, pass).then((how) => {
+    (async () => {
+      let p = pass, why = '', asked = null;
+      for (;;) {
+        if (!p) {
+          setMsg('');
+          asked = await askPass(device.remark || device.name || (EMBED && EMBED.name) || device.id, why);
+          if (!asked) { const e = new Error('没有输入验证码或固定密码，已取消'); e.cancel = true; throw e; }
+          p = asked.pass;
+          setMsg('正在核对密码…');
+        }
+        try { await guestProve(device.id, p); break; } catch (e) {
+          if (!e || !e.wrong || PREVIEW) throw e;
+          tele('log', 'guest.wrong', { device: device.id, asked: !!asked });
+          why = String(e.message || e); p = '';
+        }
+      }
+      // 记在这次会话里，自动重连时不用再问；在这里新输的，报回客户端程序（勾了“记住密码”才记在本机）
+      device.pass = p;
+      if (EMBED && EMBED.device === device.id) EMBED.pass = p;
+      if (asked) keepPass(p, asked.remember);
+    })().then(() => {
       if (tok !== proveTok) return;
       proving = false;
       if (sid || pc || lastDev !== device) return;
-      sigSend({ type: 'connect', device: device.id, opts: connectOpts, ...(how === 'ok' ? { gp: true } : { pass }) });
+      sigSend({ type: 'connect', device: device.id, opts: connectOpts, gp: true });
     }, (e) => {
       if (tok !== proveTok) return;
       proving = false;
+      setMsg('');
       if (lastDev === device) sigRefused(String((e && e.message) || e));
     });
   }
@@ -1203,7 +1197,6 @@ const remote = (() => {
       if (d.denied) {
         diag('denied', d.denied);
         // 锁定模式拒在名单外：问配对码，当场配对再连（预览、无线副屏不问）
-        if (d.pair && window.SDPAIR && lastDev && !PREVIEW && !EXTEND) return pairThenReconnect(String(d.denied));
         return close(String(d.denied), undefined, 'denied');
       }
       if (d.sdp) {

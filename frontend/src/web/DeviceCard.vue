@@ -16,7 +16,7 @@ const os = computed(() => osKind(props.d.platform));
 const wall = computed(() => wallOf(props.d));
 const canManage = computed(() => props.d.mine || props.d.admin);            // 自己的设备或管理员：能设置远程开机
 // 别人的设备：对方版本太旧就不支持凭密码访问
-const blocked = computed(() => (!props.d.mine && !props.d.admin && props.d.guestOk === false ? '对方的客户端版本太旧，不支持凭密码访问，请让对方先升级' : ''));
+const blocked = computed(() => (props.d.online && (props.d.guestOk === false || props.d.gp === false) ? '对方的客户端版本太旧，请让对方先升级' : ''));
 // 能当无线副屏的主电脑：Mac，或者 0.12.69 起的 Windows（老版本的 Windows 被控端会把副屏的尺寸套到自己的显示器上）
 const verGe = (v, min) => {
   const a = String(v || '').split('.').map((x) => parseInt(x, 10) || 0), b = min.split('.').map(Number);
@@ -37,7 +37,6 @@ const when = computed(() => {
 const menu = computed(() => {
   const m = [{ label: '复制设备码', key: 'copy' }, { label: props.d.fav ? '取消收藏' : '收藏（排到最前面）', key: 'fav' }];
   // 别人的设备：客户端里记住的密码不对了，或者想换一个，从这里重新输入
-  if (!canManage.value && props.d.online && !blocked.value) m.push({ label: props.d.saved ? '换一个访问密码连接' : '输入访问密码连接', key: 'pass' });
   if (canManage.value) m.push({ label: '远程开机设置' + (props.d.wolRelay ? '（经 ' + props.d.wolRelay + '）' : ''), key: 'wol' });
   return m;
 });

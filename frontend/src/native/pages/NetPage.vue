@@ -64,7 +64,7 @@ function stateOf(p) {
         <code class="ip" title="点击复制" @click="copy(p.ip)">{{ p.ip }}</code>
         <n-tag size="small" :type="stateOf(p).k" :bordered="false">{{ stateOf(p).t }}</n-tag>
       </div>
-      <div class="muted" style="margin-top:10px">两台电脑都要在对方的“已授权的控制端”名单里、并且勾了“组网”：锁定模式下，在每一台上各连对方一次、输入对方显示的配对码即可。别的电脑能 ping 通本机；其余端口照本机的 Windows 防火墙规则（新网卡算“公用网络”）。</div>
+      <div class="muted" style="margin-top:10px">同一个账号下、都开了组网的电脑自动互通。别的电脑能 ping 通本机；其余端口照本机的 Windows 防火墙规则（新网卡算“公用网络”）。</div>
     </n-card>
   </section>
 </template>

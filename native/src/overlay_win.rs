@@ -59,7 +59,7 @@ struct Ui {
     /// 本机浮窗：窗口、每一行、折起来没有、右下角钉在哪（拖过才有）、鼠标悬停 / 按下在哪、图标、缩放比例
     ind: Option<HWND>,
     ind_rows: Vec<IndRow>,
-    /// 副标题、折起来时的文字：空 = 按连接数写（亮着配对码时由被控端给，见 pair::popup_row）
+    /// 副标题、折起来时的文字：空 = 按连接数写（被控端可以另给）
     ind_head: String,
     ind_mini: String,
     ind_collapsed: bool,

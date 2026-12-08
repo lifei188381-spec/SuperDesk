@@ -4,6 +4,7 @@ import { ref, computed, reactive } from 'vue';
 import { NButton, NCard, NInput, NSelect, NTooltip } from 'naive-ui';
 import { st, invoke, refreshTunnels } from '../store';
 import { toast } from '@/common/theme';
+import { askPass } from '../devices';
 import { fmtBytes } from '@/common/fmt';
 
 const props = defineProps({ d: { type: Object, required: true } });
@@ -42,6 +43,8 @@ const nameOf = (x) => (focusId.value === x.id && names[x.id] != null ? names[x.i
 const rename = (x, e) => { invoke('tunnel_rename', { id: x.id, name: e.target.value }); e.target.blur(); };
 
 function openIt(x) {
+  // 隧道连对方时要用本机记住的验证码 / 固定密码：还没有就先问
+  if (!props.d.pass) return askPass(props.d, () => openIt(x));
   const label = appOf(x)[0].split(' · ')[0];
   const local = (x.kind === 'socks' ? 'socks5://' : '') + '127.0.0.1:' + x.localPort;
   // 打开：按应用类型直接调起远程桌面 / 终端 / 浏览器；没有对应程序的（数据库、代理等）改为复制本机地址

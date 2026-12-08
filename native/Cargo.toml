@@ -1,6 +1,6 @@
 [package]
 name = "superdesk"
-version = "0.12.92"
+version = "0.12.93"
 edition = "2021"
 description = "SuperDesk 远程桌面（被控端 + 界面一体）"
 
@@ -135,6 +135,9 @@ webrtc = { path = "vendor/webrtc" }
 # quinn-udp 的本地副本，带补丁（见 vendor/quinn-udp/src/windows.rs 里的“SuperDesk 本地补丁”）：
 # 老版本 Windows 不支持的几个套接字选项不再当成致命错误，否则 Windows 7 上一个 UDP 套接字都建不起来、远控必然连不上
 quinn-udp = { path = "vendor/quinn-udp" }
+# arboard（剪贴板）的本地副本，带补丁（见 vendor/arboard/src/platform/windows.rs 里的“SuperDesk 本地补丁”）：
+# 不再调用 Windows 8 才有的 PathCchStripPrefix，否则 Windows 7 兼容版一启动就报“计算机中丢失 api-ms-win-core-path-l1-1-0.dll”
+arboard = { path = "vendor/arboard" }
 
 [features]
 default = ["ui"]

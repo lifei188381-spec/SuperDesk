@@ -588,12 +588,11 @@ async fn run_inner(
                 let Some(d) = d else { break Ok(()) };
                 if d["sdp"].is_object() {
                     diag.say("rsdp", d["sdp"]["type"].clone());
-                    // 控制端身份 + 本机授权名单：不在名单里（锁定模式）或签名不对，告诉对方原因后结束
-                    match crate::identity::check_answer(sid, &d, &who_name, opts["_guest"] == true, opts["_gp"] == true, need) {
+                    // 控制端身份 + 密码核对时拿到的通行票：签名不对、没核对过密码，告诉对方原因后结束
+                    match crate::identity::check_answer(sid, &d, &who_name, need) {
                         Err(why) => {
                             diag.say("authz-deny", json!(why));
-                            // pair：被锁定模式拒在名单外，控制端可以改用配对码（pair.rs）
-                            let _ = out.send(json!({ "type": "signal", "sid": sid, "data": { "denied": why, "pair": why.starts_with(crate::authz::NOT_LISTED) } }).to_string());
+                            let _ = out.send(json!({ "type": "signal", "sid": sid, "data": { "denied": why } }).to_string());
                             break Err(anyhow!("{why}"));
                         }
                         Ok(scope) => {
@@ -1114,23 +1113,6 @@ async fn input_loop(
                     }
                     "sec" => {
                         let _ = dc.send_text(&security_state(None, &who).to_string()).await;
-                    }
-                    // 已授权的控制端替新控制端要一个配对码（pair.rs）。走的是端到端加密的数据通道，服务器看不到码。
-                    // 凭验证码来的访客、只观看的会话不给。码带的权限范围 = 要的（scope，不写是全部）和自己的交集
-                    "pair-code" => {
-                        let r = if who.guest || who.view {
-                            json!({ "t": "pair-code", "error": "只有已授权的控制端才能生成配对码" })
-                        } else {
-                            let scope = who.scope.and(Scope::from_json(&m["scope"]));
-                            match tokio::task::spawn_blocking(move || crate::pair::new_code_at(&crate::config::path(), scope)).await.unwrap_or_else(|e| Err(e.to_string())) {
-                                Ok(c) => {
-                                    who.audit(&sid, "pair-code", &format!("控制端生成了配对码（权限 {}）", scope.to_json()));
-                                    json!({ "t": "pair-code", "code": c["code"], "exp": c["exp"], "scope": c["scope"] })
-                                }
-                                Err(e) => json!({ "t": "pair-code", "error": e }),
-                            }
-                        };
-                        let _ = dc.send_text(&r.to_string()).await;
                     }
                     // 页面要关键帧（H.265 装 H.264 外壳时，页面自己解码，丢帧 / 解码出错由它经这里要）
                     "kf" => key_req.store(true, Ordering::Relaxed),
@@ -1787,7 +1769,7 @@ fn privacy_settings(m: &Value, who: &Who) -> Result<(), String> {
     Ok(())
 }
 
-/// 发给控制端“安全状态”面板的信息。不是同账号的（guest）不能改隐私屏设置；只观看的、范围里没有键鼠控制的不能生成配对码
+/// 发给控制端“安全状态”面板的信息。不是同账号的（guest）不能改隐私屏设置
 fn security_state(error: Option<String>, who: &Who) -> Value {
     let guest = who.guest;
     let c = crate::config::read();
@@ -1805,10 +1787,6 @@ fn security_state(error: Option<String>, who: &Who) -> Value {
         "privacyAuto": c.privacy_auto,
         "privacyText": c.privacy_text,
         "canSet": !guest,
-        // 能替新控制端生成配对码（pair.rs）
-        "pair": !guest && !who.view,
-        // 本控制端在这台设备上的权限范围（authz.rs）
-        "scope": who.scope.to_json(),
         "privacyImage": crate::overlay::privacy_image().is_some(),
     });
     if let Some(e) = error {

@@ -1,6 +1,6 @@
 <script setup>
 // 我的设备：左边设备树，右边这台设备的全部操作（预览卡片 + 端口隧道）
-import { computed, ref } from 'vue';
+import { computed, ref, onMounted, onBeforeUnmount } from 'vue';
 import { NButton, NScrollbar } from 'naive-ui';
 import { st, loggedIn, selfId, select, toggleFold } from '../store';
 import { grouped, cur } from '../devices';
@@ -31,10 +31,24 @@ const tip = (d) => `${d.name}\n设备码 ${fmtCode(d.id)}${d.lan ? '\n内网地�
 const paneOpen = ref(false);
 const open = (id) => { select(id); paneOpen.value = true; };
 const when = (d) => (d.last ? ago(d.last) : !d.online && d.seen ? '离线' : '');
+// 宽度分配：右边详情卡片至少 PANE_MIN，左边列表在 TREE_MIN～TREE_MAX 之间让着它；两栏都放不下就一次只放一栏。
+// 列表窄到 NOIP 以下时，每行第二行只留设备码，内网地址先藏起来（悬停整行的提示里仍有）
+const TREE_MIN = 180, TREE_MAX = 340, PANE_MIN = 380, GAP = 14, NOIP = 290;
+const box = ref(null), boxW = ref(1000);
+const single = computed(() => boxW.value < TREE_MIN + GAP + PANE_MIN);
+const noIp = computed(() => !single.value && Math.min(TREE_MAX, boxW.value - GAP - PANE_MIN) < NOIP);
+let ro = null;
+onMounted(() => {
+  if (!box.value) return;
+  boxW.value = box.value.clientWidth || 1000;
+  ro = new ResizeObserver(([e]) => { if (e.contentRect.width > 0) boxW.value = e.contentRect.width; });
+  ro.observe(box.value);
+});
+onBeforeUnmount(() => ro?.disconnect());
 </script>
 
 <template>
-  <section class="devs" :class="{ 'pane-open': paneOpen && cur }">
+  <section ref="box" class="devs" :class="{ 'pane-open': paneOpen && cur, single, noip: noIp }">
     <div v-if="st.t && !loggedIn" class="empty grow">登录后这里会列出你的设备。<br><br><n-button type="primary" @click="st.loginOpen = true">登录 / 注册</n-button></div>
     <template v-else-if="loggedIn">
       <div class="treebox"><n-scrollbar class="tree">
@@ -52,7 +66,7 @@ const when = (d) => (d.last ? ago(d.last) : !d.online && d.seen ? '离线' : '')
                   <span v-if="tnCount(r.d.id)" class="cnt" title="隧道数">{{ tnCount(r.d.id) }}</span>
                   <span v-if="when(r.d)" class="muted w" :title="r.d.last ? '上次连接' : ''">{{ when(r.d) }}</span>
                 </div>
-                <div class="tn2">{{ [fmtCode(r.d.id), r.d.lan].filter(Boolean).join(' · ') }}</div>
+                <div class="tn2">{{ fmtCode(r.d.id) }}<span v-if="r.d.lan" class="ip"> · {{ r.d.lan }}</span></div>
               </div>
             </div>
           </template>
@@ -68,10 +82,11 @@ const when = (d) => (d.last ? ago(d.last) : !d.online && d.seen ? '离线' : '')
 
 <style scoped>
 .devs{flex:1;min-width:0;display:flex;gap:14px;height:100%}
-/* 设备列表：随窗口变宽但最多 340px，再宽的部分都给右边的设备详情 */
-.treebox{flex:0 1 340px;min-width:240px;max-width:340px;height:100%}
+/* 设备列表：最宽 340px，窗口变窄时先缩列表（最窄 180px），右边详情至少 380px，免得卡片里的标题、标签挤在一起。数值和脚本里的 TREE_* / PANE_MIN 一致 */
+.treebox{flex:0 1 340px;min-width:180px;max-width:340px;height:100%}
 .tree{height:100%;background:var(--card);border:1px solid var(--line);border-radius:12px}
-.panebox{flex:1 1 0;min-width:0;height:100%}
+.panebox{flex:1 1 0;min-width:380px;height:100%}
+.devs.noip .ip{display:none}
 .tin{padding:8px}
 .tg{display:flex;align-items:center;gap:6px;padding:8px 8px 4px;font-size:12px;font-weight:600;color:var(--muted);cursor:pointer}
 .tg i,.fold{font-style:normal;width:12px;display:inline-block;text-align:center;font-size:10px;color:var(--muted);flex:none}
@@ -90,13 +105,12 @@ const when = (d) => (d.last ? ago(d.last) : !d.online && d.seen ? '离线' : '')
 .cnt{display:inline-block;min-width:16px;padding:0 4px;border-radius:8px;background:var(--brand);color:#fff;font-size:11px;line-height:16px;text-align:center}
 .pane{height:100%}
 .back{display:none}
-@media(max-width:720px){
-  .treebox{flex:1 1 auto;min-width:0;max-width:none}
-  .panebox{display:none;flex-direction:column}
-  .pane{flex:1;min-height:0;height:auto}
-  .devs.pane-open .treebox{display:none}
-  .devs.pane-open .panebox{display:flex}
-  .back{display:block;flex:none;padding:2px 2px 10px;font-size:13.5px;color:var(--muted);cursor:pointer}
-  .back:hover{color:var(--fg)}
-}
+/* 两栏放不下（按这一页自己的宽度算，不看窗口）：一次只放一栏 */
+.devs.single .treebox{flex:1 1 auto;min-width:0;max-width:none}
+.devs.single .panebox{display:none;flex-direction:column;min-width:0}
+.devs.single .pane{flex:1;min-height:0;height:auto}
+.devs.single.pane-open .treebox{display:none}
+.devs.single.pane-open .panebox{display:flex}
+.devs.single .back{display:block;flex:none;padding:2px 2px 10px;font-size:13.5px;color:var(--muted);cursor:pointer}
+.devs.single .back:hover{color:var(--fg)}
 </style>

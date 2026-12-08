@@ -203,8 +203,6 @@ pub async fn apply_signal(pc: &Arc<dyn PeerConnection>, d: &Value, hold: &mut Ho
 pub async fn host_session(
     sid: String,
     from: String,
-    guest: bool,
-    ticket: bool,
     ice: Vec<RTCIceServer>,
     out: mpsc::UnboundedSender<String>,
     mut signals: mpsc::UnboundedReceiver<Value>,
@@ -236,7 +234,7 @@ pub async fn host_session(
                     let Some(d) = d else { break Ok(()) };
                     // 带连接描述的才过授权（权限范围里要有“端口隧道”）；地址候选照常交给底层
                     if d["sdp"].is_object() {
-                        if let Err(why) = crate::identity::check_answer(&sid, &d, &from, guest, ticket, crate::authz::Scope::TUNNEL) {
+                        if let Err(why) = crate::identity::check_answer(&sid, &d, &from, crate::authz::Scope::TUNNEL) {
                             let _ = out.send(json!({ "type": "signal", "sid": sid, "data": { "denied": why } }).to_string());
                             break Err(anyhow!("{why}"));
                         }
@@ -260,24 +258,6 @@ pub async fn host_session(
         Err(e) => log::info!("隧道会话 {sid} 结束：{e:#}"),
     }
     let _ = out.send(json!({ "type": "end", "sid": sid }).to_string());
-}
-
-/// 兜底：回连服务器的 /tunnel，由服务器把我们和控制端对接起来
-pub async fn host_relay(server: String, id: String, secret: String, rid: String, from: String) {
-    let url = format!("{}/tunnel?rid={rid}&id={id}&secret={secret}", server.trim_end_matches('/'));
-    match tokio::time::timeout(std::time::Duration::from_secs(10), tokio_tungstenite::connect_async(&url)).await {
-        Ok(Ok((ws, _))) => {
-            log::info!("隧道中继 {rid} 已接通");
-            let (tx, rx, _link) = mux::link_ws(ws);
-            let m = Mux::new(tx);
-            m.set_origin(&from);
-            let _track = mux::track_link(&from, "经服务器转发");
-            let _guard = SessionGuard { mux: m.clone(), pc: None, pump: None };
-            m.run(rx, true).await;
-            log::info!("隧道中继 {rid} 结束");
-        }
-        _ => log::warn!("隧道中继 {rid}：回连服务器失败"),
-    }
 }
 
 /// 自测：用被控端自己的这套连接库，经指定的中继（只走中继）和本机的另一个连接对接，互发 `count` 条消息。

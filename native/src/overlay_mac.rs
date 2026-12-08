@@ -974,7 +974,7 @@ struct Ind {
     sids: Vec<String>,
     items: Vec<Value>,
     collapsed: bool,
-    /// 副标题、折起来时的文字：空 = 按连接数写（亮着配对码时由被控端给，见 pair::popup_row）
+    /// 副标题、折起来时的文字：空 = 按连接数写（被控端可以另给）
     head: String,
     mini: String,
 }

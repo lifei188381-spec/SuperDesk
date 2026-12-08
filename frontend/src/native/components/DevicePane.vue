@@ -20,7 +20,7 @@ export async function warmWalls() {
 import { ref, reactive, computed, watch, onMounted, onBeforeUnmount, nextTick } from 'vue';
 import { NButton } from 'naive-ui';
 import { st, loggedIn, selfId, invoke, call, refreshTunnels } from '../store';
-import { openDlg, openRemote, openFiles } from '../devices';
+import { openDlg, openRemote, openFiles, askPass } from '../devices';
 import { toast } from '@/common/theme';
 import { fmtCode, ago, OSFULL } from '@/common/fmt';
 import TunnelList from './TunnelList.vue';
@@ -39,13 +39,16 @@ const info = computed(() => {
   if (x.last) line.push('上次连接 ' + ago(x.last)); else if (!x.online && x.seen) line.push('最后在线 ' + ago(x.seen));
   return line.join('  ·  ');
 });
-const popRows = computed(() => {
+// 名字后面 ⓘ 里的补充信息：卡片上已经写着的（设备码、内网地址、归属）不再重复；改了备注名的，在这里给出设备自己的名字
+const tipRows = computed(() => {
   const x = d.value;
-  const rows = [['设备码', fmtCode(x.id)], ['设备名', x.name], ['系统', OSFULL[x.platform] || '未知'], ['客户端版本', x.version || '—'], ['内网地址', x.lan || '—']];
-  if (x.fp) rows.push(['身份指纹', x.fp]);
+  const rows = [];
+  if (x.remark && x.remark !== x.name) rows.push(['设备名', x.name]);
+  rows.push(['系统', OSFULL[x.platform] || '未知'], ['客户端版本', x.version || '—']);
   if (x.pub) rows.push(['公网出口', x.pub]);
   if (x.via) rows.push(['上线方式', '经 ' + x.via + ' 桥接']);
-  rows.push(['归属', kind.value], ['上次连接', x.last ? new Date(x.last).toLocaleString() : '—']);
+  if (x.fp) rows.push(['身份指纹', x.fp]);
+  rows.push(['上次连接', x.last ? new Date(x.last).toLocaleString() : '—']);
   if (!x.online && x.seen) rows.push(['最后在线', new Date(x.seen).toLocaleString()]);
   return rows;
 });
@@ -116,8 +119,9 @@ async function wake() {
 // 远程终端（独立窗口 term.html）：对方在线、不是本机才能开；权限由对方电脑自己把关（设置、同意弹窗）
 async function openTerm() {
   const x = d.value;
-  if (!x.mine && !x.admin && !x.pass) return openDlg(x, '先填上这台设备的验证码或访问密码');
-  try { await invoke('open_term', { device: x.id, name: x.remark || x.name }); } catch (e) { toast(e); }
+  const go = () => invoke('open_term', { device: x.id, name: x.remark || x.name }).catch((e) => toast(e));
+  if (!x.pass) return askPass(x, go);
+  await go();
 }
 
 // 散开的位置：沿一段椭圆弧均匀排开，按钮多了弧也跟着变宽（以后加按钮只要往 FAN 里加一项）
@@ -135,7 +139,7 @@ let frame = null, helloTimer = null;
 async function startWatch() {
   const x = d.value;
   if (watching.value || !x.online || isSelf.value) return;
-  if (!x.mine && !x.admin && !x.pass) return openDlg(x, '先填上这台设备的验证码或访问密码');
+  if (!x.pass) return askPass(x, () => startWatch());
   let p; try { p = await invoke('embed_params', { device: x.id }); } catch (e) { return toast(e); }
   const f = document.createElement('iframe');
   f.name = JSON.stringify(p.embed);   // 连接参数放在 name 里交给里面的页面，不经过网络
@@ -232,17 +236,22 @@ watch(() => [d.value.wp, wallCache.get(d.value.id)], () => loadBg());
         <div class="grow" style="min-width:0">
           <div class="pname">
             <input ref="nameIn" v-model="name" class="tin" maxlength="40" title="点这里改备注名" :placeholder="d.name" :style="{ width: nameW }" @focus="editing = true" @change="saveName" @blur="editing = false" @keydown="nameKey">
+            <span class="tipi" tabindex="0" aria-label="设备信息">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 7.5v.01"/></svg>
+              <div class="pop tpop">
+                <div v-for="r in tipRows" :key="r[0]" class="pr"><span>{{ r[0] }}</span><span>{{ r[1] }}</span></div>
+              </div>
+            </span>
             <span class="pill" :class="{ ok: d.online }">{{ isSelf ? '本机' : d.online ? '在线' : '离线' }}</span>
           </div>
           <div class="info">{{ info }}</div>
         </div>
-        <span class="more">⋮
-          <div class="pop">
-            <div v-for="r in popRows" :key="r[0]" class="pr"><span>{{ r[0] }}</span><span>{{ r[1] }}</span></div>
-            <div v-if="d.fp" class="pr"><span></span><span><a href="#" title="对方重装或重置过客户端后，文件、终端、端口转发会提示“身份密钥变了”。核对过上面的指纹再点这里，下次连接重新记住" @click.prevent="reTrust">重新信任这台设备的身份</a></span></div>
-            <n-button v-if="!d.mine" size="small" block style="margin-top:8px" @click="openDlg(d)">分组 / 访问密码</n-button>
-            <n-button size="small" block style="margin-top:6px" :disabled="!can" @click="openTerm">远程终端</n-button>
-            <n-button v-if="wolOk" size="small" block style="margin-top:6px" @click="wolShow = true">远程开机设置{{ d.wolRelay ? '（经 ' + d.wolRelay + '）' : '' }}</n-button>
+        <span class="more" tabindex="0" title="更多操作" aria-label="更多操作">⋮
+          <div class="pop acts">
+            <n-button size="small" block @click="openDlg(d)">{{ d.mine ? '备注 / 访问密码' : '分组 / 访问密码' }}</n-button>
+            <n-button size="small" block :disabled="!can" @click="openTerm">远程终端</n-button>
+            <n-button v-if="wolOk" size="small" block @click="wolShow = true">远程开机设置{{ d.wolRelay ? '（经 ' + d.wolRelay + '）' : '' }}</n-button>
+            <n-button v-if="d.fp" size="small" block title="对方重装或重置过客户端后，文件、终端、端口转发会提示“身份密钥变了”。先核对名字后面 ⓘ 里的身份指纹，再点这里，下次连接重新记住" @click="reTrust">重新信任这台设备的身份</n-button>
           </div>
         </span>
       </div>
@@ -342,10 +351,22 @@ watch(() => [d.value.wp, wallCache.get(d.value.id)], () => loadBg());
 .pill::before{content:"";width:8px;height:8px;border-radius:50%;background:#adb5bd}
 .pill.ok::before{background:#40c057}
 .info{color:rgba(255,255,255,.85);font:12px var(--mono);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;text-shadow:0 1px 4px rgba(0,0,0,.5);user-select:text;-webkit-user-select:text}
-.more{position:relative;flex:none;width:28px;height:28px;border-radius:50%;display:flex;align-items:center;justify-content:center;font-size:18px;color:#fff;background:rgba(0,0,0,.35);cursor:default}
+.more{position:relative;flex:none;outline:none;width:28px;height:28px;border-radius:50%;display:flex;align-items:center;justify-content:center;font-size:18px;color:#fff;background:rgba(0,0,0,.35);cursor:default}
 .more:hover{background:rgba(0,0,0,.6)}
 .pop{display:none;position:absolute;right:0;top:calc(100% + 6px);z-index:7;background:var(--card);border:1px solid var(--line);border-radius:10px;box-shadow:0 8px 24px rgba(0,0,0,.4);padding:10px 14px;min-width:270px;font-size:12.5px;color:var(--fg);cursor:auto}
-.more:hover .pop{display:block}
+.more:hover .pop,.more:focus-within .pop{display:block}
+.pop.acts{min-width:200px;padding:8px;display:none;flex-direction:column;gap:6px}
+.more:hover .pop.acts,.more:focus-within .pop.acts{display:flex}
+.pop.acts :deep(.n-button){margin:0}
+/* 名字后面的 ⓘ：悬停或点按（取得焦点）时弹出补充信息，点别处收起 */
+.tipi{flex:none;width:20px;height:20px;display:flex;align-items:center;justify-content:center;color:rgba(255,255,255,.8);border-radius:50%;cursor:default;outline:none}
+.tipi svg{width:17px;height:17px}
+.tipi:hover,.tipi:focus{color:#fff}
+/* 弹层挂在整个标题区（.ptop）左下，不跟着名字长短跑到卡片外面；上沿多垫一截，鼠标从 ⓘ 移下来经过副标题时不收起 */
+.tpop{left:-4px;right:auto;min-width:240px;max-width:min(340px,100%)}
+.tpop::before{top:-34px;height:34px}
+.tipi:hover .tpop,.tipi:focus .tpop,.tipi:focus-within .tpop{display:block}
+.tpop .pr span:last-child{overflow:hidden;text-overflow:ellipsis}
 .pop::before{content:"";position:absolute;left:0;right:0;top:-8px;height:8px}
 .pr{display:flex;justify-content:space-between;gap:18px;padding:2px 0;white-space:nowrap;user-select:text;-webkit-user-select:text}
 .pr span:first-child{color:var(--muted)}

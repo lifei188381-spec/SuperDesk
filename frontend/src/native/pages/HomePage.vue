@@ -1,7 +1,7 @@
 <script setup>
 // 首页：安装被控端卡片 / 本机设备码与验证码（三档被控开关）、远程控制另一台设备、概览三块、最近连接、缺授权提示
-import { ref, computed, onUnmounted } from 'vue';
-import { NButton, NCard, NAlert, NInput, NRadioGroup, NRadioButton, NTooltip } from 'naive-ui';
+import { ref, computed } from 'vue';
+import { NButton, NCard, NAlert, NInput, NRadioGroup, NRadioButton, NTooltip, NCheckbox } from 'naive-ui';
 import { st, loggedIn, selfId, invoke, call, refresh, refreshTunnels, showPage, select, setupErr } from '../store';
 import { devIndex, openDlg } from '../devices';
 import { toast } from '@/common/theme';
@@ -22,17 +22,17 @@ const cm = computed(() => (s.value && s.value.controlMode) || 'all');
 const view = computed(() => {
   const x = s.value; if (!x || !x.installed) return null;
   const a = x.access, stt = { ...(x.status || {}) };
-  // 验证码只在“全部可控”时有意义；另外两档下说明现在是什么状态
-  const guest = cm.value === 'all' && a.mode !== 'off';
-  const temp = guest && (a.mode === 'temp' || a.mode === 'both');
+  // 谁来连都要验证码 / 固定密码（同账号的也一样）；关闭被控时说明现在是什么状态
+  const on = cm.value !== 'off';
+  const temp = on && a.mode !== 'fixed';
   if (cm.value === 'off' && stt.state !== 'disabled') stt.state = 'disabled';
   return {
-    label: temp ? '验证码' : guest ? '访问方式' : '凭设备码访问',
-    code: temp ? (a.code ? a.code.replace(/(\d{3})(\d{3})/, '$1 $2') : '…') : guest ? '固定密码' : x.controlMode === 'off' ? '被控已关闭' : '不接受',
+    label: temp ? '验证码' : on ? '访问方式' : '凭设备码访问',
+    code: temp ? (a.code ? a.code.replace(/(\d{3})(\d{3})/, '$1 $2') : '…') : on ? '固定密码' : '被控已关闭',
     temp,
     dot: stt.state || 'stopped',
     text: stt.sessions > 0 ? `正在被远程控制（${stt.sessions} 个连接）` : (TEXT[stt.state] || stt.state),
-    sub: ' · ' + (stt.state === 'offline' && stt.message ? stt.message + ' · ' : '') + x.name + (guest && a.mode === 'both' ? ' · 固定密码也可用' : ''),
+    sub: ' · ' + (stt.state === 'offline' && stt.message ? stt.message + ' · ' : '') + x.name + (on && a.mode === 'both' ? ' · 固定密码也可用' : '') + (cm.value === 'account' ? ' · 只让同账号的人连' : ''),
   };
 });
 const perms = computed(() => (mac.value && s.value.installed && s.value.perms ? s.value.perms : null));
@@ -46,34 +46,18 @@ async function install() {
 async function setControl(m) {
   try {
     await invoke('set_control', { mode: m });
-    toast({ all: '全部可控：同账号直接连，其他人凭设备码加验证码也可以连', account: '仅同账号可控：凭设备码来的一律回绝', off: '已关闭被控：这台电脑已从服务器下线' }[m]);
+    toast({ all: '全部可控：谁凭设备码加验证码 / 固定密码都可以连（同账号的也要输）', account: '仅同账号可控：别的账号一律回绝，同账号的照样要输验证码 / 固定密码', off: '已关闭被控：这台电脑已从服务器下线' }[m]);
   } catch (e) { toast(e); }
   refresh();
 }
-// 配对码（防呆）：新装的被控端默认只认已授权的控制端，同账号的设备第一次连要输配对码。
-// 名单还空着（或者已经有一个没过期的码）时把它放在首页，不用进“设置 → 已授权的控制端”里找。
-// 有人来连被拒时被控端也会自己在屏幕右下角亮出来（native/src/pair.rs），那个码这里同样看得到
-const az = ref({ locked: false, controllers: [], pending: [] }), pc = ref(null), pcBusy = ref(false);
-async function pairLoad() {
-  try { az.value = await invoke('auth_state'); } catch {}
-  try { pc.value = await invoke('pair_code_status'); } catch {}
-}
-async function pairNew() {
-  pcBusy.value = true;
-  try { pc.value = await invoke('pair_code_new', { scope: null }); } catch (e) { toast(e); }
-  pcBusy.value = false;
-}
-const pairShow = computed(() => !!(s.value && s.value.installed && az.value.locked && (pc.value || !az.value.controllers.length)));
-const pcTime = (t) => new Date(t * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-pairLoad();
-const pairTimer = setInterval(pairLoad, 3000);
-onUnmounted(() => clearInterval(pairTimer));
+// 没设固定密码：人不在这台电脑跟前时就连不回来了（验证码只显示在这台电脑的屏幕上），首页提醒一下
+const noFixed = computed(() => !!(s.value && s.value.installed && s.value.access && !s.value.access.fixed && cm.value !== 'off'));
 const copy = (text, ok) => navigator.clipboard.writeText(text).then(() => toast(ok), () => toast('复制失败'));
 const vcBusy = ref(false);
 function refreshCode() { vcBusy.value = true; invoke('refresh_code').then(() => setTimeout(() => { vcBusy.value = false; refresh(); }, 1500)).catch((e) => { vcBusy.value = false; toast(e); }); }
 
 // ---------- 输入设备码连接 ----------
-const ccId = ref(''), ccPass = ref(''), ccMsg = ref(''), ccBusy = ref('');
+const ccId = ref(''), ccPass = ref(''), ccMsg = ref(''), ccBusy = ref(''), ccRemember = ref(true);
 const onId = (v) => { ccId.value = digits(v).slice(0, 9).replace(/(\d{3})(?=\d)/g, '$1 '); };
 async function connectByCode(which, mode, view, files) {
   ccBusy.value = which; ccMsg.value = '';
@@ -83,14 +67,13 @@ async function connectByCode(which, mode, view, files) {
     if (id === selfId.value) throw '这是本机的设备码';
     if (!loggedIn.value) { st.loginOpen = true; throw '请先登录（或用邀请码注册一个账号）'; }
     const d = await call({ type: 'device-peek', device: id });
-    const saved = st.t && st.t.book && st.t.book[id] && st.t.book[id].pass;
-    if (!d.mine) {
-      if (!d.guestOk) throw '对方的客户端版本太旧，不支持凭设备码访问，请让对方先升级';
-      if (!pass && !saved) throw '请输入对方的验证码或访问密码';
-      // 连过的设备记进“最近连接”，密码一并记住（下次点卡片直接连；隧道也用它）
-      await invoke('book_set', { id, patch: { name: d.name, platform: d.platform, last: Date.now(), ...(pass ? { pass } : {}) } });
-    }
-    await invoke('open_remote', { device: id, name: d.name, mode, view, files, pass: pass || null });
+    const saved = st.t && (st.t.passes || []).includes(id);
+    // 谁的设备都要验证码 / 固定密码：这次填了就先和对方核对（对了并且勾了“记住密码”才记在本机），没填就用记住的
+    if (!pass && !saved) throw '请输入对方的验证码或固定密码';
+    if (pass) await invoke('pass_check', { device: id, pass, remember: ccRemember.value });
+    // 别人的设备记进“最近连接”（下次点卡片直接连）
+    if (!d.mine) await invoke('book_set', { id, patch: { name: d.name, platform: d.platform, last: Date.now() } });
+    await invoke('open_remote', { device: id, name: d.name, mode, view, files, pass: pass || null, remember: ccRemember.value });
     ccPass.value = '';
   } catch (e) { ccMsg.value = String(e); }
   ccBusy.value = ''; refreshTunnels();
@@ -152,7 +135,7 @@ const openNet = (e) => { e.stopPropagation(); st.net.pinned = true; };
       <div class="st">
         <span class="dot" :class="view.dot"></span><span>{{ view.text }}</span><span class="sub">{{ view.sub }}</span>
         <div class="seg">
-          <n-tooltip v-for="b in [['all', '全部可控', '同账号的设备直接可连；其他人凭设备码加验证码 / 访问密码也可以连'], ['account', '仅同账号', '只有登录了同一个账号的设备能连这台电脑，凭设备码来的一律回绝'], ['off', '关闭', '这台电脑从服务器下线，任何人都连不进来；本机仍然可以去控制别的设备']]" :key="b[0]" placement="bottom">
+          <n-tooltip v-for="b in [['all', '全部可控', '谁凭设备码加验证码 / 固定密码都可以连（同账号的设备也要输）'], ['account', '仅同账号', '只有登录了同一个账号的人能连这台电脑（照样要输验证码 / 固定密码），别的账号一律回绝'], ['off', '关闭', '这台电脑从服务器下线，任何人都连不进来；本机仍然可以去控制别的设备']]" :key="b[0]" placement="bottom">
             <template #trigger><button :class="{ on: cm === b[0] }" @click="setControl(b[0])">{{ b[1] }}</button></template>
             {{ b[2] }}
           </n-tooltip>
@@ -160,20 +143,14 @@ const openNet = (e) => { e.stopPropagation(); st.net.pinned = true; };
       </div>
     </div>
 
-    <!-- 配对码：授权名单还空着时放在首页 -->
-    <n-alert v-if="pairShow" :type="pc ? 'success' : 'info'" :show-icon="false" style="margin-bottom:14px">
+    <!-- 没设固定密码：出门在外连不回来 -->
+    <n-alert v-if="noFixed" type="info" :show-icon="false" style="margin-bottom:14px">
       <div class="row" style="align-items:center;gap:14px">
         <div style="flex:1;min-width:0">
-          <template v-if="pc">
-            <b>配对码</b><span class="sel-text" style="margin-left:12px;font-size:24px;font-weight:700;letter-spacing:3px">{{ pc.code.slice(0, 3) }} {{ pc.code.slice(3) }}</span>
-            <div class="muted" style="margin-top:2px">把这 6 位数字告诉要连这台电脑的人；{{ pcTime(pc.exp) }} 前有效，只能用一次</div>
-          </template>
-          <template v-else>
-            <b>第一次连这台电脑需要配对码</b>
-            <div class="muted" style="margin-top:2px">为了安全，这台电脑只让配对过的设备控制。有人来连时配对码会自动出现在屏幕右下角，也可以现在就显示</div>
-          </template>
+          <b>建议给这台电脑设一个固定密码</b>
+          <div class="muted" style="margin-top:2px">谁来连都要输验证码或固定密码，同账号的设备也一样。验证码只显示在这台电脑的屏幕上，人不在跟前时只能靠固定密码连回来</div>
         </div>
-        <n-button :type="pc ? 'default' : 'primary'" :loading="pcBusy" @click="pairNew">{{ pc ? '换一个' : '显示配对码' }}</n-button>
+        <n-button type="primary" @click="showPage('settings')">去设置</n-button>
       </div>
     </n-alert>
 
@@ -182,10 +159,10 @@ const openNet = (e) => { e.stopPropagation(); st.net.pinned = true; };
       <h1 class="ct">远程控制另一台设备</h1>
       <div class="ccbox">
         <label class="fld big"><span>设备码</span><input :value="ccId" placeholder="000 000 000" inputmode="numeric" maxlength="13" spellcheck="false" autocomplete="off" @input="onId($event.target.value)" @keydown.enter="connectByCode('go', 'office', false, false)"></label>
-        <label class="fld"><span>验证码 / 访问密码</span><input v-model="ccPass" placeholder="同账号的设备不用填" autocomplete="off" spellcheck="false" @keydown.enter="connectByCode('go', 'office', false, false)"></label>
+        <label class="fld"><span>验证码 / 固定密码</span><input v-model="ccPass" type="password" placeholder="记住过的可以不填" autocomplete="off" spellcheck="false" @keydown.enter="connectByCode('go', 'office', false, false)"></label>
         <n-button type="primary" class="go" :loading="ccBusy === 'go'" :disabled="!!ccBusy" @click="connectByCode('go', 'office', false, false)">远程控制</n-button>
       </div>
-      <div class="ccsub">也可以
+      <div class="ccsub"><n-checkbox v-model:checked="ccRemember" size="small">记住密码</n-checkbox><span>·</span>也可以
         <n-button text :disabled="!!ccBusy" @click="connectByCode('view', 'office', true, false)">仅观看</n-button>
         <n-button text :disabled="!!ccBusy" @click="connectByCode('files', 'office', false, true)">传输文件</n-button>
         <span class="err grow" style="text-align:right;margin:0">{{ ccMsg }}</span>

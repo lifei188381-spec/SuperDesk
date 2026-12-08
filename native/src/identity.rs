@@ -160,41 +160,28 @@ pub fn answer_data<T: serde::Serialize>(sid: &str, local: &T) -> Value {
     }
 }
 
-/// 本机作被控端：收到控制端的 answer 时调。验它的身份签名，再按本机授权名单判定（authz.rs）。
-/// need：这次会话至少要的权限（authz::Scope::VIEW 等）。放行时给出这个控制端的权限范围，不放行时返回给对方看的原因
-/// ticket：这个访客的密码是和本机直接核对的（access::pake），要凭验过签名的公钥兑掉那张通行票
-pub fn check_answer(sid: &str, d: &Value, who: &str, guest: bool, ticket: bool, need: u8) -> Result<crate::authz::Scope, String> {
+/// 本机作被控端：收到控制端的 answer 时调。验它的身份签名，再凭这把公钥兑掉密码核对时拿到的通行票
+/// （access::pake）：所有连接——同账号、管理员也一样——都要先核对过验证码 / 固定密码，没有票的一律拒绝。
+/// need：这次会话至少要的权限（看画面、终端……），现在谁核对过密码都是全部权限，留着这个参数给以后
+pub fn check_answer(sid: &str, d: &Value, who: &str, need: u8) -> Result<crate::authz::Scope, String> {
+    let _ = need;
     if d["sdp"]["type"] != "answer" {
         return Err("连接描述不是应答，已拒绝".into());
     }
     let (pk, sig) = (d["auth"]["pub"].as_str().unwrap_or(""), d["auth"]["sig"].as_str().unwrap_or(""));
-    let key = if pk.is_empty() || sig.is_empty() {
-        None
-    } else {
-        let fps = dtls_fingerprints(d["sdp"]["sdp"].as_str().unwrap_or(""));
-        if fps.is_empty() || !verify(pk, sig, &format!("sd1-handshake-answer\n{sid}\n{}", fps.join("\n"))) {
-            log::warn!("控制端（{who}）的身份签名校验失败");
-            return Err("控制端身份签名校验失败，已拒绝连接".into());
-        }
-        Some(pk)
-    };
-    // 换钥匙（协议 3.7）：客户端的远控画面以前用网页那一侧的钥匙，现在改用程序自己的（和隧道、文件、终端同一把）。
-    // 它拿旧钥匙给新公钥签一句话附在 auth.also 里：旧的在名单里，就把那一行原样过到新钥匙名下，用户不用重新配对
-    let linked = key.and_then(|pk| {
-        let (op, os) = (d["auth"]["also"]["pub"].as_str()?, d["auth"]["also"]["sig"].as_str()?);
-        let fps = dtls_fingerprints(d["sdp"]["sdp"].as_str().unwrap_or(""));
-        (op != pk && verify(op, os, &format!("sd1-link\n{sid}\n{pk}\n{}", fps.join("\n")))).then_some(op)
-    });
-    if guest && ticket {
-        let Some(k) = key else {
-            return Err("凭验证码访问需要控制端出示身份，而本控制端出示不了。请升级后再试".into());
-        };
-        if !crate::access::take_ticket(sid, k) {
-            log::warn!("访客（{who}，指纹 {}）没有有效的通行票", fp_of(k));
-            return Err("验证码的核对已经过期，请重新连接".into());
-        }
+    if pk.is_empty() || sig.is_empty() {
+        return Err("这台设备要求控制端出示身份，而本控制端出示不了。请升级后再试".into());
     }
-    crate::authz::decide(crate::config::read().auth_mode == "locked", key, linked, who, guest, need)
+    let fps = dtls_fingerprints(d["sdp"]["sdp"].as_str().unwrap_or(""));
+    if fps.is_empty() || !verify(pk, sig, &format!("sd1-handshake-answer\n{sid}\n{}", fps.join("\n"))) {
+        log::warn!("控制端（{who}）的身份签名校验失败");
+        return Err("控制端身份签名校验失败，已拒绝连接".into());
+    }
+    if !crate::access::take_ticket(sid, pk) {
+        log::warn!("来访（{who}，指纹 {}）没有有效的通行票", fp_of(pk));
+        return Err("验证码 / 固定密码的核对已经过期，请重新连接".into());
+    }
+    Ok(crate::authz::Scope::ALL)
 }
 
 /// 本机作控制端、替自己的远控页面签 answer（clipnative.rs 的 /sign）：页面只给会话号和证书指纹，私钥不出本进程。

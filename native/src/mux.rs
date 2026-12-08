@@ -437,8 +437,6 @@ impl Mux {
 // ---------------- 通道适配 ----------------
 
 use bytes::BytesMut;
-use futures_util::{SinkExt, StreamExt};
-use tokio_tungstenite::tungstenite::Message;
 use webrtc::data_channel::{DataChannel, DataChannelEvent};
 
 /// 通道的收发任务。持有它期间通道有效；丢弃时两个任务立刻停止，底层连接随之关闭。
@@ -493,36 +491,3 @@ pub fn link_dc(dc: Arc<dyn DataChannel>) -> (mpsc::Sender<Frame>, mpsc::Receiver
     (out_tx, in_rx, open_rx, LinkGuard(vec![writer, reader]))
 }
 
-/// 把一条 WebSocket（经服务器中继）包成一对帧通道
-pub fn link_ws<S>(ws: tokio_tungstenite::WebSocketStream<S>) -> (mpsc::Sender<Frame>, mpsc::Receiver<Frame>, LinkGuard)
-where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
-{
-    let (out_tx, mut out_rx) = mpsc::channel::<Frame>(64);
-    let (in_tx, in_rx) = mpsc::channel::<Frame>(256);
-    let (mut sink, mut stream) = ws.split();
-    let writer = tokio::spawn(async move {
-        while let Some(f) = out_rx.recv().await {
-            if sink.send(Message::Binary(f.into())).await.is_err() {
-                break;
-            }
-        }
-        let _ = sink.close().await;
-    });
-    let w2 = writer.abort_handle();
-    let reader = tokio::spawn(async move {
-        while let Some(Ok(m)) = stream.next().await {
-            match m {
-                Message::Binary(d) => {
-                    if in_tx.send(d.to_vec()).await.is_err() {
-                        break;
-                    }
-                }
-                Message::Close(_) => break,
-                _ => {}
-            }
-        }
-        w2.abort();
-    });
-    (out_tx, in_rx, LinkGuard(vec![writer, reader]))
-}

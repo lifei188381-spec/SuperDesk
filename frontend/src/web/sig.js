@@ -127,16 +127,13 @@ export const devices = computed(() => st.devices.filter((d) => d && d.id).map((d
     remark: String(b.remark || ''), tag: String(b.tag || ''),
     title: String(b.remark || d.name || fmtCode(d.id)),
     last: Math.max(+b.last || 0, +st.recent[d.id] || 0),
-    saved: !!b.pass,                       // 客户端里记住了访问密码
     fav: favSet.value.has(d.id),
     self: d.id === SELF_ID,
   };
 }));
-// 客户端里记住的访问密码（设备簿跟着账号走）。只在打开远控时取用，不显示、不上报
-export const savedPass = (id) => { const b = st.book[id]; return (b && typeof b.pass === 'string' && b.pass) || ''; };
 
 // 收藏：整份存在账号数据的 favorites 里（[{id,name,platform}]，与客户端早期的收藏格式一致）。
-// 设备簿（book）这边只读不写：服务器只支持整份覆盖，而客户端本地另有一份并会整份回传，网页一写就可能互相冲掉备注和记住的密码。
+// 设备簿（book）这边只读不写：服务器只支持整份覆盖，而客户端本地另有一份并会整份回传，网页一写就可能互相冲掉备注和分组。
 export async function toggleFav(d) {
   const old = st.favs, on = !favSet.value.has(d.id);
   st.favs = on ? [{ id: d.id, name: d.name || '', platform: d.platform || '' }, ...old].slice(0, 200) : old.filter((f) => f.id !== d.id);

@@ -15,10 +15,6 @@ pub struct Config {
     /// 设备身份私钥（Ed25519 种子，base64url）。对应的公钥是这台设备在开放协议里的身份，见 identity.rs；只留在本机
     #[serde(default)]
     pub sk: String,
-    /// 授权模式：locked = 只认名单里的控制端（新装默认，见 authz.rs）；auto = 自动（同账号控制端第一次连上来自动记进授权名单）。
-    /// 空 = 还没定过：`load_at` 里新装的定成 locked，升级上来的老配置定成 auto（保持原来的行为），之后不再是空的
-    #[serde(default)]
-    pub auth_mode: String,
     /// 信令服务器，如 ws://your-server:8765
     #[serde(default)]
     pub server: String,
@@ -203,20 +199,6 @@ pub fn load_at(p: &std::path::Path) -> Result<Config> {
     if let Some(v) = arg("--server") {
         cfg.server = v;
     }
-    // 授权名单（authz.rs）：模式写进配置，名单在配置文件旁边的 auth.json。界面在 Windows 上经 --apply 提权来改
-    if let Some(v) = arg("--auth-mode").filter(|v| matches!(v.as_str(), "auto" | "locked")) {
-        cfg.auth_mode = v;
-    }
-    if let Some(v) = arg("--auth-allow") {
-        crate::authz::allow_at(p, &v);
-    }
-    // “公钥=view,control”：改名单里那个控制端的权限范围
-    if let Some(v) = arg("--auth-scope") {
-        crate::authz::set_scope_at(p, &v);
-    }
-    if let Some(v) = arg("--auth-remove") {
-        crate::authz::remove_at(p, &v);
-    }
     if let Some(v) = arg("--key") {
         cfg.key = v;
     }
@@ -268,14 +250,7 @@ pub fn load_at(p: &std::path::Path) -> Result<Config> {
         cfg.set_access_pass(&v);
     }
 
-    // 授权模式没定过：还没有设备码的是新装，默认锁定——服务器冒充不了控制端，新控制端凭配对码加入
-    // （设备前的人在“设置 → 已授权的控制端”里生成，没人在跟前的机器用 `--pair-code`，或者装的时候带 `--auth-mode auto`）；
-    // 已经有设备码的是升级上来的老设备，保持自动，免得升级后同账号的控制端突然连不上
     let fresh = cfg.id.len() != 9 || !cfg.id.bytes().all(|b| b.is_ascii_digit());
-    if cfg.auth_mode != "locked" && cfg.auth_mode != "auto" {
-        cfg.auth_mode = if fresh { "locked" } else { "auto" }.into();
-        log::info!("授权模式定为{}", if fresh { "锁定（新装默认）" } else { "自动（升级上来的设备保持原样）" });
-    }
     if fresh {
         cfg.id = new_id();
     }

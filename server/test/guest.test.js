@@ -67,7 +67,7 @@ test('密码不对、设备不认这种密码、设备公钥被换：都核对�
   const temp = device(P, { code: '424242', kinds: ['temp'] });
   await assert.rejects(P.guest(ID, '111111', CTL, temp), /不对/);
   await assert.rejects(P.guest(ID, 'not-digits', CTL, temp), /只认 6 位数字/);
-  await assert.rejects(P.guest(ID, '424242', CTL, device(P, { kinds: [] })), /不接受/);
+  await assert.rejects(P.guest(ID, '424242', CTL, device(P, { kinds: [] })), /没有可用的验证方式/);
   // 中间人把设备公钥换成自己的：确认码对不上
   const mitm = async (d) => { const r = await temp(d); return r.dev ? { ...r, dev: 'E'.repeat(43) } : r; };
   await assert.rejects(P.guest(ID, '424242', CTL, mitm), /不对/);
@@ -115,7 +115,7 @@ function sock(url) {
 }
 const login = async (s, username, password) => (await (await fetch(`${s.base}/api/login`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username, password }) })).json()).token;
 
-test('服务器：别的账号也能和设备核对密码，核对过的连接请求不带密码；老设备照旧', async () => {
+test('服务器：所有连接都要先和设备核对密码（同账号、管理员也一样），核对过的连接请求不带密码；老设备连不了', async () => {
   const s = await startServer();
   const P = load();
   const socks = [];
@@ -164,19 +164,28 @@ test('服务器：别的账号也能和设备核对密码，核对过的连接�
     assert.deepStrictEqual([sess.guest, sess.gp, sess.pass], [true, true, undefined]);
     await c.next((m) => m.type === 'session');
 
-    // 没有权限的账号不能借这条通道走配对（那是加授权名单用的）
+    // 短码配对已经停用：不是 guest 的配对消息一律不转交
     c.put({ type: 'pair', device: ID, data: { v: 1, step: 1, sid: 'p1', ctl: CTL, y: 'x' } });
-    assert.match((await c.next((m) => m.type === 'pair' && m.data.sid === 'p1')).data.err, /自己账号/);
+    assert.match((await c.next((m) => m.type === 'pair' && m.data.sid === 'p1')).data.err, /停用/);
 
-    // 老设备：核对消息不转交、给出 nogp；对它说“核对过了”不算数，仍然要密码
+    // 管理员（能管这台设备）也要核对：不带 gp 要密码；转给设备的核对消息带 acct，会话里没有 guest
+    admin.put({ type: 'connect', device: ID, opts: {} });
+    const need3 = await admin.next((m) => m.type === 'error');
+    assert.deepStrictEqual([need3.code, need3.gp], ['need-pass', true]);
+    const acct = [];
+    host.on('message', (b) => { const m = JSON.parse(b); if (m.type === 'pair') acct.push(m.acct); });
+    const askA = async (data) => { admin.put({ type: 'pair', device: ID, data }); return (await admin.next((m) => m.type === 'pair' && m.data.sid === data.sid)).data; };
+    assert.strictEqual(await P.guest(ID, '424242', CTL, askA), 'ok');
+    assert.ok(acct.length && acct.every((x) => x === true));
+    admin.put({ type: 'connect', device: ID, opts: {}, gp: true });
+    const sess3 = await host.next((m) => m.type === 'session');
+    assert.deepStrictEqual([sess3.guest, sess3.gp, sess3.pass], [undefined, true, undefined]);
+
+    // 老设备：核对消息不转交、给出 nogp；连接请求不管带什么都回绝（不再把密码经服务器带过去）
     c.put({ type: 'pair', device: '123123123', data: { v: 1, k: 'guest', step: 0, sid: 'o1' } });
     assert.strictEqual((await c.next((m) => m.type === 'pair' && m.data.sid === 'o1')).data.code, 'nogp');
-    c.put({ type: 'connect', device: '123123123', opts: {}, gp: true });
-    const need2 = await c.next((m) => m.type === 'error');
-    assert.deepStrictEqual([need2.code, need2.gp], ['need-pass', false]);
     c.put({ type: 'connect', device: '123123123', opts: {}, pass: '424242' });
-    const sess2 = await old.next((m) => m.type === 'session');
-    assert.deepStrictEqual([sess2.guest, sess2.gp, sess2.pass], [true, undefined, '424242']);
+    assert.match((await c.next((m) => m.type === 'error')).message, /版本太旧/);
   } finally {
     for (const w of socks) try { w.close(); } catch {}
     s.stop();

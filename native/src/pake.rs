@@ -12,7 +12,8 @@ use sha2::{Digest, Sha256, Sha512};
 
 const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::URL_SAFE_NO_PAD;
 
-/// 码只认数字：输入里的空格、短横线都去掉
+/// 码只认数字：输入里的空格、短横线都去掉（短码配对已经停用，留着给对照样例用）
+#[cfg(test)]
 pub fn norm_code(c: &str) -> String {
     c.chars().filter(|c| c.is_ascii_digit()).collect()
 }
@@ -46,6 +47,7 @@ pub struct Responded {
 
 /// 设备一侧：收到控制端的第 1 步（sid、ctl、y），算自己的点和确认码。对方的点不合法返回 None。
 /// `y` 是这一轮的随机标量（`scalar_from_wide` 生成）
+#[cfg(test)]
 pub fn respond(device: &str, code: &str, dev_pub: &str, sid: &str, ctl: &str, yc_b64: &str, y: &Scalar) -> Option<Responded> {
     respond_as("pair", &norm_code(code), device, dev_pub, sid, ctl, yc_b64, y)
 }

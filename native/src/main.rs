@@ -34,7 +34,6 @@ mod mux;
 mod ndec;
 mod netdiag;
 mod overlay;
-mod pair;
 mod pake;
 mod perm;
 mod scene;
@@ -193,20 +192,6 @@ fn main() -> anyhow::Result<()> {
         let (sk, sdp) = (identity::new_key(), std::fs::read_to_string(after(3)).unwrap_or_default());
         println!("{}", serde_json::json!({ "fp": identity::fingerprint(&sk), "register": identity::register_proof(&sk, &after(1)),
             "handshake": identity::handshake_proof(&sk, &after(2), &sdp), "fingerprints": identity::dtls_fingerprints(&sdp) }));
-        return Ok(());
-    }
-    // --pair-code [范围]：生成一个配对码并打印出来（10 分钟内有效、只能用一次）。给没人坐在跟前的机器用：
-    // 新装默认锁定，头一个控制端要凭它加进授权名单。范围同协议第 3.5 节，如 view,control；不写是全部
-    if has("--pair-code") {
-        let scope = args.iter().position(|a| a == "--pair-code").and_then(|i| args.get(i + 1)).filter(|v| !v.starts_with("--"));
-        let scope = scope.map(|v| authz::Scope::parse(v)).unwrap_or(authz::Scope::ALL);
-        match pair::new_code_at(&config::effective_path(), scope) {
-            Ok(v) => println!("配对码 {}（10 分钟内有效，只能用一次；权限 {}）", v["code"].as_str().unwrap_or_default(), v["scope"]),
-            Err(e) => {
-                eprintln!("{e}");
-                std::process::exit(1);
-            }
-        }
         return Ok(());
     }
     // 自检：--ident-verify 会话号 信令数据文件 —— 按开放协议验一份 offer / answer 的身份签名（只验签，不查授权名单、不碰配置）

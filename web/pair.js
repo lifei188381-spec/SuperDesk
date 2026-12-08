@@ -128,11 +128,11 @@
     var k = encode(mul(st.y, pt));
     if (isZero(k)) throw new Error(what + '应答格式不对');
     var c = await confirmKeys(st.label, st.sid, st.ctl, dev, st.yc, yd, k);
-    if (!eqBytes(c.dev, unb64(m.mac))) { var e = new Error(st.label === 'guest' ? '验证码或访问密码不对' : '配对码不对（或已过期、已用过）'); e.wrong = true; throw e; }
+    if (!eqBytes(c.dev, unb64(m.mac))) { var e = new Error(st.label === 'guest' ? '验证码或固定密码不对' : '配对码不对（或已过期、已用过）'); e.wrong = true; throw e; }
     return { msg: { v: 1, step: 3, sid: st.sid, mac: b64(c.ctl) }, dev: dev };
   }
   var hex = function (u8) { var s = ''; for (var i = 0; i < u8.length; i++) s += (u8[i] < 16 ? '0' : '') + u8[i].toString(16); return s; };
-  // 凭验证码 / 访问密码来访（协议第 3.6 节）：和设备直接核对密码，密码不经过服务器。
+  // 验证码 / 固定密码（协议第 3.6 节，谁连都要过这一关）：和设备直接核对密码，密码不经过服务器。
   // ask(data) 把一条消息经服务器转给设备并等它的应答。核对通过返回 'ok'（设备给本控制端的公钥记了一张通行票，
   // 随后的会话凭 answer 上的身份签名兑掉）；设备太旧不支持返回 'nogp'；密码不对或设备不接受时抛错
   async function guest(device, pass, ctl, ask) {
@@ -147,7 +147,7 @@
     if (kinds.indexOf('temp') >= 0 && /^\d{6}$/.test(digits)) tries.push(['temp', 't:' + digits]);
     // 设备不存固定密码的明文，只存带盐的哈希：拿哈希当口令，这边凭设备给的盐算出同一个
     if (kinds.indexOf('fixed') >= 0) tries.push(['fixed', 'f:' + hex(await digest('SHA-256', te('superdesk-access|' + String(hello.salt || '') + '|' + pass)))]);
-    if (!tries.length) throw new Error(kinds.indexOf('temp') >= 0 ? '对方只认 6 位数字的验证码' : '对方不接受凭设备码访问');
+    if (!tries.length) { var en = new Error(kinds.indexOf('temp') >= 0 ? '对方只认 6 位数字的验证码' : '对方没有可用的验证方式'); en.wrong = kinds.indexOf('temp') >= 0; throw en; }
     var last = null;
     for (var i = 0; i < tries.length; i++) {
       var b = await beginAs('guest', tries[i][1], device, ctl);
