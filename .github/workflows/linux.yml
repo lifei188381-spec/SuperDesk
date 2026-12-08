@@ -40,7 +40,8 @@ jobs:
         run: cargo build --release --no-default-features --target ${{ matrix.target }}
       - name: 单元测试（协议相关的几个模块）
         working-directory: native
-        run: cargo test --release --no-default-features --target ${{ matrix.target }} -- pake:: identity:: access:: service::linux:: webui::
+        # 整句加引号：过滤词里的“:: ”在 YAML 里会被当成键值分隔
+        run: "cargo test --release --no-default-features --target ${{ matrix.target }} -- pake:: identity:: access:: service::linux:: webui::"
       - name: 冒烟：起一个样板服务端，让这份被控端连上去，跑设备一致性测试
         run: |
           set -e
