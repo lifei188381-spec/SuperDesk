@@ -181,9 +181,54 @@ impl Drop for RetainedBuffer {
     }
 }
 
+/// 各环节的计数和耗时（给 detail() 出排障信息用）：帧率上不去时要分得清是系统没给画面、被限帧率扣了、
+/// 编码器压着帧，还是编码本身慢。每次 detail() 读完清零
+#[derive(Default)]
+struct Stats {
+    /// 采集回调给了像素的次数 / 没带像素的次数（画面没变时系统也可能回调）
+    cap: AtomicU32,
+    cap_empty: AtomicU32,
+    /// 新画面被扣下没立刻编：编码器里已经压满了 / 限帧率还没到点
+    held_busy: AtomicU32,
+    held_gap: AtomicU32,
+    /// 送进编码器的帧数：新画面 / 拿旧画面重编（静止重发、补清晰）
+    sub_fresh: AtomicU32,
+    sub_again: AtomicU32,
+    /// 耗时合计（微秒）：转 4:4:4、提交给编码器的那一下调用、从提交到编完
+    conv_us: AtomicU64,
+    conv_n: AtomicU32,
+    submit_us: AtomicU64,
+    enc_us: AtomicU64,
+    enc_n: AtomicU32,
+    enc_max_us: AtomicU64,
+    /// 已提交、还没编完的帧各自的提交时刻（低延迟编码按提交顺序出帧）
+    pending: Mutex<VecDeque<Instant>>,
+    since: Mutex<Option<Instant>>,
+}
+
+impl Stats {
+    fn take(&self) -> String {
+        let g = |a: &AtomicU32| a.swap(0, Ordering::Relaxed);
+        let u = |a: &AtomicU64| a.swap(0, Ordering::Relaxed);
+        let secs = self.since.lock().unwrap().replace(Instant::now()).map_or(0.0, |t| t.elapsed().as_secs_f64());
+        let (cap, empty, busy, gap, fresh, again) = (g(&self.cap), g(&self.cap_empty), g(&self.held_busy), g(&self.held_gap), g(&self.sub_fresh), g(&self.sub_again));
+        let (conv, conv_n, submit, enc, enc_n, enc_max) = (u(&self.conv_us), g(&self.conv_n), u(&self.submit_us), u(&self.enc_us), g(&self.enc_n), u(&self.enc_max_us));
+        if secs < 0.2 {
+            return String::new();
+        }
+        let ps = |n: u32| n as f64 / secs;
+        let avg = |us: u64, n: u32| if n > 0 { us as f64 / n as f64 / 1000.0 } else { 0.0 };
+        format!(
+            "采集给画面 {:.0} 次/秒（空回调 {:.0}）｜送编：新画面 {:.0}、重编 {:.0} 帧/秒｜扣下：编码器忙 {:.0}、限帧率 {:.0} 次/秒｜转色{:.1} 提交{:.1} 编码{:.1}（最长{:.1}）毫秒",
+            ps(cap), ps(empty), ps(fresh), ps(again), ps(busy), ps(gap), avg(conv, conv_n), avg(submit, fresh + again), avg(enc, enc_n), enc_max as f64 / 1000.0
+        )
+    }
+}
+
 /// 编码输出队列：VideoToolbox 回调线程写入，流水线读取
 #[derive(Default)]
 struct Output {
+    stats: Arc<Stats>,
     queue: Mutex<VecDeque<Encoded>>,
     cv: Condvar,
     /// 送进编码器、还没编完的帧数（见 `MAX_INFLIGHT`）
@@ -219,6 +264,8 @@ struct Encoder {
     /// 真彩：采到的 BGRA 先转成 8 位 4:4:4 再编（见文件头）；转换出过错（只报一次）
     to444: Option<To444>,
     to444_err: AtomicBool,
+    /// 和 Output 里的是同一份
+    stats: Arc<Stats>,
 }
 
 /// 编码器里最多同时压着几帧。编码器跟不上（120 帧、4K、或者别的程序也在用硬件编码器）时，
@@ -234,7 +281,11 @@ impl Encoder {
         let Some(c) = &self.to444 else {
             return self.encode(buffer, true);
         };
-        match c.convert(buffer) {
+        let t0 = Instant::now();
+        let r = c.convert(buffer);
+        self.stats.conv_us.fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
+        self.stats.conv_n.fetch_add(1, Ordering::Relaxed);
+        match r {
             Ok(d) => {
                 self.encode(d, true);
                 unsafe { CFRelease(d as CFTypeRef) };
@@ -263,6 +314,7 @@ impl Encoder {
             let gap = self.min_gap_us.load(Ordering::Relaxed);
             let mut lf = self.last_fresh.lock().unwrap();
             if busy || (gap > 0 && (lf.elapsed().as_micros() as u64) < gap) {
+                if busy { &self.stats.held_busy } else { &self.stats.held_gap }.fetch_add(1, Ordering::Relaxed);
                 unsafe { CFRetain(buffer as CFTypeRef) };
                 *self.last_buffer.lock().unwrap() = Some(RetainedBuffer(buffer));
                 self.held.store(true, Ordering::Relaxed);
@@ -281,6 +333,9 @@ impl Encoder {
             None
         };
         self.inflight.fetch_add(1, Ordering::Relaxed);
+        if keep { &self.stats.sub_fresh } else { &self.stats.sub_again }.fetch_add(1, Ordering::Relaxed);
+        let t_submit = Instant::now();
+        self.stats.pending.lock().unwrap().push_back(t_submit);
         let status = unsafe {
             VTCompressionSessionEncodeFrame(
                 self.session,
@@ -292,9 +347,12 @@ impl Encoder {
                 std::ptr::null_mut(),
             )
         };
+        self.stats.submit_us.fetch_add(t_submit.elapsed().as_micros() as u64, Ordering::Relaxed);
         if status != 0 {
             log::warn!("VideoToolbox 编码失败：{status}");
             dec_inflight(&self.inflight);
+            // 没进编码器，不会有回调：把刚记的提交时刻拿掉
+            self.stats.pending.lock().unwrap().pop_back();
         }
         *self.last_encode.lock().unwrap() = Instant::now();
         if keep {
@@ -343,6 +401,12 @@ extern "C" fn on_encoded(refcon: *mut c_void, _src: *mut c_void, status: OSStatu
     let out = unsafe { &*(refcon as *const Output) };
     // 编完一帧（成功、出错、被编码器丢掉都算）：腾出一个位置，叫醒 next() 把扣着的新画面送进来
     dec_inflight(&out.inflight);
+    if let Some(t) = out.stats.pending.lock().unwrap().pop_front() {
+        let us = t.elapsed().as_micros() as u64;
+        out.stats.enc_us.fetch_add(us, Ordering::Relaxed);
+        out.stats.enc_n.fetch_add(1, Ordering::Relaxed);
+        out.stats.enc_max_us.fetch_max(us, Ordering::Relaxed);
+    }
     if status != 0 || sbuf.is_null() {
         out.cv.notify_all();
         return;
@@ -426,7 +490,10 @@ impl SCStreamOutputTrait for Handler {
         }
         // 画面没变化时 ScreenCaptureKit 也可能回调，但不带像素缓冲区
         if let Some(pb) = sample.pixel_buffer() {
+            self.enc.stats.cap.fetch_add(1, Ordering::Relaxed);
             self.enc.encode_new(pb.as_ptr());
+        } else {
+            self.enc.stats.cap_empty.fetch_add(1, Ordering::Relaxed);
         }
     }
 }
@@ -501,6 +568,7 @@ impl VtPipeline {
             inflight: unsafe { (*out).inflight.clone() },
             to444,
             to444_err: AtomicBool::new(false),
+            stats: unsafe { (*out).stats.clone() },
         });
 
         let synth_stop = Arc::new(AtomicBool::new(false));
@@ -889,6 +957,9 @@ impl Pipeline for VtPipeline {
     }
     fn hardware(&self) -> bool {
         true
+    }
+    fn detail(&mut self) -> String {
+        self.enc.stats.take()
     }
     fn throttles_itself(&self) -> bool {
         true

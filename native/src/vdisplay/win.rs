@@ -418,6 +418,17 @@ pub fn wake_display() {
     }
 }
 
+/// 会话期间不让显示器休眠：重置系统的“关闭显示器”计时（不带“持续”标志，只是当作刚有人用过）。
+/// 锁屏界面一分钟没人碰系统就关显示器，关着的屏采出来是全黑的
+pub fn display_busy() {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn SetThreadExecutionState(flags: u32) -> u32;
+    }
+    // ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED
+    unsafe { SetThreadExecutionState(0x1 | 0x2) };
+}
+
 /// 虚拟屏是不是已经接在桌面上
 pub fn active() -> bool {
     vdd_display().is_some()

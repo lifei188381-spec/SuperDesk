@@ -585,6 +585,28 @@ fn session_begin() {
     if st.sessions == 1 && !backend::virt_active() {
         st.guard = Some(backend::guard_snapshot());
     }
+    // 显示器可能在休眠（锁屏界面一分钟没人碰就关屏；虚拟屏留着没拆时下面那步不会去唤醒）：关着的屏采出来全黑，
+    // 对方要等到自己碰一下鼠标才有画面（实测 winserver 连上后黑了 38 秒）。会话一来先唤醒，会话期间每 20 秒续一次不让它再睡
+    #[cfg(all(windows, not(feature = "win7")))]
+    {
+        static RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        use std::sync::atomic::Ordering::SeqCst;
+        if st.sessions == 1 && !RUNNING.swap(true, SeqCst) {
+            std::thread::spawn(|| {
+                // 锁屏界面在另一个桌面上：先挂到当前接收输入的桌面，模拟的鼠标才送得到
+                crate::winutil::attach_input_desktop();
+                win::wake_display();
+                loop {
+                    win::display_busy();
+                    std::thread::sleep(std::time::Duration::from_secs(20));
+                    if STATE.lock().unwrap().sessions == 0 {
+                        break;
+                    }
+                }
+                RUNNING.store(false, SeqCst);
+            });
+        }
+    }
     if st.sessions == 1 && !backend::virt_active() && !backend::has_physical_wake() && backend::supported().is_ok() && backend::installed() {
         match backend::virt_set(Target { w: 1920, h: 1080, hidpi: false, scale: 0 }) {
             Ok(()) => {

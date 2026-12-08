@@ -244,6 +244,8 @@ pub struct RateCtl {
     clean: u32,
     /// 连续几份报告的丢包比随机丢包多出一截（拥塞造成的丢包是持续的，随机波动不会接连出现）
     over: u32,
+    /// 连续几份报告的往返时间明显变长（见 on_report 里的 queued）
+    q_run: u32,
     /// 最近几份报告的丢包率：取其中最小的当作“线路本身的随机丢包”
     recent: VecDeque<f64>,
     /// 平滑后的丢包率（给前向纠错和帧率用）
@@ -264,7 +266,7 @@ const NC_REPORTS: u32 = 30;
 
 impl RateCtl {
     pub fn new(start: f64) -> Self {
-        Self { cur: start, ceiling: f64::MAX, min_rtt: f64::MAX, clean: 0, over: 0, recent: VecDeque::new(), loss_avg: 0.0, probe: None, nc: 0, nc_level: 0.0, sent: 0.0, need: 0.0 }
+        Self { cur: start, ceiling: f64::MAX, min_rtt: f64::MAX, clean: 0, over: 0, q_run: 0, recent: VecDeque::new(), loss_avg: 0.0, probe: None, nc: 0, nc_level: 0.0, sent: 0.0, need: 0.0 }
     }
 
     /// 告诉它最近实际发了多少（kbps，取最近几秒的峰值）。目标码率只是上限，画面不怎么动时编码器用不到：
@@ -321,7 +323,15 @@ impl RateCtl {
             self.min_rtt = self.min_rtt.min(rtt);
         }
         // 排队了：往返时间比最低时多出 100 毫秒以上、且超过一倍半，说明线路上积了包
-        let queued = rtt > 0.0 && self.min_rtt < f64::MAX && rtt - self.min_rtt > 0.1 && rtt > self.min_rtt * 1.5;
+        // 两种情况不算：
+        // - 我们几乎没在发（画面静止，每秒不到 1M）：这点流量积不出 100 毫秒的队，往返变长是线路自己的事（无线网抖一下）；
+        // - 只有一份报告这样：无线网偶尔一个包晚到很常见，真排队是持续的。
+        // 实测小米平板连局域网里的电脑：画面静止时往返从 30 毫秒跳了一下到 127 毫秒，目标码率从 12M 被砍到 1.8M，
+        // 而且记成了“线路上限”，之后再也回不去，帧率上限一直压在 12 帧
+        let slow = rtt > 0.0 && self.min_rtt < f64::MAX && rtt - self.min_rtt > 0.1 && rtt > self.min_rtt * 1.5;
+        let idle = self.sent > 0.0 && self.sent < 1000.0;
+        self.q_run = if slow && !idle { self.q_run + 1 } else { 0 };
+        let queued = self.q_run >= 2;
         let excess = loss - base;
         let mean = self.recent.iter().sum::<f64>() / self.recent.len() as f64;
         // 丢包与码率无关（运营商对 UDP 一阵一阵地丢、无线干扰）：降码率换不来丢包减少，只会让画面糊。
@@ -597,8 +607,27 @@ mod tests {
         let mut rc = RateCtl::new(5000.0);
         // 第一份是快车道（往返 30 毫秒、不丢包），码率会先往上跳；排队之后要比那时低
         let before = rc.on_report(0.0, 0.03, 300.0, 10_000.0);
+        // 只有一份报告往返变长：先不动
+        let one = rc.on_report(0.0, 0.25, 300.0, 10_000.0);
+        assert!(one >= before);
         let r = rc.on_report(0.0, 0.25, 300.0, 10_000.0);
         assert!(r < before);
+    }
+
+    #[test]
+    fn idle_rtt_spike_does_not_cut() {
+        // 局域网、画面静止（每秒只发几 k）：往返时间跳几下不该动目标码率，更不该记成线路上限
+        let mut rc = RateCtl::new(2500.0);
+        rc.set_sent(10.0);
+        for _ in 0..10 {
+            rc.on_report(0.0, 0.03, 300.0, 50_000.0);
+        }
+        let before = rc.cur;
+        for _ in 0..3 {
+            rc.on_report(0.0, 0.2, 300.0, 50_000.0);
+        }
+        assert!(rc.cur >= before, "静止时往返抖动把码率从 {before} 砍到了 {}", rc.cur);
+        assert!(rc.ceiling >= f64::MAX);
     }
 
     #[test]
