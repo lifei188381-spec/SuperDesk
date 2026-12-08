@@ -11,7 +11,6 @@ import PassDialog from './components/PassDialog.vue';
 import HomePage from './pages/HomePage.vue';
 import DevicesPage from './pages/DevicesPage.vue';
 import SettingsPage from './pages/SettingsPage.vue';
-import AdminPage from './pages/AdminPage.vue';
 import RdpPage from './pages/RdpPage.vue';
 import NetPage from './pages/NetPage.vue';
 import CenterPage from './pages/CenterPage.vue';
@@ -26,7 +25,7 @@ const updText = computed(() => {
 
 onMounted(() => {
   startPolling();
-  // 启动页可由 --page 指定（home / devices / settings / admin）；home~ 表示顺便钉住网络详情（截图自检用）
+  // 启动页可由 --page 指定（home / devices / settings 等）；home~ 表示顺便钉住网络详情（截图自检用）
   const p = location.hash.slice(1).replace('~', '');
   showPage(PAGES[p] ? p : 'home');
   if (location.hash === '#home~') st.net.pinned = true;
@@ -52,7 +51,6 @@ onMounted(() => {
           <net-page v-else-if="st.page === 'net'" />
           <center-page v-else-if="st.page === 'center'" />
           <settings-page v-else-if="st.page === 'settings'" />
-          <admin-page v-else-if="st.page === 'admin'" />
           <rdp-page v-else-if="st.page === 'rdp'" />
         </main>
       </n-scrollbar>

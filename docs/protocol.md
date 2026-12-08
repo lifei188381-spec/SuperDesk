@@ -262,7 +262,7 @@ auth = { v: 1, pub: <新公钥>, sig: <新钥匙对 "sd1-handshake-answer\n<sid>
 - **放不放行还是设备说了算**：照旧要先按 3.6 和设备核对验证码 / 固定密码，会话在设备那边算访客（`guest: true`）：“仅同账号”档位直接回绝，端口隧道过设备自己的开关和同意设置。
 - **限流**（按来源地址）：同时最多 8 条免登录连接；每分钟最多发起 20 次连接；密码核对 10 分钟 20 轮，另有每台设备每分钟 10 轮。猜密码有设备本机的“10 分钟错 5 次锁 10 分钟”兜底。
 - **打不通怎么办**：服务方不给免登录的发中继。两端打洞不通时，用自己配的中继（5.2），或者登录后用这家的。
-- **被控端接入密钥**：设备注册要这家的接入密钥。服务方可以把它写进声明（配置 `open.publishKey`，声明里 `rendezvous.hostKey`），别人的客户端填了地址就能取到；不想让陌生设备挂靠的不公布即可。
+- **被控端接入密钥**：默认不要（配置 `open.host`，声明里 `rendezvous.openHost: true`），设备只填服务器地址就能挂上来；没带密钥的按来源地址限数量（`open.hostPerIp`，同时在线和当天新登记各 30 台）。把 `open.host` 设成 `false` 就只认带对密钥的：这时可以把密钥写进声明（`open.publishKey` → `rendezvous.hostKey`）让别人的客户端填了地址就能取到，也可以不公布、只给自己人。密钥只管“谁能挂设备”，不是访问设备的凭据。
 
 参考实现：服务器 `server/index.js`（`anon`），原生客户端 `native/src/tunnel_client.rs`（`signaling_loop`、`can_connect`），远控页面 `web/app.js`（`ANON`）。测试 `server/test/anon.test.js`。
 
@@ -334,7 +334,7 @@ GET https://<域名>/.well-known/superdesk
 ```
 
 - `identity.proto`：设备身份和握手签名用的版本（第 2、3 节的 `sd1-…` 前缀）。
-- `rendezvous.guest`：是否开放免登录入口（4.1）。`rendezvous.hostKey`（可选）：被控端接入密钥，服务方愿意让别人的设备挂靠时才公布。
+- `rendezvous.guest`：是否开放免登录入口（4.1）。`rendezvous.openHost`：设备不带接入密钥也能注册。`rendezvous.hostKey`（可选）：被控端接入密钥，要密钥又愿意让别人的设备挂靠时才公布。
 - `turn`：没有中继时为 `null`。`format: "turn-rest"` 指第 5.1 节的凭证格式和应答。
 - 可选字段 `terms`（服务条款地址）留给提供商自己填。
 

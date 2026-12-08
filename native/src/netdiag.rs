@@ -166,7 +166,7 @@ pub fn run_with(server: &str, ice: &[String], quick: bool) -> Value {
     let host = hostport.rsplit_once(':').map(|x| x.0).unwrap_or(&hostport).to_string();
 
     if server.is_empty() {
-        return json!({ "steps": [step("server", "服务器", "fail", "还没有设置服务器地址".into())], "advice": ["在“设置”里填好服务器地址和接入密钥"],
+        return json!({ "steps": [step("server", "服务器", "fail", "还没有设置服务器地址".into())], "advice": ["在“设置”里填好服务器地址"],
             "p2p": { "level": "none", "text": "无法检测" }, "grade": { "level": "-", "title": "无法评估", "text": "" }, "metrics": {} });
     }
 

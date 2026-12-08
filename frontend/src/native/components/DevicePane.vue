@@ -19,6 +19,7 @@ export async function warmWalls() {
 // 设备卡片：对方的桌面壁纸做底，名称和状态浮在左上角，中间下方是“进入桌面”，鼠标移上去其余功能从它身上散开
 import { ref, reactive, computed, watch, onMounted, onBeforeUnmount, nextTick } from 'vue';
 import { NButton } from 'naive-ui';
+import OsIcon from './OsIcon.vue';
 import { st, loggedIn, selfId, invoke, call, refreshTunnels } from '../store';
 import { openDlg, openRemote, openFiles, askPass } from '../devices';
 import { toast } from '@/common/theme';
@@ -229,12 +230,13 @@ watch(() => [d.value.wp, wallCache.get(d.value.id)], () => loadBg());
 
 <template>
   <div>
-    <div ref="pv" class="pv" :class="{ dis: !can, fanopen: fan }" :style="{ '--k': pk }">
+    <div ref="pv" class="pv" :class="{ dis: !can && !isSelf, fanopen: fan }" :style="{ '--k': pk }">
       <img v-if="img && !watching" :src="img">
       <div class="shade"></div>
       <div v-show="!watching" class="ptop">
         <div class="grow" style="min-width:0">
           <div class="pname">
+            <OsIcon :platform="d.platform" style="margin-right:7px" />
             <input ref="nameIn" v-model="name" class="tin" maxlength="40" title="点这里改备注名" :placeholder="d.name" :style="{ width: nameW }" @focus="editing = true" @change="saveName" @blur="editing = false" @keydown="nameKey">
             <span class="tipi" tabindex="0" aria-label="设备信息">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 7.5v.01"/></svg>
@@ -242,7 +244,7 @@ watch(() => [d.value.wp, wallCache.get(d.value.id)], () => loadBg());
                 <div v-for="r in tipRows" :key="r[0]" class="pr"><span>{{ r[0] }}</span><span>{{ r[1] }}</span></div>
               </div>
             </span>
-            <span class="pill" :class="{ ok: d.online }">{{ isSelf ? '本机' : d.online ? '在线' : '离线' }}</span>
+            <span class="pill" :class="{ ok: d.online && !d.unk }">{{ isSelf ? '本机' : d.unk ? '状态未知' : d.online ? '在线' : '离线' }}</span>
           </div>
           <div class="info">{{ info }}</div>
         </div>
@@ -319,7 +321,7 @@ watch(() => [d.value.wp, wallCache.get(d.value.id)], () => loadBg());
 .pv img{object-fit:cover;transition:filter .3s,transform .3s}
 .pv :deep(iframe){z-index:4;background:#000}
 .shade{position:absolute;inset:0;background:linear-gradient(180deg,rgba(0,0,0,.42) 0%,rgba(0,0,0,0) 26%,rgba(0,0,0,0) 55%,rgba(0,0,0,.38) 100%);pointer-events:none}
-/* 鼠标移到“进入桌面”上：底图虚化压暗，把散开的按钮衬出来；离线的设备一直是虚化的 */
+/* 鼠标移到“进入桌面”上：底图虚化压暗，把散开的按钮衬出来；离线的设备一直是虚化的（本机不虚化） */
 .pv.fanopen img{filter:blur(9px) brightness(.82);transform:scale(1.06)}
 .pv.dis img{filter:blur(9px) grayscale(.5) brightness(.75);transform:scale(1.06)}
 .ptop{position:absolute;left:16px;right:14px;top:12px;z-index:5;display:flex;gap:10px;align-items:flex-start}

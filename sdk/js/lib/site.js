@@ -9,7 +9,7 @@ function parseAddress(s) {
 
 /**
  * 读一家的声明。addr 可以是完整地址（http(s)://…），也可以只有主机名（先试 https 再试 http）。
- * @returns {Promise<{base: string, ws: string, guest: boolean, hostKey: string, raw: object}>}
+ * @returns {Promise<{base: string, ws: string, guest: boolean, openHost: boolean, hostKey: string, raw: object}>}
  */
 async function declaration(addr, { timeout = 8000 } = {}) {
   const a = String(addr || '').trim().replace(/\/+$/, '');
@@ -22,7 +22,7 @@ async function declaration(addr, { timeout = 8000 } = {}) {
       const raw = await res.json();
       if (!raw || raw.v === undefined || !raw.identity || raw.identity.proto !== 'sd1') throw new Error('不是 sd1 的声明');
       const r = raw.rendezvous || {};
-      return { base, ws: r.ws || base.replace(/^http/, 'ws') + '/ws', guest: r.guest === true, hostKey: r.hostKey || '', raw };
+      return { base, ws: r.ws || base.replace(/^http/, 'ws') + '/ws', guest: r.guest === true, openHost: r.openHost === true, hostKey: r.hostKey || '', raw };
     } catch (e) { last = e; }
   }
   throw new Error('读不到这家的声明：' + last.message);

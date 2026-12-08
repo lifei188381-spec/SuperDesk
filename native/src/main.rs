@@ -141,9 +141,9 @@ fn run_agent() -> anyhow::Result<()> {
     webui::spawn(&cfg);
     // 守住本机显示设置：没有远程会话时被别的程序改了，记下来让本机的人决定恢复还是保留
     vdisplay::spawn_guard_watch();
-    if cfg.server.is_empty() || cfg.key.is_empty() {
-        status::set("offline", "还没有设置服务器地址和接入密钥", 0);
-        anyhow::bail!("还没配置服务器：用 --server ws://地址:8765 --key 接入密钥 启动一次即可保存");
+    if cfg.server.is_empty() {
+        status::set("offline", "还没有设置服务器地址", 0);
+        anyhow::bail!("还没配置服务器：用 --server ws://地址:8765 启动一次即可保存（服务器要接入密钥的话再加 --key 接入密钥）");
     }
     // Windows 上升级由系统服务负责（它才有权限改写安装目录），这里只管 macOS
     #[cfg(target_os = "macos")]
@@ -549,8 +549,8 @@ fn linux_card() {
     let cfg = config::read();
     let st = status::read();
     println!("SuperDesk {}（Linux 服务器版：远程终端、文件传输、端口隧道、组网；没有画面）", update::VERSION);
-    if cfg.server.is_empty() || cfg.key.is_empty() {
-        println!("\n还没有配置。安装成服务并启动：\n  sudo superdesk --install --server ws://服务器地址:8765 --key 接入密钥 [--name 名称] [--access-pass 固定密码]");
+    if cfg.server.is_empty() {
+        println!("\n还没有配置。安装成服务并启动：\n  sudo superdesk --install --server ws://服务器地址:8765 [--key 接入密钥] [--name 名称] [--access-pass 固定密码]");
     } else {
         let state = match st["state"].as_str().unwrap_or_default() {
             "online" | "busy" => "已连上服务器",

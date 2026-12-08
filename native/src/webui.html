@@ -62,7 +62,7 @@ table { border-collapse: collapse; width: 100%; } td, th { text-align: left; pad
       <h2>连接</h2>
       <div class="row"><label class="k" for="fName">名称</label><div class="v"><input type="text" id="fName" maxlength="40"></div></div>
       <div class="row"><label class="k" for="fServer">服务器</label><div class="v"><input type="text" id="fServer" placeholder="ws://example.com:8765"></div></div>
-      <div class="row"><label class="k" for="fKey">接入密钥</label><div class="v"><input type="password" id="fKey" autocomplete="off"><div class="hint" id="fKeyHint"></div></div></div>
+      <div class="row"><label class="k" for="fKey">接入密钥<br><small>一般不用填</small></label><div class="v"><input type="password" id="fKey" autocomplete="off"><div class="hint" id="fKeyHint"></div></div></div>
     </div>
 
     <div class="card">
@@ -91,7 +91,7 @@ table { border-collapse: collapse; width: 100%; } td, th { text-align: left; pad
     <div class="card">
       <h2>高级</h2>
       <div class="row"><label class="k" for="fIce">打洞 / 中继</label><div class="v"><textarea id="fIce" placeholder="stun:主机:3478；或 turn:主机:3478 用户名 口令。多条用分号隔开"></textarea></div></div>
-      <div class="row"><label class="k" for="fExtra">另外挂靠</label><div class="v"><textarea id="fExtra" placeholder="ws://另一家:8765 接入密钥。多条用分号隔开"></textarea></div></div>
+      <div class="row"><label class="k" for="fExtra">另外挂靠</label><div class="v"><textarea id="fExtra" placeholder="ws://另一家:8765（那一家要接入密钥的话，空一格写在后面）。多条用分号隔开"></textarea></div></div>
       <div class="row"><label class="k" for="fWebui">管理页</label><div class="v">
         <select id="fWebui"><option value="local">只有本机能打开</option><option value="lan">内网的机器也能打开（要管理密码）</option></select></div></div>
       <div class="row"><label class="k" for="fAdmin">管理密码</label><div class="v"><input type="password" id="fAdmin" autocomplete="new-password"><div class="hint" id="fAdminHint"></div></div></div>
@@ -201,7 +201,7 @@ table { border-collapse: collapse; width: 100%; } td, th { text-align: left; pad
     }
     if (!form) return;
     $('fName').value = s.name || ''; $('fServer').value = s.server || ''; $('fKey').value = '';
-    text('fKeyHint', s.hasKey ? '已设置。留空表示不改' : '还没有设置');
+    text('fKeyHint', s.hasKey ? '已设置。留空表示不改' : '没有设置。服务器要求接入密钥时才需要填');
     $('fMode').value = m; $('fPass').value = '';
     text('fPassHint', s.access.fixed ? '已设置。留空表示不改' : '还没有设置（至少 6 位）');
     $('fTerm').checked = !!s.term; $('fTunnel').checked = !!s.tunnel; $('fBridge').checked = !!s.bridge;

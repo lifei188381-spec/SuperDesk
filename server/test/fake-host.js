@@ -7,7 +7,7 @@
 // 收到的每条消息打成一行 JSON。
 //
 // 用法：
-//   node server/test/fake-host.js --server http://127.0.0.1:18765 --key <接入密钥> [--id 123456789] [--secret …]
+//   node server/test/fake-host.js --server http://127.0.0.1:18765 [--key <接入密钥>] [--id 123456789] [--secret …]
 //        [--code 424242]（验证码，不给随机）  [--pass <固定密码>]  [--acct-only]（仅同账号）
 //        [--old]（装成不认识新消息的旧版本：不报 caps）  [--incident]（多发一次事故）  [--exit-after 毫秒]
 // 接入密钥：SUPERDESK_DATA_DIR=<数据目录> node server/index.js --show-host-key
@@ -24,10 +24,7 @@ const key = arg('key', process.env.SUPERDESK_HOST_KEY || '');
 const old = has('old');
 const exitAfter = Number(arg('exit-after', 0));
 const say = (o) => process.stdout.write(JSON.stringify(o) + '\n');
-if (!key) {
-  process.stderr.write('要给接入密钥：--key <密钥>（SUPERDESK_DATA_DIR=<数据目录> node server/index.js --show-host-key）\n');
-  process.exit(2);
-}
+// 接入密钥可以不给：服务器默认不要（config.open.host）
 
 // 内存里的“最近日志”：拉日志时从这里取
 const ring = [];

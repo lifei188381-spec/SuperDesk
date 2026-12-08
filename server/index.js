@@ -43,8 +43,11 @@ const defaults = {
   turn: { enabled: true, port: 3478, minPort: 49160, maxPort: 49200, externalIp: '', extraStun: ['stun.chat.bilibili.com:3478', 'stun.hitv.com:3478'], v6Stun: ['stun.hitv.com:3478'], secret: '', credTtl: 86400, hostCredTtl: 30 * 86400, extra: [] },
   // 免登录入口（docs/protocol.md 第 4.1 节）：guest 开了以后，没有账号的控制端也能凭 设备码 + 那台设备的验证码 / 固定密码 来连
   // （只给找设备、转交握手和 STUN，不给中继、设备列表这些账号下的东西）。默认关：私有部署不对陌生人开放。
-  // publishKey：把被控端接入密钥写进 /.well-known/superdesk，别人的客户端填了地址就能把设备挂到这里来
-  open: { guest: false, publishKey: false },
+  // host：被控端不带接入密钥也能挂上来（默认开：装客户端只用填服务器地址）。设成 false 就只认带对了接入密钥的，
+  // 适合只给自己人用、不想让外人挂设备的私有部署。接入密钥从来不是访问设备的凭据——连设备靠的是设备自己的验证码 / 固定密码。
+  // hostPerIp：没带（对）密钥的设备，同一个来源地址最多同时在线几台、每天最多新登记几个设备码；带对密钥的不受限
+  // publishKey：把被控端接入密钥写进 /.well-known/superdesk（host 关着时，别人的客户端填了地址就能把设备挂到这里来）
+  open: { guest: false, host: true, hostPerIp: 30, publishKey: false },
   ssh: { allowHosts: [] }, // 为空表示不限制；否则只允许连接列表内主机
   // 飞行记录仪（三端自动上报的诊断数据，落在 <数据目录>/telemetry/）：保留天数、整个目录的大小上限。enabled:false 整个关掉
   telemetry: { enabled: true, days: 14, maxMB: 512 },
@@ -681,8 +684,30 @@ async function handle(req, res) {
       return send(400, 'bad path', 'text/plain');
     }
     if (rel.includes('\0')) return send(400, 'bad path', 'text/plain');
+    // 通用安装包不内置服务器地址：下载时文件名里带上这台服务器的地址（…-at-主机-端口[-tls].exe），
+    // 客户端第一次运行从自己的文件名里取。磁盘上只有不带地址的那一个文件，带地址的名字都指向它
+    const asked = path.basename(rel);
+    rel = rel.replace(RELEASE_AT, '$1');
     const f = path.join(RELEASES, path.normalize(rel));
     if (!f.startsWith(RELEASES + path.sep)) return send(403, 'forbidden', 'text/plain');
+    // 升级清单：给人下载的安装包（install）换成带地址的名字；自动升级用的（update）和签名不动
+    if (rel === 'latest.json') {
+      return fs.readFile(f, 'utf8', (err, txt) => {
+        if (err) return send(404, 'not found', 'text/plain');
+        const at = releaseAt(req);
+        if (at) {
+          try {
+            const j = JSON.parse(txt);
+            for (const t of Object.values(j.files || {})) {
+              if (t && typeof t.install === 'string' && /^SuperDesk-[0-9A-Za-z.-]+\.exe$/.test(t.install) && !RELEASE_AT.test(t.install)) t.install = t.install.replace(/\.exe$/, at + '.exe');
+            }
+            txt = JSON.stringify(j, null, 2);
+          } catch { /* 清单坏了就原样发 */ }
+        }
+        res.writeHead(200, { 'Content-Type': MIME['.json'], 'Content-Length': Buffer.byteLength(txt), 'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'no-cache' });
+        res.end(req.method === 'HEAD' ? undefined : txt);
+      });
+    }
     return fs.stat(f, (err, st) => {
       if (err || !st.isFile()) return send(404, 'not found', 'text/plain');
       const ext = path.extname(f);
@@ -692,7 +717,7 @@ async function handle(req, res) {
         'X-Content-Type-Options': 'nosniff',
         'Cache-Control': ext === '.json' ? 'no-cache' : 'public, max-age=3600',
       };
-      if (ext !== '.json') headers['Content-Disposition'] = `attachment; filename="${encodeURIComponent(path.basename(f))}"`;
+      if (ext !== '.json') headers['Content-Disposition'] = `attachment; filename="${encodeURIComponent(asked)}"`;
       res.writeHead(200, headers);
       if (req.method === 'HEAD') return res.end();
       fs.createReadStream(f).pipe(res);
@@ -1200,7 +1225,7 @@ function wellKnown(req) {
     v: 1,
     software: { name: 'superdesk', build: serverBuild },
     identity: { alg: 'ed25519', proto: 'sd1' },
-    rendezvous: { ws: `${origin.replace(/^http/, 'ws')}/ws`, guest: !!config.open.guest, ...(config.open.publishKey ? { hostKey: data.hostKey } : {}) },
+    rendezvous: { ws: `${origin.replace(/^http/, 'ws')}/ws`, guest: !!config.open.guest, openHost: config.open.host !== false, ...(config.open.publishKey ? { hostKey: data.hostKey } : {}) },
     stun,
     turn: turn.length ? { urls: turn, credentials: `${origin}/api/turn-credential`, auth: 'bearer', format: 'turn-rest' } : null,
   };
@@ -1233,7 +1258,16 @@ function iceServers(ip, host) {
 }
 
 // ---------- 信令 ----------
+// 安装包文件名里的服务器地址：-at-主机-端口，https 的再加 -tls
+const RELEASE_AT = /-at-[0-9A-Za-z.-]+-\d{1,5}(?:-tls)?(\.exe)$/;
+function releaseAt(req) {
+  const m = /^([a-z0-9.-]+)(?::(\d{1,5}))?$/i.exec(String(req.headers.host || ''));
+  if (!m) return ''; // IPv6 字面量之类写不进文件名的，不带
+  const secure = !!(req.socket && req.socket.encrypted) || String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim() === 'https';
+  return `-at-${m[1].toLowerCase()}-${m[2] || (secure ? 443 : 80)}${secure ? '-tls' : ''}`;
+}
 const hosts = new Map(); // deviceId -> { ws, info }
+const newHostsByIp = new Map(); // 来源地址 → { day, n }：没带接入密钥的，当天新登记了几个设备码
 const clients = new Set();
 const sessions = new Map(); // sid -> { client, host }
 // 设备的桌面壁纸：每台设备一张，存在 server/wallpapers/设备码。wallVer 记录有没有、什么时候换的
@@ -1825,9 +1859,10 @@ wssSignal.on('connection', (ws, req) => {
         ws.user = { id: 'anon:' + ip, name: '未登录', role: 'anon' };
         // 只给打洞用的 STUN，不给中继（中继要登录）
         tx(ws, { type: 'ok', anon: true, ice: iceServers(ip).filter((x) => !x.username) });
-      } else if (m.type === 'host' && safeEq(m.key || '', data.hostKey) && /^\d{9}$/.test(m.id || '')) {
-        // 接入密钥内置在公开下载的安装包里，人人可得；所以设备码要和设备私钥绑定：
+      } else if (m.type === 'host' && (config.open.host !== false || safeEq(m.key || '', data.hostKey)) && /^\d{9}$/.test(m.id || '')) {
+        // 接入密钥只管“谁能把设备挂上来”，默认不要（config.open.host）。设备码和设备私钥绑定：
         // 首次注册时登记私钥的哈希，之后同一设备码必须带同一把私钥，防止冒充已有设备
+        const keyed = safeEq(String(m.key || ''), data.hostKey);
         const secret = String(m.secret || '');
         if (!/^[A-Za-z0-9_-]{20,100}$/.test(secret)) {
           tx(ws, { type: 'denied', reason: 'upgrade', message: '客户端版本过旧，请升级' });
@@ -1842,6 +1877,25 @@ wssSignal.on('connection', (ws, req) => {
           console.log(`[拒绝] ${ip} 用不匹配的私钥注册设备码 ${m.id}`);
           tx(ws, { type: 'denied', reason: 'id-taken' });
           return ws.close();
+        }
+        // 没带密钥挂上来的：按来源地址限数量（同时在线的、当天新登记的），免得被人拿来占设备码
+        if (!keyed) {
+          const cap = Math.max(1, Number(config.open.hostPerIp) || 30);
+          let online = 0;
+          for (const [hid, h0] of hosts) if (hid !== m.id && h0.ws.openIp === ip) online++;
+          const day = Math.floor(Date.now() / 86400e3);
+          const nr = newHostsByIp.get(ip);
+          const fresh = nr && nr.day === day ? nr.n : 0;
+          if (online >= cap || (!known && fresh >= cap)) {
+            tele.srv('host.limit', { dev: m.id, online, fresh }, 'warn', { ip, rate: 'host.limit', max: 50 });
+            tx(ws, { type: 'denied', reason: 'limit', message: '这个地址挂上来的设备太多了' });
+            return ws.close();
+          }
+          if (!known) {
+            if (newHostsByIp.size > 5000) newHostsByIp.clear();
+            newHostsByIp.set(ip, { day, n: fresh + 1 });
+          }
+          ws.openIp = ip;
         }
         const devName = String(m.name || '未命名').slice(0, 40);
         const devPlat = String(m.platform || '').slice(0, 20);
@@ -1914,7 +1968,8 @@ wssSignal.on('connection', (ws, req) => {
           noteFail(ip);
           tele.srv('login.fail', { kind: 'host-key', dev: String(m.id || '').slice(0, 20) }, 'warn', { ip, rate: 'login.fail', max: 100 });
         }
-        tx(ws, { type: 'denied' });
+        // 这家要接入密钥而对方没带对：说明原因，客户端好提示去填
+        tx(ws, m.type === 'host' && /^\d{9}$/.test(m.id || '') ? { type: 'denied', reason: 'key', message: '这台服务器要接入密钥' } : { type: 'denied' });
         ws.close();
       }
       return;

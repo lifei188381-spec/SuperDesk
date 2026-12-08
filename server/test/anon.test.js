@@ -107,3 +107,42 @@ test('开放以后：免登录能找设备、核对密码、建会话；不给�
     assert.deepStrictEqual([kinds.filter((k) => k === 'ok').length, kinds.filter((k) => k === 'denied').length], [7, 1]);
   } finally { socks.forEach((w) => w.close()); s.stop(); }
 });
+
+test('接入密钥默认不要：不带也能挂上来，声明里 openHost 为 true；按来源地址限数量，带对密钥的不受限', async () => {
+  const s = await startServer({ hostPerIp: 2 });
+  const socks = [];
+  const reg = async (id, key) => {
+    const h = await sock(s.ws);
+    socks.push(h);
+    h.put({ type: 'host', ...(key ? { key } : {}), id, secret: ('s' + id).repeat(3), name: '机器', version: '0.12.96', caps: ['gpake1'] });
+    return h.next((m) => m.type === 'ok' || m.type === 'denied');
+  };
+  try {
+    const wk = await (await fetch(`${s.base}/.well-known/superdesk`)).json();
+    assert.strictEqual(wk.rendezvous.openHost, true);
+    assert.strictEqual((await reg('100000001')).type, 'ok');
+    assert.strictEqual((await reg('100000002', 'wrong-key')).type, 'ok', '密钥不对也照常接受');
+    const m = await reg('100000003');
+    assert.deepStrictEqual([m.type, m.reason], ['denied', 'limit']);
+    assert.strictEqual((await reg('100000004', s.hostKey)).type, 'ok', '带对密钥的不受数量限制');
+    assert.strictEqual((await reg('100000001')).type, 'ok', '已在线的那台重连不算新增');
+  } finally { socks.forEach((x) => x.close()); s.stop(); }
+});
+
+test('open.host 关掉：只认带对接入密钥的，拒绝时说明原因', async () => {
+  const s = await startServer({ host: false });
+  const socks = [];
+  try {
+    const wk = await (await fetch(`${s.base}/.well-known/superdesk`)).json();
+    assert.strictEqual(wk.rendezvous.openHost, false);
+    const a = await sock(s.ws);
+    socks.push(a);
+    a.put({ type: 'host', id: '100000001', secret: 'x'.repeat(24), name: '机器', version: '0.12.96', caps: ['gpake1'] });
+    const m = await a.next((x) => x.type === 'ok' || x.type === 'denied');
+    assert.deepStrictEqual([m.type, m.reason], ['denied', 'key']);
+    const b = await sock(s.ws);
+    socks.push(b);
+    b.put({ type: 'host', key: s.hostKey, id: '100000001', secret: 'x'.repeat(24), name: '机器', version: '0.12.96', caps: ['gpake1'] });
+    assert.strictEqual((await b.next((x) => x.type === 'ok' || x.type === 'denied')).type, 'ok');
+  } finally { socks.forEach((x) => x.close()); s.stop(); }
+});

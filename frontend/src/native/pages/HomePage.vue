@@ -190,11 +190,11 @@ const openNet = (e) => { e.stopPropagation(); st.net.pinned = true; };
       <div class="tile" @click="goTunnels"><span class="ic b"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12h16M14 6l6 6-6 6"/><path d="M4 6v12"/></svg></span><div><b>{{ tiles.tn }}</b><span>{{ tiles.tnSub }}</span></div></div>
       <div class="tile" @click="openNet"><span class="ic o"><svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor"><rect x="3" y="15" width="3.5" height="6" rx="1"/><rect x="8.5" y="11" width="3.5" height="10" rx="1"/><rect x="14" y="7" width="3.5" height="14" rx="1"/><rect x="19.5" y="3" width="3.5" height="18" rx="1" opacity=".35"/></svg></span><div><b>{{ tiles.net }}</b><span>{{ tiles.netSub }}</span></div></div>
     </div>
-    <div v-if="loggedIn && recent.length">
+    <div v-if="recent.length">
       <div class="sec" style="margin:4px 0 8px">最近连接</div>
       <div class="recent">
         <div v-for="d in recent" :key="d.id" class="rc" title="点击查看这台设备" @click="showPage('devices'); select(d.id)">
-          <div class="os">{{ OSN[d.platform] || 'PC' }}<i :class="{ on: d.online }"></i></div>
+          <div class="os">{{ OSN[d.platform] || 'PC' }}<i :class="{ on: d.online && !d.unk }"></i></div>
           <div class="rb"><b>{{ d.remark || d.name }}</b><small>{{ fmtCode(d.id) }} · {{ ago(d.last) }}</small></div>
         </div>
       </div>

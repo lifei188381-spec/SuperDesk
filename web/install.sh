@@ -1,7 +1,7 @@
 #!/bin/sh
 # SuperDesk Linux 服务器版一键安装（远程终端、文件传输、端口隧道、组网；没有画面）。
 #
-#   curl -fsSL http://服务器:8765/install.sh | sudo sh -s -- --server ws://服务器:8765 --key 接入密钥 \
+#   curl -fsSL http://服务器:8765/install.sh | sudo sh -s -- --server ws://服务器:8765 \
 #        [--name 名称] [--access-pass 固定密码 --access-mode fixed] [--net on]
 #
 # 做的事：从 --server 那台服务器的 /releases/ 下载对应架构的程序，放到 /usr/local/bin/superdesk，
@@ -18,7 +18,7 @@ for a in "$@"; do
   [ "$prev" = "--server" ] && SERVER="$a"
   prev="$a"
 done
-[ -n "$SERVER" ] || die "要给服务器地址：--server ws://服务器:8765 --key 接入密钥"
+[ -n "$SERVER" ] || die "要给服务器地址：--server ws://服务器:8765（服务器要接入密钥的话再加 --key 接入密钥）"
 case "$SERVER" in
   ws://*) BASE="http://${SERVER#ws://}" ;;
   wss://*) BASE="https://${SERVER#wss://}" ;;

@@ -6,7 +6,7 @@
 // 协议 docs/protocol.md 第 5.2、7、8.3 节
 import { ref, reactive, computed, watch, onMounted } from 'vue';
 import { NCard, NButton, NInput, NTag, NAvatar } from 'naive-ui';
-import { st, loggedIn, isAdmin, invoke, call, refresh, refreshTunnels, showPage } from '../store';
+import { st, loggedIn, isAdmin, invoke, call, refresh, refreshTunnels } from '../store';
 import { toast } from '@/common/theme';
 
 const s = computed(() => st.s);
@@ -112,20 +112,20 @@ const sxSum = computed(() => {
 async function sxLoad(first) {
   const r = await invoke('servers_extra_get').catch(() => null);
   if (!r) return;
-  sxRows.value = String(r.text || '').split('\n').map((l) => l.trim().split(/\s+/)).filter((p) => p.length === 2).map(([server, key]) => ({ server, key }));
+  sxRows.value = String(r.text || '').split('\n').map((l) => l.trim().split(/\s+/)).filter((p) => p[0] && p.length <= 2).map(([server, key]) => ({ server, key: key || '' }));
   sxStates.value = Array.isArray(r.states) ? r.states : [];
   if (first && sxRows.value.length) open.sx = true;
 }
 onMounted(() => sxLoad(true));
 const sxPut = (rows, done) => act('sx', sxMsg, async () => {
-  await invoke('servers_extra_set', { text: rows.map((r) => r.server + ' ' + r.key).join('\n') });
+  await invoke('servers_extra_set', { text: rows.map((r) => (r.server + ' ' + r.key).trim()).join('\n') });
   await sxLoad(false);
   sxMsg.value = Msg(done, true);
   setTimeout(() => sxLoad(false), 8000);   // 被控端几秒后才连上，到时再看一次状态
 });
 const sxAdd = () => {
   const server = sxNew.server.trim(), key = sxNew.key.trim();
-  if (!server || !key) { sxMsg.value = Msg('服务器地址和那台服务器的接入密钥都要填'); return; }
+  if (!server) { sxMsg.value = Msg('要填服务器地址'); return; }
   sxPut([...sxRows.value, { server, key }], '已添加，几秒后开始连接').then(() => { if (sxMsg.value.ok) sxNew.server = sxNew.key = ''; });
 };
 const sxRemove = (row) => sxPut(sxRows.value.filter((r) => r !== row), '已移除');
@@ -152,7 +152,7 @@ const iceSave = () => act('ice', iceMsg, async () => {
           <small>{{ acctLine }}</small>
         </div>
         <div v-if="loggedIn" class="acts">
-          <n-button v-if="isAdmin" size="small" @click="showPage('admin')">管理用户与设备</n-button>
+          <n-button v-if="isAdmin" size="small" title="用户、邀请码、设备归属这些服务器上的管理，都在网页控制台里做" @click="invoke('open_browser').catch((e) => toast(String(e)))">去网页控制台管理</n-button>
           <n-button size="small" @click="pwOpen = !pwOpen">修改密码</n-button>
           <n-button size="small" @click="logout">退出登录</n-button>
         </div>
@@ -176,7 +176,7 @@ const iceSave = () => act('ice', iceMsg, async () => {
       <div v-if="svOpen" class="sub">
         <div class="muted">本机的设备码、上面的账号、设备簿、端口隧道和组网都跟这台服务器走。首页只输设备码时，找的就是这台服务器上的设备。</div>
         <div class="fl"><span>服务器地址</span><n-input v-model:value="fServer" placeholder="ws://example.com:8765" :input-props="{ spellcheck: false, autocapitalize: 'off' }" /></div>
-        <div class="fl"><span>接入密钥</span><n-input v-model:value="fKey" type="password" show-password-on="click" placeholder="留空表示不修改" :input-props="{ autocomplete: 'off' }" /></div>
+        <div class="fl"><span>接入密钥（一般不用填）</span><n-input v-model:value="fKey" type="password" show-password-on="click" placeholder="服务器要求时才填；留空表示不修改" :input-props="{ autocomplete: 'off' }" /></div>
         <p class="err" :class="{ 'ok-msg': svMsg.ok }">{{ svMsg.text }}</p>
         <n-button type="primary" size="small" :loading="busy === 'sv'" @click="svSave">保存并重新连接</n-button>
       </div>
@@ -241,7 +241,7 @@ const iceSave = () => act('ice', iceMsg, async () => {
         </div>
         <div class="add">
           <n-input v-model:value="sxNew.server" size="small" placeholder="服务器地址，例如 ws://example.com:8765" :input-props="{ spellcheck: false, autocapitalize: 'off' }" />
-          <n-input v-model:value="sxNew.key" size="small" type="password" show-password-on="click" placeholder="那台服务器的接入密钥" :input-props="{ autocomplete: 'off' }" @keydown.enter="sxAdd" />
+          <n-input v-model:value="sxNew.key" size="small" type="password" show-password-on="click" placeholder="接入密钥（那台服务器要求时才填）" :input-props="{ autocomplete: 'off' }" @keydown.enter="sxAdd" />
           <n-button size="small" :loading="busy === 'sx'" @click="sxAdd">添加</n-button>
         </div>
         <div class="row" style="margin-top:6px"><p class="err grow" style="margin:0" :class="{ 'ok-msg': sxMsg.ok }">{{ sxMsg.text }}</p><n-button v-if="sxRows.length" text size="small" @click="sxLoad(false)">刷新状态</n-button></div>

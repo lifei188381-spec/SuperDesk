@@ -1,12 +1,13 @@
-// 设备分组（同账号 / 各分组 / 最近连接 / 管理员可见）与按设备码查找，逻辑与旧页面一致
+// 设备分组（同账号 / 各分组 / 最近连接 / 管理员可见）与按设备码查找。
+// 设备簿记在本机，不登录也照样列出来、能改备注和分组、能连；只是不登录查不到在线状态（unk），也没有账号名下的设备
 import { computed } from 'vue';
 import { st, selfId, loggedIn, invoke } from './store';
 import { toast } from '@/common/theme';
 
-function deviceGroups(t, self) {
+function deviceGroups(t, self, logged) {
   const book = t.book || {};
   const byId = new Map(t.devices.map((d) => [d.id, d]));
-  const info = (id) => { const d = byId.get(id), b = book[id] || {}; return { id, name: (d && d.name) || b.name || id, platform: (d && d.platform) || b.platform || '', via: (d && d.via) || '', lan: (d && d.lan) || '', pub: (d && d.pub) || '', parent: (d && d.parent) || '', version: (d && d.version) || '', seen: (d && d.seen) || 0, online: String(id).includes('@') || !!(d && d.online !== false), site: String(id).split('@')[1] || '', mine: !!(d && d.mine), guestOk: !d || d.guestOk !== false, remark: b.remark || '', tag: b.tag || '', last: b.last || 0, pass: (t.passes || []).includes(id), admin: !!(d && d.admin), wp: (d && d.wp) || 0, wol: !!(d && d.wol) }; };
+  const info = (id) => { const d = byId.get(id), b = book[id] || {}; return { id, name: (d && d.name) || b.name || id, platform: (d && d.platform) || b.platform || '', via: (d && d.via) || '', lan: (d && d.lan) || '', pub: (d && d.pub) || '', parent: (d && d.parent) || '', version: (d && d.version) || '', seen: (d && d.seen) || 0, online: String(id).includes('@') || (d ? d.online !== false : !logged), unk: !logged && !d && !String(id).includes('@'), site: String(id).split('@')[1] || '', mine: !!(d && d.mine), guestOk: !d || d.guestOk !== false, remark: b.remark || '', tag: b.tag || '', last: b.last || 0, pass: (t.passes || []).includes(id), wp: (d && d.wp) || 0, wol: !!(d && d.wol), admin: !!(d && d.admin) }; };
   const sortFn = (a, b) => b.online - a.online || (a.remark || a.name).localeCompare(b.remark || b.name);
   const mine = t.devices.filter((d) => d.mine).map((d) => info(d.id)).sort((a, b) => (b.id === self) - (a.id === self) || sortFn(a, b));
   const others = Object.keys(book).filter((id) => !(byId.get(id) || {}).mine).map(info);
@@ -27,7 +28,7 @@ function deviceGroups(t, self) {
     pg.list.push(info(d.id)); where.set(d.id, pg);
   }
   for (let i = groups.length - 1; i >= 0; i--) if (!groups[i].list.length) groups.splice(i, 1);
-  // 管理员能看到其余所有登记过的设备：单独一组，不和“同账号”混在一起
+  // 管理员能看到其余所有登记过的设备（运维、局域网里统一管的机器）：单独一组，不和“同账号”混在一起
   const shown = new Set(groups.flatMap((g) => g.list.map((d) => d.id)));
   const rest = t.devices.filter((d) => d.admin && !d.mine && !shown.has(d.id)).map((d) => info(d.id)).sort(sortFn);
   const restKeep = [];
@@ -36,7 +37,7 @@ function deviceGroups(t, self) {
   return { groups, tags };
 }
 
-export const grouped = computed(() => (st.t && loggedIn.value ? deviceGroups(st.t, selfId.value) : { groups: [], tags: [] }));
+export const grouped = computed(() => (st.t ? deviceGroups({ ...st.t, devices: st.t.devices || [] }, selfId.value, loggedIn.value) : { groups: [], tags: [] }));
 export const devIndex = computed(() => new Map(grouped.value.groups.flatMap((g) => g.list.map((d) => [d.id, d]))));
 // 当前选中的设备：没选或选的已经不在了，默认第一台不是本机的在线设备
 export const cur = computed(() => {
@@ -54,6 +55,8 @@ const needPassErr = (e) => String(e).includes('需要这台设备的验证码或
 // 文件传输：对方是 0.12.15 及以上就开独立的双栏文件传输窗口；更老的版本不支持
 export const newEnough = (v) => { const p = String(v || '').split('.').map((x) => parseInt(x, 10) || 0); return p[0] > 0 || p[1] > 12 || (p[1] === 12 && p[2] >= 15); };
 export async function openRemote(d, mode, view, files) {
+  // 没登录：别家站点的设备照连；主服务器上的要它开了免登录入口，否则先去登录
+  if (!loggedIn.value && !d.site && !(st.t && st.t.anon)) { st.loginOpen = true; toast('这台服务器要登录后才能连接'); return false; }
   const go = (pass, remember) => invoke('open_remote', { device: d.id, name: d.remark || d.name, mode, view, files, pass: pass || null, remember: !!remember });
   if (!d.pass) return new Promise((done) => askPass(d, (p, r) => go(p, r).then(() => done(true), (e) => { toast(e); done(false); })));
   await go();

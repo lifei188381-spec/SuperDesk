@@ -49,16 +49,16 @@ onBeforeUnmount(() => ro?.disconnect());
 
 <template>
   <section ref="box" class="devs" :class="{ 'pane-open': paneOpen && cur, single, noip: noIp }">
-    <div v-if="st.t && !loggedIn" class="empty grow">登录后这里会列出你的设备。<br><br><n-button type="primary" @click="st.loginOpen = true">登录 / 注册</n-button></div>
-    <template v-else-if="loggedIn">
+    <template v-if="st.t">
       <div class="treebox"><n-scrollbar class="tree">
         <div class="tin">
-          <div v-if="!rows.length" class="empty">还没有设备</div>
+          <div v-if="!loggedIn" class="nolog">没登录：这里是记在这台电脑上的设备。<n-button text type="primary" size="small" @click="st.loginOpen = true">登录</n-button>后还有账号名下的设备和在线状态。</div>
+          <div v-if="!rows.length" class="empty">{{ loggedIn ? '还没有设备' : '还没有记下设备。在“首页”凭设备码连过的，会记在这里。' }}</div>
           <template v-for="r in rows" :key="r.key">
             <div v-if="r.head" class="tg" @click="toggleFold(r.key)"><i>{{ r.closed ? '▸' : '▾' }}</i><span>{{ r.title }}</span></div>
-            <div v-else class="tr" :class="{ off: !r.d.online, on: cur && r.d.id === cur.id, child: r.child }" :title="tip(r.d)" @click="open(r.d.id)">
+            <div v-else class="tr" :class="{ off: !r.d.online || r.d.unk, on: cur && r.d.id === cur.id, child: r.child }" :title="tip(r.d)" @click="open(r.d.id)">
               <i class="fold" @click.stop="r.kids && toggleFold('d:' + r.d.id)">{{ r.kids ? (st.folded.has('d:' + r.d.id) ? '▸' : '▾') : '' }}</i>
-              <span class="dot" :class="{ on: r.d.online }" :title="r.d.online ? '在线' : '离线'"></span>
+              <span class="dot" :class="{ on: r.d.online && !r.d.unk }" :title="r.d.unk ? '没登录，不知道在不在线' : r.d.online ? '在线' : '离线'"></span>
               <div class="body">
                 <div class="l1">
                   <span class="tn1">{{ (r.d.remark || r.d.name) + (r.d.id === selfId ? '（本机）' : '') }}</span>
@@ -73,7 +73,7 @@ onBeforeUnmount(() => ro?.disconnect());
         </div>
       </n-scrollbar></div>
       <div class="panebox"><a class="back" @click="paneOpen = false">‹ 设备列表</a><n-scrollbar class="pane" content-style="padding-right:14px">
-        <div v-if="!cur" class="empty">在左边选一台设备。<br><br>在另一台电脑上装好 SuperDesk 并登录同一个账号，它就会出现在左边；也可以在“首页”输入设备码直接连接。</div>
+        <div v-if="!cur" class="empty">在左边选一台设备。<br><br>在“首页”输入设备码连过的设备会记在左边；在另一台电脑上装好 SuperDesk 并登录同一个账号，它也会出现在左边。</div>
         <device-pane v-else :key="cur.id" :d="cur" />
       </n-scrollbar></div>
     </template>
@@ -90,6 +90,7 @@ onBeforeUnmount(() => ro?.disconnect());
 .devs.noip .ip{display:none}
 /* 右边多留一点给滚动条，免得压在行上 */
 .tin{padding:8px 13px 8px 8px}
+.nolog{margin:2px 2px 8px;padding:8px 10px;border-radius:8px;background:var(--hover);color:var(--muted);font-size:12px;line-height:1.6}
 .tg{display:flex;align-items:center;gap:6px;padding:8px 8px 4px;font-size:12px;font-weight:600;color:var(--muted);cursor:pointer}
 .tg i,.fold{font-style:normal;width:12px;display:inline-block;text-align:center;font-size:10px;color:var(--muted);flex:none}
 .tr{display:flex;align-items:flex-start;gap:7px;padding:7px 8px;border-radius:8px;cursor:pointer;transition:background .12s}

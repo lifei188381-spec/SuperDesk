@@ -102,7 +102,8 @@ pub fn system_path() -> PathBuf {
     PathBuf::from(std::env::var("ProgramData").unwrap_or_else(|_| "C:\\ProgramData".into())).join("SuperDesk").join("config.json")
 }
 
-/// 编译时内置的默认服务器和接入密钥（从首页下载的安装包装完即可上线，不用手填）
+/// 编译时内置的默认服务器和接入密钥：通用包两样都不内置（服务器地址在安装时从安装包文件名或命令行来，
+/// 接入密钥大多数服务器不要）；自己编私有包时可以用环境变量内置
 pub const DEFAULT_SERVER: &str = match option_env!("SUPERDESK_SERVER") {
     Some(s) => s,
     None => "",
@@ -111,6 +112,41 @@ pub const DEFAULT_KEY: &str = match option_env!("SUPERDESK_KEY") {
     Some(s) => s,
     None => "",
 };
+
+/// 从安装包文件名里取服务器地址：`SuperDesk-0.12.96-win-x64-at-desk.example.com-8765.exe` → `ws://desk.example.com:8765`，
+/// 末尾带 `-tls` 的是 `wss://`。浏览器重复下载时加的“ (1)”之类尾巴不影响。认不出就是 None
+pub fn server_from_name(name: &str) -> Option<String> {
+    let rest = &name[name.find("-at-")? + 4..];
+    let end = rest.find(|c: char| !(c.is_ascii_alphanumeric() || c == '.' || c == '-')).unwrap_or(rest.len());
+    let mut s = rest[..end].trim_end_matches('.');
+    for ext in [".exe", ".dmg", ".zip"] {
+        s = s.strip_suffix(ext).unwrap_or(s);
+    }
+    let (s, tls) = match s.strip_suffix("-tls") {
+        Some(x) => (x, true),
+        None => (s, false),
+    };
+    let (host, port) = s.rsplit_once('-')?;
+    let port: u16 = port.parse().ok().filter(|p| *p != 0)?;
+    let ok = !host.is_empty() && host.len() <= 253 && !host.starts_with(['.', '-']) && !host.ends_with(['.', '-']) && !host.contains("..");
+    ok.then(|| format!("{}://{host}:{port}", if tls { "wss" } else { "ws" }))
+}
+
+#[cfg(test)]
+mod name_tests {
+    use super::server_from_name as f;
+    #[test]
+    fn server_in_file_name() {
+        assert_eq!(f("SuperDesk-0.12.96-win-x64-at-desk.example.com-8765.exe").as_deref(), Some("ws://desk.example.com:8765"));
+        assert_eq!(f("SuperDesk-0.12.96-win7-x86-at-192.168.1.10-8765 (1).exe").as_deref(), Some("ws://192.168.1.10:8765"));
+        assert_eq!(f("SuperDesk-0.12.96-win-x64-at-my-desk.example.com-443-tls.exe").as_deref(), Some("wss://my-desk.example.com:443"));
+        assert_eq!(f("SuperDesk-0.12.96-win-x64.exe"), None);
+        assert_eq!(f("SuperDesk.exe"), None);
+        assert_eq!(f("x-at-host.exe"), None);
+        assert_eq!(f("x-at--8765.exe"), None);
+        assert_eq!(f("x-at-a..b-8765.exe"), None);
+    }
+}
 
 /// 界面读配置用：Windows 上装了服务就读全机共享的那份，否则读当前用户的
 pub fn effective_path() -> PathBuf {
@@ -156,6 +192,12 @@ impl Config {
     fn fill_defaults(&mut self) {
         if self.server.is_empty() {
             self.server = DEFAULT_SERVER.into();
+        }
+        // 通用安装包：服务器发包时把自己的地址写在文件名里（…-at-主机-端口[-tls].exe），第一次运行从这里取
+        if self.server.is_empty() {
+            if let Some(s) = std::env::current_exe().ok().and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())).and_then(|n| server_from_name(&n)) {
+                self.server = s;
+            }
         }
         if self.key.is_empty() {
             self.key = DEFAULT_KEY.into();

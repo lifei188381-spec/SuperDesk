@@ -80,7 +80,7 @@ npm install
 npm run server
 ```
 
-首次启动会在终端打印**网页登录初始密码**和**被控端接入密钥**，同时自动生成 `server/config.json`。建议立即修改登录密码：
+首次启动会在终端打印**网页登录初始密码**和**被控端接入密钥**，同时自动生成 `server/config.json`。接入密钥默认用不上：被控端只填服务器地址就能挂上来；想只让带密钥的设备挂靠，在 `config.json` 里写 `"open": { "host": false }`。建议立即修改登录密码：
 
 ```bash
 npm run set-password -- 你的新密码

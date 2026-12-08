@@ -1,15 +1,16 @@
 #!/bin/sh
 # 打正式包：Mac（dmg 安装盘 + 升级用 zip）和 Windows（单个 exe，既是安装包也是升级包），并生成签过名的升级清单。
-# 内置的服务器地址和接入密钥来自 ~/.config/superdesk-dev/release.env（不进代码仓库）：
+# 默认打通用包：不内置服务器地址和接入密钥。服务器发安装包时把自己的地址写进文件名，客户端第一次运行从文件名里取。
+# 想打内置地址的私有包，在 ~/.config/superdesk-dev/release.env（不进代码仓库）里写：
 #   SUPERDESK_SERVER=ws://你的域名:8765
-#   SUPERDESK_KEY=接入密钥
+#   SUPERDESK_KEY=接入密钥（服务器要求时才写）
 # 产物在 dist/release/，整个目录的内容传到服务器的 releases/ 下即可。
 set -e
 cd "$(dirname "$0")/.."
 export PATH="$HOME/.cargo/bin:$PATH"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/.cache/superdesk-target}"
 CONF="$HOME/.config/superdesk-dev"
-set -a; . "$CONF/release.env"; set +a
+if [ -f "$CONF/release.env" ]; then set -a; . "$CONF/release.env"; set +a; fi
 node scripts/sign-release.mjs --init >/dev/null
 export SUPERDESK_UPDATE_PUBKEY="$(cat "$CONF/update-pub.b64")"
 VER=$(awk -F'"' '/^version/ {print $2; exit}' Cargo.toml)

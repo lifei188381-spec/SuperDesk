@@ -32,7 +32,16 @@ impl Drop for Decrement {
 const DISCOVERY_PORT: u16 = 8767;
 const BRIDGE_PORT: u16 = 8766;
 
-/// 同一套部署（接入密钥相同）的机器才互相搭桥。广播里只带密钥的摘要，不带密钥本身
+/// 同一套部署的机器才互相搭桥：有接入密钥的按密钥分（和旧版本一致），没有的按服务器地址分
+pub fn group(cfg: &crate::config::Config) -> String {
+    if cfg.key.is_empty() {
+        format!("open|{}", cfg.server.trim_end_matches('/').to_ascii_lowercase())
+    } else {
+        cfg.key.clone()
+    }
+}
+
+/// 广播里只带分组口令的摘要，不带口令本身
 fn tag(key: &str) -> String {
     Sha256::digest(format!("superdesk-bridge|{key}").as_bytes()).iter().take(6).map(|b| format!("{b:02x}")).collect()
 }

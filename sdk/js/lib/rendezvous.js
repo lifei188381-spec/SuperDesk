@@ -187,7 +187,7 @@ class Device extends Peer {
   /**
    * @param {object} o
    * @param {string} o.ws       信令地址
-   * @param {string} o.hostKey  这一家的接入密钥
+   * @param {string} [o.hostKey]  这一家的接入密钥（声明里 openHost 为 true 的不用给）
    * @param {string} [o.id]     设备码；不给随机取
    * @param {string} [o.secret] 注册口令；不给随机取（要和设备码一起存下来，下次带同一个）
    * @param {object} [o.key]    身份密钥；不给新生成

@@ -82,7 +82,7 @@ async function run(o) {
 
   /** 扮一台设备注册上去 */
   const host = async (extra = {}) => {
-    if (!ctx.hostKey) skip('没有接入密钥（声明里没公布，也没用 --host-key 给）');
+    if (!ctx.hostKey && !ctx.openHost) skip('这家要接入密钥，而声明里没公布，也没用 --host-key 给');
     const w = await conn();
     const me = { id: rid9(), secret: secret(), ...extra };
     w.put({ type: 'host', key: ctx.hostKey, id: me.id, secret: me.secret, name: '一致性测试 ' + me.id.slice(-4), platform: 'linux', version: '99.0.0', caps: ['gpake1', 'norelay'], ...(extra.msg || {}) });
@@ -125,6 +125,8 @@ async function run(o) {
       must(typeof d.rendezvous.guest === 'boolean', 'rendezvous.guest 不是布尔值');
       ctx.ws = o.ws || d.rendezvous.ws;
       if (!ctx.hostKey && d.rendezvous.hostKey) ctx.hostKey = d.rendezvous.hostKey;
+      must(d.rendezvous.openHost === undefined || typeof d.rendezvous.openHost === 'boolean', 'rendezvous.openHost 不是布尔值');
+      ctx.openHost = d.rendezvous.openHost === true;
     }
     if (d.turn) must(Array.isArray(d.turn.urls) && d.turn.format === 'turn-rest', 'turn 字段不合规（要有 urls，format 为 turn-rest）');
     ctx.decl = d;
@@ -326,7 +328,13 @@ async function run(o) {
     });
 
     // ---- 会留下失败记录的放最后 ----
-    await check('P-2', '4.3', '接入密钥不对的 host 被拒', async () => {
+    if (ctx.openHost) await check('P-2', '4.3', '声明了 openHost：不带接入密钥的 host 被接受', async () => {
+      const w = await conn();
+      w.put({ type: 'host', id: rid9(), secret: secret(), name: '一致性测试', platform: 'linux', version: '99.0.0', caps: ['gpake1'] });
+      const m = await w.next((x) => x.type === 'denied' || x.type === 'ok');
+      must(m.type === 'ok', '不带接入密钥的注册被拒：' + JSON.stringify(m));
+    });
+    else await check('P-2', '4.3', '接入密钥不对的 host 被拒', async () => {
       const w = await conn();
       w.put({ type: 'host', key: 'conformance-wrong-key', id: rid9(), secret: secret(), name: '一致性测试', platform: 'linux', version: '99.0.0', caps: ['gpake1'] });
       must((await w.next((m) => m.type === 'denied' || m.type === 'ok')).type === 'denied', '接入密钥不对也注册上了');

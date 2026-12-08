@@ -63,9 +63,13 @@ fn c444_value() -> &'static Value {
 pub fn normalize_servers_extra(text: &str) -> std::result::Result<String, String> {
     let mut out: Vec<(String, String)> = Vec::new();
     for line in text.split(|c| c == '\n' || c == ';').map(str::trim).filter(|l| !l.is_empty()) {
-        let parts: Vec<&str> = line.split_whitespace().collect();
-        if parts.len() != 2 {
-            return Err(format!("“{line}”：写成“服务器地址 接入密钥”，中间用空格隔开"));
+        let mut parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.is_empty() || parts.len() > 2 {
+            return Err(format!("“{line}”：写成“服务器地址”，那台服务器要接入密钥的话写成“服务器地址 接入密钥”"));
+        }
+        // 接入密钥可以不写（大多数服务器不要）
+        if parts.len() == 1 {
+            parts.push("");
         }
         let url = parts[0].trim_end_matches('/');
         let url = if let Some(r) = url.strip_prefix("https://") {
@@ -90,12 +94,12 @@ pub fn normalize_servers_extra(text: &str) -> std::result::Result<String, String
             return Err("最多加 4 家".into());
         }
     }
-    Ok(out.iter().map(|(u, k)| format!("{u} {k}")).collect::<Vec<_>>().join(";"))
+    Ok(out.iter().map(|(u, k)| if k.is_empty() { u.clone() } else { format!("{u} {k}") }).collect::<Vec<_>>().join(";"))
 }
 
 /// 规范写法的 `servers_extra` → (地址, 接入密钥)
 pub fn parse_servers_extra(norm: &str) -> Vec<(String, String)> {
-    norm.split(';').filter_map(|l| l.trim().split_once(' ')).map(|(u, k)| (u.to_string(), k.trim().to_string())).collect()
+    norm.split(';').map(str::trim).filter(|l| !l.is_empty()).map(|l| l.split_once(' ').unwrap_or((l, ""))).map(|(u, k)| (u.to_string(), k.trim().to_string())).collect()
 }
 
 /// 读服务方的声明（`/.well-known/superdesk`，协议第 7 节），取它的信令地址。读不到、没写就返回空，调用方按 `<地址>/ws` 连
@@ -295,7 +299,7 @@ async fn extra_once(cfg: &Config, server: &str, key: &str) -> Result<()> {
                     log::warn!("设备码 {} 在 {server} 上已被别的设备占用，在这一家改用 {id}", cfg.id);
                     return Ok(());
                 }
-                return Err(anyhow!("服务器拒绝接入：{}", m["message"].as_str().unwrap_or("接入密钥错误")));
+                return Err(anyhow!("服务器拒绝接入：{}", m["message"].as_str().unwrap_or("这台服务器要接入密钥，或者填的接入密钥不对")));
             }
             Some("pair") => {
                 let reply = if m["data"]["k"] == "guest" {
@@ -340,7 +344,7 @@ pub async fn run(mut cfg: Config) {
         }
         crate::status::set("connecting", "正在连接服务器…", 0);
         // 直连不通时，在局域网里找一台能出去的被控端借道
-        let via = if cfg.no_bridge || reachable(&cfg.server).await { None } else { crate::bridge::discover(&cfg.key).await };
+        let via = if cfg.no_bridge || reachable(&cfg.server).await { None } else { crate::bridge::discover(&crate::bridge::group(&cfg)).await };
         match &via {
             Some(b) => {
                 let eff = format!("ws://{}:{}", b.ip, b.tcp);
@@ -648,7 +652,7 @@ async fn connect_once(cfg: &mut Config, via: Option<crate::bridge::Found>) -> Re
                         break Ok(());
                     }
                     let cur = via.as_ref().unwrap().ip;
-                    let all = crate::bridge::discover_all(&cfg.key).await;
+                    let all = crate::bridge::discover_all(&crate::bridge::group(cfg)).await;
                     if let (Some(best), Some(mine)) = (all.first(), all.iter().find(|b| b.ip == cur)) {
                         // 至少好 30% 且差 20 分以上才换，避免在差不多的桥之间来回跳
                         if best.ip != cur && mine.score() - best.score() > 20.max(mine.score() * 3 / 10) {
@@ -692,7 +696,7 @@ async fn connect_once(cfg: &mut Config, via: Option<crate::bridge::Found>) -> Re
                         ice = vec![RTCIceServer {
                             urls: vec![format!("turn:{}:{}?transport=udp", b.ip, b.turn)],
                             username: crate::bridge_turn::USER.into(),
-                            credential: crate::bridge_turn::credential(&cfg.key),
+                            credential: crate::bridge_turn::credential(&crate::bridge::group(cfg)),
                             ..Default::default()
                         }];
                     }
@@ -709,7 +713,7 @@ async fn connect_once(cfg: &mut Config, via: Option<crate::bridge::Found>) -> Re
                     // 直连上线：顺便给同内网里出不去的设备当桥
                     None if !cfg.no_bridge && bridge_task.is_none() => {
                         let stun: Vec<String> = ice.iter().flat_map(|s| s.urls.iter()).filter_map(|u| u.strip_prefix("stun:")).map(|u| u.split('?').next().unwrap_or(u).to_string()).collect();
-                        bridge_task = Some(tokio::spawn(crate::bridge::serve(cfg.server.clone(), cfg.key.clone(), relay_hp, stun)));
+                        bridge_task = Some(tokio::spawn(crate::bridge::serve(cfg.server.clone(), crate::bridge::group(cfg), relay_hp, stun)));
                     }
                     None => {}
                 }
@@ -733,7 +737,7 @@ async fn connect_once(cfg: &mut Config, via: Option<crate::bridge::Found>) -> Re
                     cfg.reset_identity()?;
                     break Ok(());
                 }
-                break Err(anyhow!("服务器拒绝接入：{}", m["message"].as_str().unwrap_or("接入密钥错误")));
+                break Err(anyhow!("服务器拒绝接入：{}", m["message"].as_str().unwrap_or("这台服务器要接入密钥，或者填的接入密钥不对")));
             }
             // 验证码 / 固定密码的核对：服务器转来的控制端消息，算完原路回给它（access.rs，data.k = "guest"）
             Some("pair") => {
@@ -864,7 +868,9 @@ mod servers_extra_tests {
     fn normalize() {
         assert_eq!(normalize_servers_extra("").unwrap(), "");
         assert_eq!(normalize_servers_extra(" https://a.example.com/  k1 \nws://b:8765 k2;ws://b:8765 k3").unwrap(), "wss://a.example.com k1;ws://b:8765 k2");
-        assert!(normalize_servers_extra("ws://a:1").is_err(), "要带接入密钥");
+        assert_eq!(normalize_servers_extra("ws://a:1; ws://b:2 k").unwrap(), "ws://a:1;ws://b:2 k", "接入密钥可以不写");
+        assert_eq!(parse_servers_extra("ws://a:1;ws://b:2 k"), vec![("ws://a:1".to_string(), String::new()), ("ws://b:2".to_string(), "k".to_string())]);
+        assert!(normalize_servers_extra("ws://a:1 k extra").is_err());
         assert!(normalize_servers_extra("ftp://a k").is_err());
         assert!(normalize_servers_extra("ws://a/b k").is_err());
         let many: String = (0..5).map(|i| format!("ws://h{i}:1 k\n")).collect();
