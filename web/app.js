@@ -1270,6 +1270,13 @@ const remote = (() => {
     SD.emit('begin', device);
   }
 
+  // 加一个对方的候选。对方的中继地址晚 2 秒再用（理由同本端的中继候选）
+  function addCand(c) {
+    const mine = pc;
+    if (!forceRelay && / typ relay/.test(c.candidate || '')) { setTimeout(() => pc === mine && pc.addIceCandidate(c).catch(() => {}), RELAY_DELAY); return Promise.resolve(); }
+    return pc.addIceCandidate(c).catch((e) => { diag('rcand-error', String(e)); });
+  }
+
   async function onSignal(m) {
     if (!pc || m.sid !== sid) return;
     const d = m.data;
@@ -1293,6 +1300,8 @@ const remote = (() => {
         }
         // 无线副屏只走内网：对方描述里自带的非内网地址先剔掉（签名只管证书指纹，上面已经按原文验过）
         await pc.setRemoteDescription(LAN_ONLY ? { type: d.sdp.type, sdp: lanSdp(d.sdp.sdp) } : d.sdp);
+        // 验签期间先到的候选现在补上（见下面 candidate 分支）
+        if (pc && pc._early) { const q = pc._early; pc._early = null; diag('rcand-flush', q.length); q.forEach((c) => addCand(c)); }
         if (d.sdp.type === 'offer') {
           audio.beforeAnswer();
           const ans = await pc.createAnswer();
@@ -1306,10 +1315,10 @@ const remote = (() => {
         diag('rcand', candBrief(d.candidate));
         // 无线副屏只走内网：对方的公网地址、中继地址一概不用
         if (LAN_ONLY && !lanCand(d.candidate.candidate || '')) { diag('rcand-drop', 'not-lan'); return; }
-        // 对方的中继地址同样晚 2 秒再用（理由同上）
-        const mine = pc;
-        if (!forceRelay && / typ relay/.test(d.candidate.candidate || '')) setTimeout(() => pc === mine && pc.addIceCandidate(d.candidate).catch(() => {}), RELAY_DELAY);
-        else await pc.addIceCandidate(d.candidate);
+        // 对方的描述还没设好（验设备签名是异步的，候选常常先到）：先存着，设好描述再加。
+        // 以前这里直接加会报错、候选就丢了，对方的地址一个都不知道，只能靠对方来探测或者走中继
+        if (!pc.remoteDescription) { (pc._early = pc._early || []).push(d.candidate); return; }
+        await addCand(d.candidate);
       }
     } catch (err) {
       console.warn('signal', err);
@@ -1425,7 +1434,8 @@ const remote = (() => {
       m.displays.forEach((d, i) => {
         const b = document.createElement('button');
         b.type = 'button';
-        const isVd = d.dedi || soleVd;
+        // virt：别的会话开的虚拟屏（这个会话不能关它，所以没有 ×）
+        const isVd = d.dedi || d.virt || soleVd;
         tabTitle(b, isVd ? '虚拟屏' : d.name || (d.primary ? '主屏' : `屏幕 ${i + 1}`), d.w && d.h ? `${d.w}×${d.h}` : '', isVd && resOk ? d : null);
         b.title = label(d, i) + (d.name ? '（' + d.name + '）' : '');
         if (d.id === m.cur) b.className = 'on';
@@ -1435,7 +1445,7 @@ const remote = (() => {
         tabs.append(b);
       });
       // 虚拟屏开着、却认不出是哪一块（比如它当上了主屏）：单独给一个“虚拟屏 ×”
-      if (vdUi && vd.on && vd.phys && !closable) {
+      if (vdUi && vd.on && vd.phys && !closable && !m.displays.some((d) => d.virt)) {
         const b = document.createElement('button');
         b.type = 'button';
         b.className = 'vd-only';

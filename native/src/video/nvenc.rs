@@ -265,6 +265,8 @@ type FnLastError = unsafe extern "system" fn(*mut c_void) -> *const std::ffi::c_
 
 /// 函数表：加载一次，进程内共用
 struct Api {
+    /// 驱动支持的最高编码接口版本：(主版本 << 4) | 次版本（出错时写进日志）
+    max_ver: u32,
     open_session_ex: FnOpenSessionEx,
     get_caps: FnGetCaps,
     preset_config_ex: FnPresetConfigEx,
@@ -337,6 +339,7 @@ unsafe fn load() -> Result<Api> {
         Ok(p)
     };
     Ok(Api {
+        max_ver: v,
         open_session_ex: std::mem::transmute(f(off::FL_OPEN_SESSION_EX)?),
         get_caps: std::mem::transmute(f(off::FL_GET_ENCODE_CAPS)?),
         preset_config_ex: std::mem::transmute(f(off::FL_GET_PRESET_CONFIG_EX)?),
@@ -382,12 +385,20 @@ fn open_session(api: &Api, device: &ID3D11Device) -> Result<*mut c_void> {
     let mut enc = std::ptr::null_mut();
     let st = unsafe { (api.open_session_ex)(p.as_mut_ptr(), &mut enc) };
     if st != NV_ENC_SUCCESS || enc.is_null() {
-        // 1 = 没有编码设备、2 = 不支持的设备：多半不是 NVIDIA 显卡（或者是核显在输出）
+        // 开失败时驱动也可能已经给了句柄：照 NVIDIA 的要求关掉，否则每次重试漏一个编码会话
+        if !enc.is_null() {
+            unsafe { (api.destroy_encoder)(enc) };
+        }
         // 1 = 没有编码设备、2 = 不支持的设备：这块显卡不是 NVIDIA 的（或者是核显在输出）
         if st == 1 || st == 2 {
             unsupported!("这块显卡不是 NVIDIA 的（{st}）");
         }
-        bail!("打不开 NVIDIA 编码会话（{st}）");
+        let what = match st {
+            10 => "，显卡内存不足或同时开的编码会话太多",
+            15 => "，驱动不认这个接口版本",
+            _ => "",
+        };
+        bail!("打不开 NVIDIA 编码会话（{st}{what}；我们用接口 11.1，驱动最高 {}.{}）", api.max_ver >> 4, api.max_ver & 0xf);
     }
     Ok(enc)
 }

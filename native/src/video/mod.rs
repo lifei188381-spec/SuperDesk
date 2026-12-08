@@ -105,7 +105,7 @@ pub fn open(max_height: u32, fps: u32, kbps: u32, codec: Codec, c444: bool) -> a
     #[cfg(all(windows, not(feature = "win7")))]
     {
         let (w, h) = capture::target_size(native, max_height);
-        // 支持显卡直编的机器只走这条路：建不起来是要修的问题，报错让会话重试，不悄悄换成 Media Foundation
+        // 支持显卡直编的机器优先走这条路；建不起来会记 error 上报，这一路退回下面的 Media Foundation，不让会话没画面
         if let Some(p) = win_mf::win_nv::open(w, h, fps, kbps, codec, c444) {
             return Ok(Box::new(p?));
         }

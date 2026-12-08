@@ -332,6 +332,8 @@ impl NvState {
         let nc = if codec == Codec::H265 { NvCodec::H265 } else { NvCodec::H264 };
         let enc = match NvEncoder::new(&sub.device, w, h, fps, kbps, nc, c444) {
             Ok(e) => e,
+            // 不是“不支持”的失败：带上这个设备是哪块显卡、什么驱动，事后才查得出原因
+            Err(e) if !nvenc::is_unsupported(&e) => return Err(e.context(format!("显卡 {}", describe(&sub.device)))),
             // 这么大的画面显卡编不了 4:4:4（4:4:4 的尺寸上限比 4:2:0 小）：这一路用 4:2:0，外壳标志里照实标明
             Err(e) if c444 && nvenc::is_unsupported(&e) => {
                 log::warn!("NVENC 编不了这路 4:4:4（{e:#}），这一路用 4:2:0");
@@ -366,8 +368,31 @@ pub struct NvPipeline {
     enc_frames: u32,
 }
 
-/// 这台机器支持显卡直编就建显卡直编流水线：None = 不支持（调用方建 Media Foundation 流水线）；
-/// Some(Err) = 支持却建不起来（程序问题：报错、记 error，不悄悄换路）
+/// 设备所在的显卡：名称、厂商、驱动版本、是不是采集给的设备（写进出错日志）
+fn describe(device: &ID3D11Device) -> String {
+    use windows::Win32::Graphics::Dxgi::IDXGIDevice;
+    unsafe {
+        let Ok(adapter) = device.cast::<IDXGIDevice>().and_then(|d| d.GetAdapter()) else {
+            return "（读不到显卡信息）".into();
+        };
+        let Ok(desc) = adapter.GetDesc() else {
+            return "（读不到显卡信息）".into();
+        };
+        let name = String::from_utf16_lossy(&desc.Description[..desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len())]);
+        // 驱动版本四段各占 16 位
+        let drv = adapter.CheckInterfaceSupport(&IDXGIDevice::IID).map(|v| format!("{}.{}.{}.{}", (v >> 48) & 0xffff, (v >> 32) & 0xffff, (v >> 16) & 0xffff, v & 0xffff)).unwrap_or_else(|_| "?".into());
+        format!("{name}（厂商 {:04x}，驱动 {drv}）", desc.VendorId)
+    }
+}
+
+/// 显卡直编最近一次“支持却建不起来”的时间：之后一段时间不再试，直接走 Media Foundation
+static BROKEN_AT: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+/// 建不起来之后隔多久再试一次（显卡驱动重置、升级完成后能自己恢复）
+const BROKEN_RETRY: Duration = Duration::from_secs(300);
+
+/// 这台机器支持显卡直编就建显卡直编流水线：None = 这一路不走显卡直编（调用方建 Media Foundation 流水线）。
+/// 支持却建不起来是要修的问题：记 error（会带整包日志上报），但不让会话没有画面——这一路退回 Media Foundation，
+/// 过一阵再建流水线时重试
 pub fn open(w: u32, h: u32, fps: u32, kbps: u32, codec: Codec, c444: bool) -> Option<Result<NvPipeline>> {
     if disabled() {
         log::info!("不走显卡直编：已用环境变量 SUPERDESK_GPU=0 关闭");
@@ -378,9 +403,14 @@ pub fn open(w: u32, h: u32, fps: u32, kbps: u32, codec: Codec, c444: bool) -> Op
         log::debug!("不走显卡直编：{why}");
         return None;
     }
+    if BROKEN_AT.lock().unwrap().is_some_and(|t| t.elapsed() < BROKEN_RETRY) {
+        log::debug!("不走显卡直编：刚才建不起来，过一阵再试");
+        return None;
+    }
     prepare_thread();
     match NvState::new(w, h, fps, kbps, codec, c444) {
         Ok(nv) => {
+            *BROKEN_AT.lock().unwrap() = None;
             log::info!("显卡直编流水线：{w}x{h} @{fps}fps {kbps}kbps，{}", nv.enc.name());
             Some(Ok(NvPipeline {
                 nv: Some(nv),
@@ -410,8 +440,9 @@ pub fn open(w: u32, h: u32, fps: u32, kbps: u32, codec: Codec, c444: bool) -> Op
             None
         }
         Err(e) => {
-            log::error!("显卡直编建不起来：{e:#}");
-            Some(Err(e.context("显卡直接编码启动失败")))
+            *BROKEN_AT.lock().unwrap() = Some(Instant::now());
+            log::error!("显卡直编建不起来，这一路退回 Media Foundation（没有真彩），{} 分钟后再试：{e:#}", BROKEN_RETRY.as_secs() / 60);
+            None
         }
     }
 }

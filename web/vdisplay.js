@@ -37,6 +37,7 @@ window.vdFit = (() => {
   const save = () => { try { localStorage.setItem(KEY, JSON.stringify(store)); } catch {} };
   const mobile = matchMedia('(pointer: coarse)').matches && Math.min(screen.width, screen.height) < 900;
   let send = null, attached = false, timer = 0, lastSent = '', info = null, ro = null;
+  let pinned = {};   // 这次连接里各方向已经用过的尺寸（见 viewport）
   // 飞行记录仪（telemetry.js）：模式切换、每次发给被控端的尺寸、收到的结果都记一条（vd.*）。只是记录，没有它一切照常
   const sdt = (fn, ...a) => { try { const t = window.SDT; if (t && typeof t[fn] === 'function') return t[fn](...a); } catch {} };
   // 发给被控端并记一条（why：是哪条路径发的）
@@ -78,7 +79,12 @@ window.vdFit = (() => {
         if (w > 50 && h > 50 && (h >= w) === wantP) { store.fixed[fk] = { w, h }; save(); }
       }
       const base = { dpr, mobile: true, portrait: wantP, follow: true, orient: wantP ? 'portrait' : 'landscape' };
-      if (store.fixed[fk]) return { ...store.fixed[fk], ...base };
+      // 这次连接里同一个方向只许变大、不许变小：有的浏览器（小米平板）一弹键盘就退出全屏，
+      // 可用区域按“带地址栏”的那一份算，虚拟屏跟着缩一圈，收起键盘又变回去，对方的屏被来回重建。
+      // 变大（比如连上之后才进全屏）照常跟
+      const pk = (wantP ? 'p' : 'l') + (rotated ? 'r' : ''), f = store.fixed[fk];
+      if (f && (!pinned[pk] || f.w * f.h > pinned[pk].w * pinned[pk].h)) pinned[pk] = { w: f.w, h: f.h };
+      if (pinned[pk]) return { ...pinned[pk], ...base };
       // 还量不到：先按整块屏幕（pending：稍后量到了再发一次）
       const a = Math.min(screen.width, screen.height), b = Math.max(screen.width, screen.height);
       const [w, h] = wantP ? [a, b] : [b, a];
@@ -326,6 +332,7 @@ window.vdFit = (() => {
     attached = false;
     send = null;
     info = null;
+    pinned = {};
     lastSent = '';
     manual = false;
     askedConn = false;

@@ -862,8 +862,14 @@
                 if (di2 != null) d.gapSd = r1(Math.sqrt(Math.max(0, di2 / dDec - mean * mean)) * 1000);
               }
             })();
-            // 卡住的判定：帧率很低，而且不是“画面本来就没变”——收到了帧却一帧没解出来，或者冻结次数在涨
-            if (fps < 5 && ((dRcv != null && dRcv > 0 && dDec === 0) || dFreeze > 0)) streak++; else streak = 0;
+            // 卡住的判定：帧率很低，而且不是“画面本来就没变”。
+            // 画面不动时被控端每两秒才发一帧，浏览器把每一帧都算成一次“冻结”（帧间隔远大于平均值），
+            // 所以冻结次数在涨不能单独当证据——线上 36 次 rtc.stall 里 30 次是这种误报。要同时有下面之一才算：
+            //   收到了帧却一帧没解出来；收到的帧不少、解出来的不到一半；冻结的同时在丢包。
+            // 页面在后台时浏览器会停掉解码，也不算。
+            var rcvRate = dRcv == null ? 0 : dRcv / dt;
+            var stuck = (dRcv != null && dRcv > 0 && dDec === 0) || (rcvRate >= 5 && dDec < dRcv * 0.5) || (dFreeze > 0 && loss >= 3);
+            if (fps < 5 && stuck && !document.hidden) streak++; else streak = 0;
           }
           prev = cur;
           d.fps = r1(fps); d.w = inb.frameWidth; d.h = inb.frameHeight;

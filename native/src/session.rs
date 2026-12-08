@@ -1638,6 +1638,15 @@ fn display_info(sel: &crate::displays::Selection, sid_key: &str, error: Option<S
             }
         }
     }
+    // 别的会话开的虚拟屏（macOS 上每个会话各开各的）：标出来，控制端显示成“虚拟屏”而不是一块普通的外接显示器
+    if let Some(list) = d["displays"].as_array_mut() {
+        for x in list.iter_mut() {
+            let id = x["id"].as_str().map(str::to_string).or_else(|| x["id"].as_u64().map(|n| n.to_string())).unwrap_or_default();
+            if x["dedi"] != json!(true) && crate::vdisplay::is_virtual(&id) {
+                x["virt"] = json!(true);
+            }
+        }
+    }
     let mut v = json!({ "t": "info", "displays": d["displays"], "cur": d["cur"], "modes": modes, "now": [w, h],
         "vd": crate::vdisplay::status() });
     if let Some(e) = error {
