@@ -72,7 +72,7 @@ onBeforeUnmount(() => ro?.disconnect());
           </template>
         </div>
       </n-scrollbar></div>
-      <div class="panebox"><a class="back" @click="paneOpen = false">‹ 设备列表</a><n-scrollbar class="pane">
+      <div class="panebox"><a class="back" @click="paneOpen = false">‹ 设备列表</a><n-scrollbar class="pane" content-style="padding-right:14px">
         <div v-if="!cur" class="empty">在左边选一台设备。<br><br>在另一台电脑上装好 SuperDesk 并登录同一个账号，它就会出现在左边；也可以在“首页”输入设备码直接连接。</div>
         <device-pane v-else :key="cur.id" :d="cur" />
       </n-scrollbar></div>
@@ -85,9 +85,11 @@ onBeforeUnmount(() => ro?.disconnect());
 /* 设备列表：最宽 340px，窗口变窄时先缩列表（最窄 180px），右边详情至少 380px，免得卡片里的标题、标签挤在一起。数值和脚本里的 TREE_* / PANE_MIN 一致 */
 .treebox{flex:0 1 340px;min-width:180px;max-width:340px;height:100%}
 .tree{height:100%;background:var(--card);border:1px solid var(--line);border-radius:12px}
-.panebox{flex:1 1 0;min-width:380px;height:100%}
+/* 详情区的滚动条放在内容右边单独留出的 14px 里（整块往右伸 14px，内容宽度不变），不压在卡片边上 */
+.panebox{flex:1 1 0;min-width:380px;height:100%;margin-right:-14px}
 .devs.noip .ip{display:none}
-.tin{padding:8px}
+/* 右边多留一点给滚动条，免得压在行上 */
+.tin{padding:8px 13px 8px 8px}
 .tg{display:flex;align-items:center;gap:6px;padding:8px 8px 4px;font-size:12px;font-weight:600;color:var(--muted);cursor:pointer}
 .tg i,.fold{font-style:normal;width:12px;display:inline-block;text-align:center;font-size:10px;color:var(--muted);flex:none}
 .tr{display:flex;align-items:flex-start;gap:7px;padding:7px 8px;border-radius:8px;cursor:pointer;transition:background .12s}

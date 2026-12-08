@@ -59,14 +59,17 @@ function del(x) {
 }
 
 // ---------- 添加 ----------
-const form = ref(false), fName = ref(''), fKind = ref('forward'), fTarget = ref(''), msg = ref(''), busy = ref(false);
-const KINDS = [{ label: '端口转发：本机端口 → 对方内网地址', value: 'forward' }, { label: 'SOCKS5 代理：访问对方整个内网', value: 'socks' }];
+const form = ref(false), fName = ref(''), fKind = ref('forward'), fPort = ref(''), fTarget = ref(''), msg = ref(''), busy = ref(false);
+const KINDS = [{ label: '端口转发', value: 'forward' }, { label: 'SOCKS5 代理', value: 'socks' }];
+const KIND_TIP = { forward: '把对方内网里的一个地址“搬”到本机的端口上', socks: '在本机开一个代理，经它访问对方的整个内网' };
 async function add() {
+  // 本机端口：不填由程序随机分配（传 0），填了就固定用它
+  const p = fPort.value.trim();
+  if (p && !(/^\d{1,5}$/.test(p) && +p >= 1024 && +p <= 65535)) { msg.value = '本机端口请填 1024–65535 之间的数字，或者留空随机分配'; return; }
   busy.value = true; msg.value = '';
   try {
-    // 本机端口由程序随机分配（传 0），添加后显示在卡片上
-    await invoke('tunnel_add', { kind: fKind.value, device: props.d.id, localPort: 0, target: fTarget.value, name: fName.value });
-    fTarget.value = fName.value = ''; form.value = false; toast('隧道已添加，本机端口已自动分配');
+    await invoke('tunnel_add', { kind: fKind.value, device: props.d.id, localPort: p ? +p : 0, target: fTarget.value, name: fName.value });
+    fTarget.value = fName.value = fPort.value = ''; form.value = false; toast(p ? '隧道已添加，本机端口 ' + p : '隧道已添加，本机端口已自动分配');
   } catch (e) { msg.value = String(e); }
   busy.value = false; refreshTunnels();
 }
@@ -77,9 +80,15 @@ async function add() {
     <div class="sec">端口隧道<small>{{ list.length ? `${list.length} 条` : '' }}</small><span class="grow"></span><n-button text type="primary" size="small" @click="form = true; msg = ''">+ 添加隧道</n-button></div>
     <n-card v-if="form" size="small" style="margin-bottom:10px">
       <div class="frm">
-        <label style="width:160px">名称（可不填）<n-input v-model:value="fName" :maxlength="30" placeholder="例如：财务数据库" /></label>
-        <label style="flex:1;min-width:230px">类型<n-select v-model:value="fKind" :options="KINDS" /></label>
-        <label v-if="fKind !== 'socks'" style="flex:1;min-width:170px">对方内网的目标<n-input v-model:value="fTarget" placeholder="192.168.1.50:3389" :input-props="{ spellcheck: false }" @keydown.enter="add" /></label>
+        <label style="flex:1;min-width:130px">名称（可不填）<n-input v-model:value="fName" :maxlength="30" placeholder="例如：财务数据库" /></label>
+        <label style="width:136px">类型<n-select v-model:value="fKind" :options="KINDS" /></label>
+      </div>
+      <div class="frm" style="margin-top:8px">
+        <label style="width:112px">本机端口<n-input v-model:value="fPort" :maxlength="5" placeholder="不填则随机" :input-props="{ spellcheck: false, inputmode: 'numeric' }" @keydown.enter="add" /></label>
+        <label v-if="fKind !== 'socks'" style="flex:1;min-width:150px">对方内网的目标<n-input v-model:value="fTarget" placeholder="192.168.1.50:3389" :input-props="{ spellcheck: false }" @keydown.enter="add" /></label>
+      </div>
+      <div class="frm act">
+        <span class="tip">{{ KIND_TIP[fKind] }}</span>
         <n-button type="primary" :loading="busy" @click="add">添加</n-button><n-button @click="form = false">取消</n-button>
       </div>
       <p class="err">{{ msg }}</p>
@@ -106,6 +115,8 @@ async function add() {
 <style scoped>
 .frm{display:flex;align-items:flex-end;gap:8px;flex-wrap:wrap}
 .frm label{display:flex;flex-direction:column;gap:4px;font-size:12.5px;color:var(--muted)}
+.frm.act{margin-top:12px;align-items:center;flex-wrap:nowrap}
+.tip{flex:1;min-width:0;font-size:12px;line-height:1.4;color:var(--muted)}
 .tcards{display:grid;grid-template-columns:repeat(auto-fill,minmax(270px,1fr));gap:10px}
 .tcard{position:relative;display:flex;gap:12px;align-items:center;background:var(--card);border:1px solid var(--line);border-radius:12px;padding:12px 14px;transition:border-color .15s,box-shadow .15s}
 .tcard:hover{border-color:rgba(163,41,49,.55);box-shadow:0 4px 14px rgba(0,0,0,.25)}
