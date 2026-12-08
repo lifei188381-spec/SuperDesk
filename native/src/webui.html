@@ -1,0 +1,266 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="X-UA-Compatible" content="IE=edge">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SuperDesk 本机管理</title>
+<!-- 不依赖任何框架，脚本按 ES5 写：Windows 7 自带的 IE 也要能开（登录那一步除外，见下） -->
+<style>
+body { margin: 0; font: 14px/1.6 "Microsoft YaHei", "PingFang SC", "Segoe UI", Arial, sans-serif; background: #f3f4f6; color: #1f2937; }
+.wrap { max-width: 720px; margin: 0 auto; padding: 16px; }
+h1 { font-size: 18px; margin: 8px 0 4px; }
+.sub { color: #6b7280; margin-bottom: 12px; }
+.card { background: #fff; border: 1px solid #e5e7eb; border-radius: 6px; padding: 14px 16px; margin-bottom: 12px; }
+.card h2 { font-size: 15px; margin: 0 0 10px; }
+.row { margin: 8px 0; overflow: hidden; }
+.row label.k { float: left; width: 110px; color: #6b7280; padding-top: 5px; }
+.row .v { margin-left: 118px; }
+.big { font-size: 24px; font-family: Consolas, Menlo, monospace; letter-spacing: 2px; }
+.hint { color: #6b7280; font-size: 12px; margin-top: 2px; }
+input[type=text], input[type=password], select, textarea { width: 100%; max-width: 420px; box-sizing: border-box; padding: 6px 8px; border: 1px solid #d1d5db; border-radius: 4px; font: inherit; background: #fff; }
+textarea { height: 64px; font-family: Consolas, Menlo, monospace; font-size: 12px; }
+button { padding: 6px 16px; border: 1px solid #2563eb; background: #2563eb; color: #fff; border-radius: 4px; font: inherit; cursor: pointer; }
+button.plain { background: #fff; color: #374151; border-color: #d1d5db; }
+button[disabled] { opacity: .6; cursor: default; }
+.ok { color: #15803d; } .bad { color: #b91c1c; } .warn { color: #b45309; }
+.dot { display: inline-block; width: 8px; height: 8px; border-radius: 4px; background: #9ca3af; margin-right: 6px; }
+.dot.on { background: #16a34a; } .dot.off { background: #dc2626; }
+#msg { margin: 8px 0; min-height: 20px; }
+.right { float: right; }
+table { border-collapse: collapse; width: 100%; } td, th { text-align: left; padding: 4px 8px 4px 0; border-bottom: 1px solid #f3f4f6; }
+.hide { display: none; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>SuperDesk 本机管理 <span id="who" class="sub"></span></h1>
+  <div class="sub" id="ver"></div>
+
+  <div id="login" class="card hide">
+    <h2>登录</h2>
+    <div id="loginForm">
+      <div class="row"><label class="k" for="pw">管理密码</label><div class="v"><input type="password" id="pw" autocomplete="current-password"></div></div>
+      <div class="row"><div class="v"><button id="loginBtn" type="button">登录</button></div></div>
+      <div class="hint">密码不会在网络上传输；但这个页面本身是明文 HTTP，请只在可信的内网里使用。</div>
+    </div>
+    <div id="loginMsg" class="bad"></div>
+  </div>
+
+  <div id="main" class="hide">
+    <div class="card">
+      <h2>这台设备 <button class="plain right" id="logoutBtn" type="button">退出</button></h2>
+      <div class="row"><label class="k">设备码</label><div class="v big" id="sId"></div></div>
+      <div class="row" id="rowCode"><label class="k">验证码</label><div class="v"><span class="big" id="sCode"></span><div class="hint" id="sCodeHint"></div></div></div>
+      <div class="row"><label class="k">状态</label><div class="v"><span class="dot" id="sDot"></span><span id="sState"></span></div></div>
+      <div class="row"><label class="k">系统</label><div class="v" id="sOs"></div></div>
+      <div class="row"><label class="k">身份指纹</label><div class="v" id="sFp"></div></div>
+      <div class="hint" id="sNoScreen"></div>
+    </div>
+
+    <div class="card">
+      <h2>连接</h2>
+      <div class="row"><label class="k" for="fName">名称</label><div class="v"><input type="text" id="fName" maxlength="40"></div></div>
+      <div class="row"><label class="k" for="fServer">服务器</label><div class="v"><input type="text" id="fServer" placeholder="ws://example.com:8765"></div></div>
+      <div class="row"><label class="k" for="fKey">接入密钥</label><div class="v"><input type="password" id="fKey" autocomplete="off"><div class="hint" id="fKeyHint"></div></div></div>
+    </div>
+
+    <div class="card">
+      <h2>谁能连进来</h2>
+      <div class="row"><label class="k" for="fMode">访问方式</label><div class="v">
+        <select id="fMode">
+          <option value="temp">验证码（每次启动换一个）</option>
+          <option value="both">验证码或固定密码</option>
+          <option value="fixed">只用固定密码</option>
+          <option value="off">不接受（只有同账号的设备能连）</option>
+        </select></div></div>
+      <div class="row"><label class="k" for="fPass">固定密码</label><div class="v"><input type="password" id="fPass" autocomplete="new-password"><div class="hint" id="fPassHint"></div></div></div>
+      <div class="row"><label class="k">允许的功能</label><div class="v">
+        <label><input type="checkbox" id="fTerm"> 远程终端</label>
+        <label><input type="checkbox" id="fTunnel"> 端口隧道</label>
+        <label><input type="checkbox" id="fBridge"> 内网桥接</label>
+        <div class="hint">远程终端等于把这台机器的命令行交给能连进来的人；只想让别人用隧道时请关掉它。</div></div></div>
+    </div>
+
+    <div class="card">
+      <h2>组网</h2>
+      <div class="row"><label class="k">开关</label><div class="v"><label><input type="checkbox" id="fNet"> 加入组网</label> <span id="netInfo" class="hint"></span></div></div>
+      <div id="netPeers"></div>
+    </div>
+
+    <div class="card">
+      <h2>高级</h2>
+      <div class="row"><label class="k" for="fIce">打洞 / 中继</label><div class="v"><textarea id="fIce" placeholder="stun:主机:3478；或 turn:主机:3478 用户名 口令。多条用分号隔开"></textarea></div></div>
+      <div class="row"><label class="k" for="fExtra">另外挂靠</label><div class="v"><textarea id="fExtra" placeholder="ws://另一家:8765 接入密钥。多条用分号隔开"></textarea></div></div>
+      <div class="row"><label class="k" for="fWebui">管理页</label><div class="v">
+        <select id="fWebui"><option value="local">只有本机能打开</option><option value="lan">内网的机器也能打开（要管理密码）</option></select></div></div>
+      <div class="row"><label class="k" for="fAdmin">管理密码</label><div class="v"><input type="password" id="fAdmin" autocomplete="new-password"><div class="hint" id="fAdminHint"></div></div></div>
+    </div>
+
+    <div class="card">
+      <button id="saveBtn" type="button">保存</button>
+      <span id="msg"></span>
+      <div class="hint">改了名称、服务器、访问方式这些设置后，被控端会重新上线，正在进行的连接会断开。</div>
+    </div>
+  </div>
+</div>
+
+<script>
+(function () {
+  var $ = function (id) { return document.getElementById(id); };
+  var show = function (id, on) { $(id).className = $(id).className.replace(/\s*hide/g, '') + (on ? '' : ' hide'); };
+  var text = function (id, s) { var e = $(id); e.innerHTML = ''; e.appendChild(document.createTextNode(s == null ? '' : String(s))); };
+  var hello = null, cur = null, dirty = false;
+
+  function api(method, path, body, done) {
+    var x = new XMLHttpRequest();
+    x.open(method, path + (method === 'GET' ? (path.indexOf('?') < 0 ? '?' : '&') + '_=' + new Date().getTime() : ''), true);
+    if (method === 'POST') { x.setRequestHeader('Content-Type', 'application/json'); x.setRequestHeader('X-SD', '1'); }
+    x.onreadystatechange = function () {
+      if (x.readyState !== 4) return;
+      var d = null;
+      try { d = JSON.parse(x.responseText); } catch (e) {}
+      done(x.status, d || {});
+    };
+    x.send(body ? JSON.stringify(body) : null);
+  }
+
+  // ---------- 登录 ----------
+  function start() {
+    api('GET', '/api/hello', null, function (code, d) {
+      if (code !== 200) { show('login', true); text('loginMsg', '连不上这台设备的管理接口'); return; }
+      hello = d;
+      text('who', d.name ? '· ' + d.name : '');
+      text('ver', '版本 ' + d.version);
+      if (d.authed) { show('login', false); show('main', true); refresh(true); return; }
+      show('main', false); show('login', true);
+      if (!d.hasPass) { show('loginForm', false); text('loginMsg', '这台设备还没有设管理密码，只能在它本机上打开管理页（在那台机器上运行 superdesk，或双击 SuperDesk 图标）。'); return; }
+      if (typeof BigInt !== 'function' || typeof Promise !== 'function') { show('loginForm', false); text('loginMsg', '这个浏览器太旧，没法安全地登录。请换用新版的 Chrome、Edge 或 Firefox；或者在设备本机上打开管理页（不用密码）。'); return; }
+      if (!window.SDPAIR) { var s = document.createElement('script'); s.src = '/pair.js'; document.body.appendChild(s); }
+    });
+  }
+  var hex = function (u8) { var s = ''; for (var i = 0; i < u8.length; i++) s += (u8[i] < 16 ? '0' : '') + u8[i].toString(16); return s; };
+  var b64u = function (u8) { var s = ''; for (var i = 0; i < u8.length; i++) s += String.fromCharCode(u8[i]); return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, ''); };
+  function login() {
+    var pass = $('pw').value;
+    if (!pass) return;
+    if (!window.SDPAIR || !window.SDID) { text('loginMsg', '登录组件还没加载好，稍等再点一次'); return; }
+    $('loginBtn').disabled = true; text('loginMsg', '');
+    var fail = function (why) { $('loginBtn').disabled = false; text('loginMsg', why); };
+    // 密码不上网：先在本地算成和设备存的同一个哈希，再拿它和设备做一轮核对（CPace），网上只走随机数和确认码
+    var ctl = b64u(crypto.getRandomValues(new Uint8Array(32)));
+    SDID._digest('SHA-256', new TextEncoder().encode('superdesk-access|' + hello.salt + '|' + pass)).then(function (h) {
+      return SDPAIR.beginAs('admin', 'f:' + hex(h), 'webui', ctl);
+    }).then(function (b) {
+      api('POST', '/api/login', b.msg, function (code, m) {
+        if (code !== 200) return fail(m.error || '登录失败');
+        SDPAIR.answer(b.st, m).then(function (a) {
+          api('POST', '/api/login', a.msg, function (code2, r) {
+            if (code2 !== 200) return fail(r.error || '管理密码不对');
+            $('pw').value = ''; $('loginBtn').disabled = false; start();
+          });
+        }, function (e) { fail(e && e.wrong ? '管理密码不对' : (e && e.message) || '登录失败'); });
+      });
+    }, function (e) { fail((e && e.message) || '登录失败'); });
+  }
+  $('loginBtn').onclick = login;
+  $('pw').onkeydown = function (e) { e = e || window.event; if (e.keyCode === 13) login(); };
+  $('logoutBtn').onclick = function () { api('POST', '/api/logout', {}, function () { location.reload(); }); };
+
+  // ---------- 状态 ----------
+  var STATES = { online: '已连上服务器', busy: '已连上服务器，正在被使用', offline: '还没连上服务器', connecting: '正在连接服务器', stopped: '被控端没有在运行' };
+  function fill(s, form) {
+    cur = s;
+    text('sId', String(s.id || '').replace(/(\d{3})(?=\d)/g, '$1 '));
+    var m = s.access.mode;
+    show('rowCode', m === 'temp' || m === 'both');
+    text('sCode', s.access.code || '——');
+    text('sCodeHint', m === 'both' ? '也可以用固定密码' : '每次启动会换');
+    var st = String(s.state || '');
+    $('sDot').className = 'dot ' + (st === 'online' || st === 'busy' ? 'on' : 'off');
+    text('sState', (STATES[st] || st || '未知') + (s.message ? '（' + s.message + '）' : ''));
+    text('sOs', (s.os || s.platform) + ' · SuperDesk ' + s.version);
+    text('sFp', s.fp);
+    text('sNoScreen', s.screen ? '' : '这台设备没有画面：别人连上来只能用远程终端、文件传输、端口隧道和组网。');
+    var n = s.net || {};
+    text('netInfo', !n.supported ? '（这台机器不支持：需要管理员权限和虚拟网卡）' : n.ip ? '本机虚拟地址 ' + n.ip : '');
+    $('fNet').disabled = !n.supported;
+    var peers = n.peers || [], h = '';
+    if (peers.length) {
+      h = '<table><tr><th>设备</th><th>虚拟地址</th><th>链路</th></tr>';
+      for (var i = 0; i < peers.length; i++) h += '<tr><td></td><td></td><td></td></tr>';
+      h += '</table>';
+    }
+    $('netPeers').innerHTML = h;
+    var cells = $('netPeers').getElementsByTagName('td');
+    for (var j = 0; j < peers.length; j++) {
+      var p = peers[j];
+      cells[j * 3].appendChild(document.createTextNode(p.name || p.id || ''));
+      cells[j * 3 + 1].appendChild(document.createTextNode(p.ip || ''));
+      cells[j * 3 + 2].appendChild(document.createTextNode(p.state || p.path || (p.on ? '在线' : '未连接')));
+    }
+    if (!form) return;
+    $('fName').value = s.name || ''; $('fServer').value = s.server || ''; $('fKey').value = '';
+    text('fKeyHint', s.hasKey ? '已设置。留空表示不改' : '还没有设置');
+    $('fMode').value = m; $('fPass').value = '';
+    text('fPassHint', s.access.fixed ? '已设置。留空表示不改' : '还没有设置（至少 6 位）');
+    $('fTerm').checked = !!s.term; $('fTunnel').checked = !!s.tunnel; $('fBridge').checked = !!s.bridge;
+    $('fNet').checked = !!n.want;
+    $('fIce').value = s.iceExtra || ''; $('fExtra').value = s.serversExtra || '';
+    $('fWebui').value = s.webui === 'lan' ? 'lan' : 'local'; $('fAdmin').value = '';
+    text('fAdminHint', s.hasAdminPass ? '已设置。留空表示不改' : '还没有设置（至少 8 位）。没设时只有本机能打开管理页');
+    dirty = false;
+  }
+  function refresh(form) {
+    api('GET', '/api/state', null, function (code, d) {
+      if (code === 401) { show('main', false); start(); return; }
+      if (code !== 200) return;
+      fill(d, form || !cur);
+    });
+  }
+  var inputs = document.getElementById('main').getElementsByTagName('*');
+  for (var i = 0; i < inputs.length; i++) if (/^(INPUT|SELECT|TEXTAREA)$/.test(inputs[i].tagName)) inputs[i].onchange = function () { dirty = true; };
+  setInterval(function () { if (cur && $('main').className.indexOf('hide') < 0) refresh(false); }, 5000);
+
+  // ---------- 保存 ----------
+  function note(cls, s) { $('msg').className = cls; text('msg', s); }
+  $('saveBtn').onclick = function () {
+    if (!cur) return;
+    var b = {}, v;
+    if ((v = $('fName').value) !== (cur.name || '')) b.name = v;
+    if ((v = $('fServer').value) !== (cur.server || '')) b.server = v;
+    if ($('fKey').value) b.key = $('fKey').value;
+    if ($('fMode').value !== cur.access.mode) b.accessMode = $('fMode').value;
+    if ($('fPass').value) b.accessPass = $('fPass').value;
+    if ($('fTerm').checked !== !!cur.term) b.term = $('fTerm').checked;
+    if ($('fTunnel').checked !== !!cur.tunnel) b.tunnel = $('fTunnel').checked;
+    if ($('fBridge').checked !== !!cur.bridge) b.bridge = $('fBridge').checked;
+    if ($('fNet').checked !== !!(cur.net || {}).want) b.net = $('fNet').checked;
+    if ((v = $('fIce').value) !== (cur.iceExtra || '')) b.iceExtra = v;
+    if ((v = $('fExtra').value) !== (cur.serversExtra || '')) b.serversExtra = v;
+    if ($('fWebui').value !== (cur.webui === 'lan' ? 'lan' : 'local')) b.webui = $('fWebui').value;
+    if ($('fAdmin').value) b.adminPass = $('fAdmin').value;
+    var any = false; for (var k in b) if (b.hasOwnProperty(k)) any = true;
+    if (!any) return note('hint', '没有改动');
+    if (b.webui === 'lan' && !cur.hasAdminPass && !b.adminPass) return note('bad', '对内网开放前，先设一个管理密码');
+    $('saveBtn').disabled = true; note('hint', '正在保存…');
+    api('POST', '/api/set', b, function (code, d) {
+      $('saveBtn').disabled = false;
+      if (code !== 200) return note('bad', d.error || '保存失败');
+      if (!d.restart) { note('ok', '已保存'); refresh(true); return; }
+      note('warn', '已保存，被控端正在重新上线…');
+      // 被控端重启后会话没了：本机打开的要重新从 superdesk 命令（或图标）进，内网登录的重新输密码
+      var tries = 0, t = setInterval(function () {
+        api('GET', '/api/hello', null, function (c) {
+          if (c === 200) { clearInterval(t); location.reload(); }
+          else if (++tries > 30) { clearInterval(t); note('bad', '被控端没有重新起来。它没装成服务的话，要手动再启动一次'); }
+        });
+      }, 2000);
+    });
+  };
+
+  start();
+})();
+</script>
+</body>
+</html>

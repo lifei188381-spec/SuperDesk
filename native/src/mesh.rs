@@ -813,7 +813,11 @@ pub fn supported() -> bool {
     {
         crate::mesh_win::available()
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        crate::mesh_linux::available()
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         false
     }
@@ -847,7 +851,11 @@ fn real_env(cfg: &crate::config::Config) -> Env {
             {
                 crate::mesh_win::open(_ip, _bits)
             }
-            #[cfg(not(windows))]
+            #[cfg(target_os = "linux")]
+            {
+                crate::mesh_linux::open(_ip, _bits)
+            }
+            #[cfg(not(any(windows, target_os = "linux")))]
             {
                 Err(anyhow!("这个系统的组网还没做"))
             }

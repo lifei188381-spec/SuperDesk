@@ -83,6 +83,14 @@ pub struct Config {
     /// 隐私屏上的文字（“提示文字”“请勿打扰”用；空就用默认）
     #[serde(default)]
     pub privacy_text: String,
+    /// 本机管理页（webui.rs）：lan 对内网开放（Linux 默认）/ local 只本机能开（其它不带界面的版本默认）/ off 不开
+    #[serde(default)]
+    pub webui: String,
+    /// 管理页的管理密码（哈希和盐，不存明文）。从内网别的机器打开管理页时要它；没设就只有本机能进
+    #[serde(default)]
+    pub admin_hash: String,
+    #[serde(default)]
+    pub admin_salt: String,
     /// 设为 true：不向服务器上传诊断数据（日志、崩溃记录、环境信息）。本机的日志文件和内存里的记录不受影响
     #[serde(default)]
     pub no_telemetry: bool,
@@ -182,6 +190,16 @@ impl Config {
         }
     }
 
+    pub fn set_admin_pass(&mut self, pass: &str) {
+        if pass.is_empty() {
+            self.admin_hash.clear();
+            self.admin_salt.clear();
+        } else {
+            self.admin_salt = new_secret();
+            self.admin_hash = crate::access::hash(&self.admin_salt, pass);
+        }
+    }
+
     /// 设备码被占用时换一套新的身份
     pub fn reset_identity(&mut self) -> Result<()> {
         self.id = new_id();
@@ -264,6 +282,13 @@ pub fn load_at(p: &std::path::Path) -> Result<Config> {
     }
     if let Some(v) = arg("--access-mode").filter(|v| matches!(v.as_str(), "temp" | "fixed" | "both" | "off")) {
         cfg.access_mode = v;
+    }
+    if let Some(v) = arg("--webui").filter(|v| matches!(v.as_str(), "lan" | "local" | "off")) {
+        cfg.webui = v;
+    }
+    // --admin-pass：管理页的管理密码，同样只存加盐哈希；给空串表示清掉（清掉后只有本机能进管理页）
+    if let Some(v) = arg("--admin-pass") {
+        cfg.set_admin_pass(&v);
     }
     // --access-pass 明文只在命令行里出现一次，落盘的是加盐哈希；给空串表示清掉固定密码
     if let Some(v) = arg("--access-pass") {

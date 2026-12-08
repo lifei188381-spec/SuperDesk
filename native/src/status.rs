@@ -217,7 +217,11 @@ fn os_version_now() -> String {
 
 #[cfg(not(any(target_os = "macos", windows)))]
 fn os_version_now() -> String {
-    std::env::consts::OS.to_string()
+    // 发行版的名字和版本（如 "Ubuntu 24.04.1 LTS"）：/etc/os-release 的 PRETTY_NAME
+    let pretty = std::fs::read_to_string("/etc/os-release").ok().and_then(|t| {
+        t.lines().find_map(|l| l.strip_prefix("PRETTY_NAME=").map(|v| v.trim().trim_matches('"').to_string()))
+    });
+    pretty.filter(|v| !v.is_empty()).unwrap_or_else(|| std::env::consts::OS.to_string())
 }
 
 /// 被控端的环境指纹：注册成功后随第一批诊断数据发给服务器（等同网页端的 env）。

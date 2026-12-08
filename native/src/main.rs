@@ -24,11 +24,18 @@ mod flight;
 mod gamepad;
 #[cfg(feature = "ui")]
 mod ft;
+#[cfg(not(target_os = "linux"))]
+mod input;
+// Linux 版只做服务器被控，没有画面也不注入键鼠：同样的接口，什么都不做
+#[cfg(target_os = "linux")]
+#[path = "input_linux.rs"]
 mod input;
 mod keymap;
 mod mesh;
 #[cfg(windows)]
 mod mesh_win;
+#[cfg(target_os = "linux")]
+mod mesh_linux;
 mod mux;
 #[cfg(all(any(windows, target_os = "macos"), feature = "ui"))]
 mod ndec;
@@ -73,6 +80,7 @@ mod video;
 #[cfg(target_os = "macos")]
 mod winapp_mac;
 mod wallpaper;
+mod webui;
 // 远程开机（代发魔术包、上报网卡）和常用软件快捷启动
 mod wol;
 mod apps;
@@ -129,6 +137,8 @@ fn run_agent() -> anyhow::Result<()> {
     access::init(&cfg);
     wallpaper::spawn(&cfg);
     status::spawn_refresher();
+    // 本机管理页（不带界面的版本用它看状态、改设置）
+    webui::spawn(&cfg);
     // 守住本机显示设置：没有远程会话时被别的程序改了，记下来让本机的人决定恢复还是保留
     vdisplay::spawn_guard_watch();
     if cfg.server.is_empty() || cfg.key.is_empty() {
@@ -179,7 +189,17 @@ fn main() -> anyhow::Result<()> {
     {
         // 装成登录自启 / 移除。可以和 --server --key 一起用，先把配置存好
         if has("--install") {
-            config::load()?;
+            #[allow(unused_mut)]
+            let mut cfg = config::load()?;
+            // 管理页对内网开放（Linux 默认）而还没有管理密码：生成一个，只在这里显示一次
+            #[cfg(target_os = "linux")]
+            if webui::mode(&cfg) == "lan" && cfg.admin_hash.is_empty() {
+                use base64::Engine;
+                let pass = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(rand::random::<[u8; 9]>());
+                cfg.set_admin_pass(&pass);
+                cfg.save()?;
+                println!("管理页的管理密码：{pass}\n（只显示这一次，请记下来；从内网别的机器打开管理页时要用。可以在管理页里改，或者重新安装时加 --admin-pass 新密码）");
+            }
             return service::install();
         }
         if has("--uninstall") {
@@ -470,10 +490,22 @@ fn main() -> anyhow::Result<()> {
     // 不带界面的版本（Windows 7 兼容版）：双击图标只显示这台电脑的设备码和验证码
     #[cfg(not(feature = "ui"))]
     {
+        // 双击图标：用浏览器打开本机管理页；被控端还没起来、或者浏览器打不开时，退回原来的提示框
         #[cfg(windows)]
         if !has("--hidden") {
-            noui_card();
+            let opened = (0..10).find_map(|i| {
+                if i > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                }
+                webui::local_url()
+            })
+            .is_some_and(|url| winutil::open_url(&url));
+            if !opened {
+                noui_card();
+            }
         }
+        #[cfg(target_os = "linux")]
+        linux_card();
         Ok(())
     }
 }
@@ -509,6 +541,50 @@ fn noui_card() {
         cfg.id,
         if msg.is_empty() { String::new() } else { format!("（{msg}）") },
     ));
+}
+
+/// Linux 服务器版不带参数运行：打印这台机器的设备码、验证码和状态，以及常用命令
+#[cfg(all(target_os = "linux", not(feature = "ui")))]
+fn linux_card() {
+    let cfg = config::read();
+    let st = status::read();
+    println!("SuperDesk {}（Linux 服务器版：远程终端、文件传输、端口隧道、组网；没有画面）", update::VERSION);
+    if cfg.server.is_empty() || cfg.key.is_empty() {
+        println!("\n还没有配置。安装成服务并启动：\n  sudo superdesk --install --server ws://服务器地址:8765 --key 接入密钥 [--name 名称] [--access-pass 固定密码]");
+    } else {
+        let state = match st["state"].as_str().unwrap_or_default() {
+            "online" | "busy" => "已连上服务器",
+            "" | "stopped" => "被控端没有在运行",
+            _ => "还没连上服务器",
+        };
+        let msg = st["message"].as_str().unwrap_or_default();
+        let code = st["access"]["code"].as_str().unwrap_or_default();
+        println!("\n设备码：{}\n服务器：{}\n状态：{state}{}", cfg.id, cfg.server, if msg.is_empty() { String::new() } else { format!("（{msg}）") });
+        match access::mode(&cfg) {
+            "off" => println!("凭设备码访问：已关闭（只有同账号的设备能连）"),
+            "fixed" => println!("访问密码：使用已设置的固定密码"),
+            m => {
+                println!("验证码：{}", if code.is_empty() { "暂时读不到（被控端没在运行？）" } else { code });
+                if m == "both" {
+                    println!("也可以用已设置的固定密码");
+                } else {
+                    println!("验证码每次重启会换；服务器上建议设一个固定密码：superdesk --install --access-pass 密码 --access-mode fixed");
+                }
+            }
+        }
+        let me = if cfg!(target_os = "linux") && unsafe { libc::geteuid() } != 0 { "sudo superdesk" } else { "superdesk" };
+        match (webui::mode(&cfg), webui::local_url()) {
+            ("off", _) => {}
+            (_, None) => println!("管理页：被控端没在运行，或者当前用户读不到它的状态（试试 {me}）"),
+            ("lan", Some(url)) => {
+                let port = url.split(':').nth(2).and_then(|s| s.split('/').next()).unwrap_or("8769");
+                println!("管理页：内网的浏览器打开 http://这台机器的地址:{port}/ ，输管理密码{}", if cfg.admin_hash.is_empty() { "（还没设：superdesk --install --admin-pass 密码）" } else { "" });
+            }
+            (_, Some(url)) => println!("管理页（只有本机能开）：{url}"),
+        }
+        println!("组网：{}", if !mesh::supported() { "不可用（要 root，且系统有 /dev/net/tun）" } else if cfg.net { "已开启" } else { "未开启（--install --net on 开启）" });
+    }
+    println!("\n命令：\n  superdesk --install [--server … --key …]   保存设置，装成 systemd 服务并（重新）启动\n  superdesk --uninstall                      停止并移除服务\n  superdesk --agent                          在前台运行被控端（不用 systemd 时）\n  superdesk --netdiag                        检测到服务器和中继的网络");
 }
 
 /// 文件传输引擎的自检：上传一个大文件和一个带子目录的文件夹，再把它们整个下载回来，逐个文件比对内容

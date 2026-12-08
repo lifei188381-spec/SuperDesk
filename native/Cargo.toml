@@ -25,7 +25,6 @@ rtc = "0.21"
 async-trait = "0.1"
 bytes = "1"
 openh264 = { version = "0.9", optional = true }
-enigo = "0.6"
 arboard = "3"
 # 剪贴板图片在两端之间按 PNG 传（Cargo.lock 里本来就有，经 tauri 引入）
 png = "0.18"
@@ -49,6 +48,14 @@ ureq = "2"
 if-addrs = "0.13"
 # 声音回传 / 麦克风（src/audio/）：libopus 转译成的纯 Rust 版，不需要 cmake / C 编译器，交叉编译 Windows 也直接过
 unsafe-libopus = "0.2"
+
+# 键鼠注入。Linux 版只做服务器被控（终端、文件、隧道），不注入键鼠：
+# enigo 在 Linux 上要链接系统的 libxkbcommon，没有桌面的服务器上通常没装
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+enigo = "0.6"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 core-foundation = "0.10"

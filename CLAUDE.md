@@ -8,6 +8,9 @@
 - `web/` 静态托管，无构建：`index.html` 品牌主页（头部有内嵌窗口引导，别删）、`download.html`、`remote.html` + `app.js` + `mobile.js` 等远控舞台、`telemetry.js` 网页端飞行记录仪（`window.SDT`）。`get.html` / `install.ps1` 要兼容 IE 和 PowerShell 2，不要动。
 - `frontend/` Vue + naive-ui：`src/web` → `web/console/`（控制台），`src/native` → `native/ui/v/`（客户端界面）。`src/common` 两边共用，只增不改。
 - `native/` Rust 被控端 + Tauri 界面；`native/src/flight.rs` 被控端飞行记录仪。
+- Linux 只有服务器版被控端（终端、文件、隧道、组网；无界面无画面）：`--no-default-features` 编 `*-unknown-linux-musl`，本机不编，由 `.github/workflows/linux.yml` 在 GitHub 上编并跑设备一致性测试；Linux 专有代码在 `native/src/input_linux.rs`（空的键鼠）、`mesh_linux.rs`（TUN 网卡）、`service/linux.rs`（systemd）；`web/install.sh` 一键安装。
+- 本机管理页：`native/src/webui.rs` + `webui.html`，被控端自己带的小网页（默认端口 8769），给不带界面的版本（Linux、Windows 7 兼容版）看状态、改设置。页面按 ES5 写、不用框架（要兼容 IE）；本机凭一次性令牌进，内网凭管理密码进（不经服务器，不得做成能让人绕过访问密码连进来的路）。
+- `docs/spec.md` 弱中心化能力规范（设备、控制端、服务方各自必须做到什么），`docs/protocol.md` 实现说明与路线；`sdk/js/` 协议 SDK（身份、密码核对、会合，不含 WebRTC）；`conformance/` 一致性测试（`node conformance/run.js --site <地址>`）。改了协议行为要同时改规范和一致性测试。
 - `host/`、`dist/` 是废弃的 Electron 版，忽略。
 
 ## 排查问题：先查数据，不要先加埋点

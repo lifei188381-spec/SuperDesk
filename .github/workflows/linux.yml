@@ -1,0 +1,80 @@
+# Linux 服务器版被控端（远程终端、文件、端口隧道、组网；不带界面、没有画面）。
+# 手动触发：Actions 页 → “Linux 服务器版” → Run workflow。产物是静态链接的单个可执行文件，
+# 下载后改名放到服务器的 releases/ 下（SuperDesk-<版本>-linux-x64 / -arm64），web/install.sh 从那里取。
+name: Linux 服务器版
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: ubuntu-24.04, target: x86_64-unknown-linux-musl, arch: x64 }
+          - { runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl, arch: arm64 }
+    runs-on: ${{ matrix.runner }}
+    env:
+      # 编进程序的默认服务器、接入密钥、升级包验签公钥（可以不设：装的时候用 --server --key 给）
+      SUPERDESK_SERVER: ${{ vars.SUPERDESK_SERVER }}
+      SUPERDESK_KEY: ${{ secrets.SUPERDESK_KEY }}
+      SUPERDESK_UPDATE_PUBKEY: ${{ vars.SUPERDESK_UPDATE_PUBKEY }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: 工具链
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq musl-tools
+          rustup target add ${{ matrix.target }}
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            native/target
+          key: linux-${{ matrix.target }}-${{ hashFiles('native/Cargo.lock') }}
+      - name: 编译
+        working-directory: native
+        run: cargo build --release --no-default-features --target ${{ matrix.target }}
+      - name: 单元测试（协议相关的几个模块）
+        working-directory: native
+        run: cargo test --release --no-default-features --target ${{ matrix.target }} -- pake:: identity:: access:: service::linux:: webui::
+      - name: 冒烟：起一个样板服务端，让这份被控端连上去，跑设备一致性测试
+        run: |
+          set -e
+          BIN=$PWD/native/target/${{ matrix.target }}/release/superdesk
+          file "$BIN"; "$BIN" | head -3
+          npm ci --omit=dev --ignore-scripts
+          D=$(mktemp -d); mkdir -p $D/srv $D/home
+          echo '{"turn":{"enabled":false},"telemetry":{"enabled":false},"open":{"guest":true}}' > $D/srv/config.json
+          SUPERDESK_DATA_DIR=$D/srv SUPERDESK_PORT=18765 node server/index.js > $D/srv.log 2>&1 &
+          sleep 3
+          KEY=$(SUPERDESK_DATA_DIR=$D/srv node server/index.js --show-host-key | tail -1)
+          HOME=$D/home XDG_CONFIG_HOME=$D/home/.config "$BIN" --agent --server ws://127.0.0.1:18765 --key "$KEY" --name ci-linux > $D/agent.log 2>&1 &
+          sleep 6
+          C="$D/home/.config/SuperDesk Agent"
+          ID=$(grep -o '"id": *"[0-9]*"' "$C/config.json" | grep -o '[0-9]\{9\}')
+          CODE=$(grep -o '"code":"[0-9]*"' "$C/status.json" | grep -o '[0-9]\{6\}')
+          # 没有画面的设备：会话要带 noVideo（终端 / 文件那种），否则它会直接回绝
+          node conformance/run.js --site http://127.0.0.1:18765 --device "$ID" --device-pass "$CODE" --session-opts '{"noVideo":true,"term":true}' || { tail -40 $D/agent.log; exit 1; }
+          # 要画面的会话应当被回绝
+          node conformance/run.js --site http://127.0.0.1:18765 --device "$ID" --device-pass "$CODE" --only D-2,D-1 > $D/video.txt || true
+          grep -q "没有画面" $D/video.txt || { cat $D/video.txt; echo "要画面的会话没有被回绝"; exit 1; }
+          # 本机管理页：没登录只给名字和版本，状态接口不给；本机令牌能换到会话
+          curl -fsS http://127.0.0.1:8769/api/hello | grep -q '"authed":false'
+          [ "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8769/api/state)" = 401 ]
+          T=$(grep -o '"token":"[^"]*"' "$C/webui.json" | cut -d'"' -f4)
+          CK=$(curl -s -i "http://127.0.0.1:8769/?t=$T" | grep -i '^set-cookie' | sed 's/.*\(sdw=[^;]*\).*/\1/')
+          curl -fsS -H "Cookie: $CK" http://127.0.0.1:8769/api/state | grep -q '"platform":"linux"'
+          tail -5 $D/agent.log
+      - name: 版本号
+        id: ver
+        run: echo "ver=$(grep -m1 '^version' native/Cargo.toml | cut -d'"' -f2)" >> "$GITHUB_OUTPUT"
+      - name: 改名
+        run: cp native/target/${{ matrix.target }}/release/superdesk SuperDesk-${{ steps.ver.outputs.ver }}-linux-${{ matrix.arch }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SuperDesk-${{ steps.ver.outputs.ver }}-linux-${{ matrix.arch }}
+          path: SuperDesk-${{ steps.ver.outputs.ver }}-linux-${{ matrix.arch }}

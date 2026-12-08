@@ -1,10 +1,12 @@
-//! 常驻运行：macOS 用登录后自启的 LaunchAgent，Windows 用 SYSTEM 服务 + 会话内工作进程
+//! 常驻运行：macOS 用登录后自启的 LaunchAgent，Windows 用 SYSTEM 服务 + 会话内工作进程，Linux 用 systemd 服务
 use anyhow::Result;
 
 #[cfg(target_os = "macos")]
 pub mod mac;
 #[cfg(windows)]
 pub mod win;
+#[cfg(target_os = "linux")]
+pub mod linux;
 
 /// 安装为开机 / 登录自启并立即启动
 #[cfg_attr(windows, allow(dead_code))]
@@ -13,6 +15,8 @@ pub fn install() -> Result<()> {
     return mac::install();
     #[cfg(windows)]
     return win::install_service(&std::env::current_exe()?);
+    #[cfg(target_os = "linux")]
+    return linux::install();
     #[allow(unreachable_code)]
     Err(anyhow::anyhow!("当前平台暂不支持安装为服务"))
 }
@@ -24,6 +28,8 @@ pub fn uninstall() -> Result<()> {
     return mac::uninstall();
     #[cfg(windows)]
     return win::uninstall();
+    #[cfg(target_os = "linux")]
+    return linux::uninstall();
     #[allow(unreachable_code)]
     Err(anyhow::anyhow!("当前平台暂不支持安装为服务"))
 }

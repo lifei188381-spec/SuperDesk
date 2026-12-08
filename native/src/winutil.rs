@@ -160,3 +160,14 @@ fn send_sas_now() -> bool {
     }
     sent
 }
+
+/// 用系统默认的浏览器打开一个网址。打不开返回 false
+pub fn open_url(url: &str) -> bool {
+    use windows::core::{HSTRING, PCWSTR};
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    let (op, target) = (HSTRING::from("open"), HSTRING::from(url));
+    // 返回值大于 32 表示成功
+    let r = unsafe { ShellExecuteW(None, PCWSTR(op.as_ptr()), PCWSTR(target.as_ptr()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL) };
+    r.0 as usize > 32
+}

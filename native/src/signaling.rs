@@ -472,6 +472,14 @@ fn start_session(cfg: &Config, m: &Value, ice: &[RTCIceServer], out_tx: &mpsc::U
             } else {
                 crate::access::gate(cfg, m["guest"] != true)
             };
+            // Linux 服务器版没有画面：要画面的会话直接回绝并说明，不等它建到一半才失败
+            let pass_ok = pass_ok.and_then(|_| {
+                if cfg!(target_os = "linux") && m["opts"]["noVideo"] != true && m["opts"]["tunnel"] != true {
+                    Err("这台设备是 Linux 服务器版，没有画面，只能用远程终端、文件传输和端口隧道".to_string())
+                } else {
+                    Ok(())
+                }
+            });
             if let Err(why) = pass_ok {
                 log::warn!("拒绝会话 {sid}（{}）：{why}", m["from"].as_str().unwrap_or("未知"));
                 let _ = out_tx.send(json!({ "type": "signal", "sid": sid, "data": { "denied": why } }).to_string());
@@ -567,6 +575,10 @@ async fn connect_once(cfg: &mut Config, via: Option<crate::bridge::Found>) -> Re
     // net1 = 能组网（mesh.rs，协议第 9 节）。只有带了虚拟网卡实现的才报
     if crate::mesh::supported() {
         caps.push("net1");
+    }
+    // noscreen = 没有画面（Linux 服务器版）：只能开终端、传文件、开隧道、组网，控制端据此不给“远程控制”
+    if cfg!(target_os = "linux") {
+        caps.push("noscreen");
     }
     log::info!("设备身份指纹 {}", crate::identity::fingerprint(&cfg.sk).unwrap_or_default());
     // 本机能不能编真彩 4:4:4：上线时就告诉服务器，控制端在连接前就知道（不支持的直接不请求、开关置灰），

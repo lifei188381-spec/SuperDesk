@@ -1,0 +1,10 @@
+{
+  "name": "superdesk-protocol",
+  "version": "0.1.0",
+  "description": "SuperDesk 弱中心化远控协议的 JS SDK（核心层：身份、访问授权、会合）",
+  "main": "index.js",
+  "files": ["index.js", "lib"],
+  "engines": { "node": ">=18" },
+  "scripts": { "test": "node --test \"test/*.test.js\"" },
+  "dependencies": { "ws": "^8.18.0" }
+}
