@@ -1,5 +1,5 @@
 <script setup>
-// 一台设备的卡片：对方的桌面壁纸做封面（没有壁纸时是按系统区分的占位封面），下面是名字、设备码、状态和操作。
+// 一台设备的卡片：对方的桌面壁纸做封面（没有壁纸时是按系统画的底图），下面是名字、设备码、状态和操作。
 // 只负责显示和把点击报给上层；连接、开机、收藏这些动作都在 DevicesTab 里做。
 import { ref, computed, watch, onMounted, onBeforeUnmount } from 'vue';
 import { NButton, NDropdown } from 'naive-ui';
@@ -8,6 +8,7 @@ import { st } from './sig';
 import { osKind, OS_LABEL } from './icons';
 import { wantWall, wallOf } from './walls';
 import SvgIcon from './SvgIcon.vue';
+import OsCover from '@/common/OsCover.vue';
 
 const props = defineProps({ d: { type: Object, required: true }, waking: Boolean, tick: { type: Number, default: 0 } });
 const emit = defineEmits(['connect', 'wake', 'wol', 'fav', 'copy', 'pass']);
@@ -60,7 +61,7 @@ watch(seen, (v) => { if (!v) return; wantWall(props.d); wallT = setInterval(() =
   <article ref="root" class="dc" :class="{ off: !d.online, self: d.self }">
     <div class="cover" :class="'os-' + os">
       <img v-if="wall" :src="wall" alt="" decoding="async" draggable="false">
-      <svg-icon v-else class="cover-os" :name="os" :size="54" />
+      <os-cover v-else :os="os" />
       <div class="shade"></div>
       <span class="state"><span class="dot" :class="{ on: d.online }"></span>{{ stateText }}</span>
       <button type="button" class="fav" :class="{ on: d.fav }" :title="d.fav ? '取消收藏' : '收藏'" :aria-label="d.fav ? '取消收藏' : '收藏'" :aria-pressed="d.fav" @click="emit('fav')"><svg-icon name="star" :size="17" /></button>
@@ -110,7 +111,9 @@ watch(seen, (v) => { if (!v) return; wantWall(props.d); wallT = setInterval(() =
 .cover img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;transition:transform .5s,filter .3s}
 .dc:hover .cover img{transform:scale(1.04)}
 .shade{position:absolute;inset:0;background:linear-gradient(180deg,rgba(0,0,0,.4) 0%,rgba(0,0,0,0) 34%,rgba(0,0,0,0) 62%,rgba(0,0,0,.42) 100%);pointer-events:none}
-.dc.off .cover img{filter:grayscale(.85) brightness(.55)}
+.cover .oscv{transition:transform .5s,filter .3s}
+.dc:hover .cover .oscv{transform:scale(1.04)}
+.dc.off .cover img,.dc.off .cover .oscv{filter:grayscale(.85) brightness(.55)}
 .dc.off .cover{color:rgba(255,255,255,.2)}
 .state{position:absolute;left:10px;top:10px;display:inline-flex;align-items:center;gap:6px;padding:2px 10px 2px 8px;border-radius:999px;background:rgba(10,12,16,.62);color:#fff;font-size:12px;line-height:1.6;backdrop-filter:blur(6px);-webkit-backdrop-filter:blur(6px)}
 .state .dot{width:8px;height:8px;background:#9aa1ab;box-shadow:none}

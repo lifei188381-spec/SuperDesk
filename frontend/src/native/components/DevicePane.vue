@@ -22,6 +22,7 @@ export async function readWall(id) {
 import { ref, reactive, computed, watch, onMounted, onBeforeUnmount, nextTick } from 'vue';
 import { NButton } from 'naive-ui';
 import OsIcon from './OsIcon.vue';
+import OsCover from '@/common/OsCover.vue';
 import { st, loggedIn, selfId, invoke, call, refreshTunnels } from '../store';
 import { openDlg, openRemote, openFiles, askPass } from '../devices';
 import { toast } from '@/common/theme';
@@ -32,6 +33,7 @@ import WolSetup from '@/common/WolSetup.vue';
 const props = defineProps({ d: { type: Object, required: true } });
 const d = computed(() => props.d);
 const isSelf = computed(() => d.value.id === selfId.value);
+const osName = computed(() => ({ mac: 'macOS', win: 'Windows', linux: 'Linux' })[osKey.value] || '');
 const osKey = computed(() => ({ darwin: 'mac', macos: 'mac', win32: 'win', windows: 'win', linux: 'linux' })[d.value.platform] || 'pc');
 const can = computed(() => d.value.online && !isSelf.value);
 const kind = computed(() => (d.value.mine ? '同账号' : d.value.tag ? d.value.tag : d.value.admin ? '管理员可见' : '凭设备码访问'));
@@ -222,8 +224,9 @@ watch(() => wallCache.get(d.value.id), () => loadBg());
   <div>
     <div ref="pv" class="pv" :class="{ dis: !can && !isSelf, fanopen: fan }" :style="{ '--k': pk }">
       <img v-if="img && !watching" :src="img">
-      <div v-else-if="!watching" class="oscover" :class="'os-' + osKey"><OsIcon :platform="d.platform" :size="84" /></div>
+      <os-cover v-else-if="!watching" :os="d.platform" />
       <div class="shade"></div>
+      <span v-if="osName && !watching" class="osbadge"><OsIcon :platform="d.platform" :size="14" plain />{{ osName }}</span>
       <div v-show="!watching" class="ptop">
         <div class="grow" style="min-width:0">
           <div class="pname">
@@ -308,13 +311,10 @@ watch(() => wallCache.get(d.value.id), () => loadBg());
 <style scoped>
 .pv{position:relative;background:linear-gradient(135deg,#1c2430,#2b3a4d);border-radius:14px;overflow:hidden;aspect-ratio:16/9;max-height:62vh;width:100%;border:1px solid var(--line)}
 .pv img,.pv :deep(iframe){position:absolute;inset:0;width:100%;height:100%;border:0}
-/* 没有壁纸时的底图：按系统分颜色，中间一个系统图标。离线的压暗 */
-.oscover{position:absolute;inset:0;display:grid;place-items:center;background:linear-gradient(135deg,#3a4250,#232830);transition:filter .3s}
-.oscover.os-win{background:linear-gradient(135deg,#0a4fb8 0%,#1f86e8 55%,#58c1ff 100%)}
-.oscover.os-mac{background:linear-gradient(135deg,#4a3fc4 0%,#b55fb0 52%,#f4a261 100%)}
-.oscover.os-linux{background:linear-gradient(135deg,#1f2a36 0%,#3c4a57 50%,#e09a2b 130%)}
-.oscover :deep(.osi){border-radius:22px;box-shadow:0 8px 26px rgba(0,0,0,.28)}
-.pv.dis .oscover{filter:grayscale(.55) brightness(.7)}
+/* 没有壁纸时的底图是按系统画的那张（common/OsCover）；离线的压暗。右下角的系统徽标有没有壁纸都在 */
+.pv :deep(.oscv){transition:filter .3s}
+.pv.dis :deep(.oscv){filter:grayscale(.6) brightness(.6)}
+.osbadge{position:absolute;right:14px;bottom:11px;z-index:2;display:inline-flex;align-items:center;gap:6px;color:rgba(255,255,255,.9);font-size:12px;text-shadow:0 1px 4px rgba(0,0,0,.6);pointer-events:none}
 .pv img{object-fit:cover;transition:filter .3s,transform .3s}
 .pv :deep(iframe){z-index:4;background:#000}
 .shade{position:absolute;inset:0;background:linear-gradient(180deg,rgba(0,0,0,.42) 0%,rgba(0,0,0,0) 26%,rgba(0,0,0,0) 55%,rgba(0,0,0,.38) 100%);pointer-events:none}

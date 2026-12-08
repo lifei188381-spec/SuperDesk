@@ -53,6 +53,6 @@ export const ICONS = {
   linux: '<path d="M12 2.8c-2 0-3.3 1.5-3.3 3.7 0 1.7-.5 2.8-1.5 4.2-1.3 1.8-2.4 3.8-2.4 5.9 0 .9.3 1.7.8 2.3M12 2.8c2 0 3.3 1.5 3.3 3.7 0 1.7.5 2.8 1.5 4.2 1.3 1.8 2.4 3.8 2.4 5.9 0 .9-.3 1.7-.8 2.3"/><path d="M9.2 11.5c-.9 1.4-1.4 2.9-1.4 4.3 0 2.3 1.7 3.7 4.2 3.7s4.2-1.4 4.2-3.7c0-1.4-.5-2.9-1.4-4.3"/><path d="M10.4 6.6h.01M13.6 6.6h.01" stroke-width="2"/><path d="M10.6 8.7l1.4.8 1.4-.8"/><path d="M5.6 18.9c-.7.3-1.3.9-1.3 1.5 0 .5.5.8 1.3.8h2.9c.7 0 1.1-.4 1-1.1M18.4 18.9c.7.3 1.3.9 1.3 1.5 0 .5-.5.8-1.3.8h-2.9c-.7 0-1.1-.4-1-1.1"/>',
 };
 
-// 设备平台 → 图标名 / 中文名 / 占位封面的样式类
-export const osKind = (p) => { const s = String(p || '').toLowerCase(); return /win/.test(s) ? 'windows' : /darwin|mac/.test(s) ? 'macos' : /linux/.test(s) ? 'linux' : 'pc'; };
+// 设备平台 → 图标名 / 中文名 / 占位封面的样式类。先认 Mac：“darwin” 里也有 win 三个字母
+export const osKind = (p) => { const s = String(p || '').toLowerCase(); return /darwin|mac/.test(s) ? 'macos' : /win/.test(s) ? 'windows' : /linux/.test(s) ? 'linux' : 'pc'; };
 export const OS_LABEL = { windows: 'Windows', macos: 'macOS', linux: 'Linux', pc: '电脑' };

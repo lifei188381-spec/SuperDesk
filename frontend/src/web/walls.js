@@ -36,7 +36,8 @@ export function wantWall(d) {
   if (now - (seen.get(id) || 0) < 30000) return;
   seen.set(id, now);
   read(id).then((hit) => {
-    if (!hit || typeof hit.url !== 'string' || !/^data:image\//.test(hit.url)) return;
+    // 没有 at 的是旧版从服务器取来的缓存（那时壁纸还经服务器），不再用
+    if (!hit || !hit.at || typeof hit.url !== 'string' || !/^data:image\//.test(hit.url)) return;
     const have = walls.get(id);
     if (!have || have.at !== (hit.at || 0)) walls.set(id, { at: hit.at || 0, url: hit.url });
   });
