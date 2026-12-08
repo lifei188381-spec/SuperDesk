@@ -5,34 +5,76 @@
 #   SUPERDESK_SERVER=ws://你的域名:8765
 #   SUPERDESK_KEY=接入密钥（服务器要求时才写）
 # 产物在 dist/release/，整个目录的内容传到服务器的 releases/ 下即可。
+# 可以拆成两段跑（编译搬到 GitHub 上，签名留在本机；见 .github/workflows/desktop.yml 和 scripts/release-from-github.sh）：
+#   BUILD_ONLY=1 ONLY="mac win win7 win7x86"  只编译，裸的可执行文件放到 dist/bin/，不碰任何签名密钥
+#   BIN_DIR=<目录>                             不编译，用那个目录里已经编好的可执行文件来打包、签名
 set -e
 cd "$(dirname "$0")/.."
 export PATH="$HOME/.cargo/bin:$PATH"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/.cache/superdesk-target}"
 CONF="$HOME/.config/superdesk-dev"
 if [ -f "$CONF/release.env" ]; then set -a; . "$CONF/release.env"; set +a; fi
-node scripts/sign-release.mjs --init >/dev/null
-export SUPERDESK_UPDATE_PUBKEY="$(cat "$CONF/update-pub.b64")"
+# 升级包验签公钥编进程序：环境变量给了就用（GitHub 上是仓库变量），否则用本机签名密钥对应的那把
+if [ -z "$SUPERDESK_UPDATE_PUBKEY" ] && [ -z "$BUILD_ONLY" ]; then
+  node scripts/sign-release.mjs --init >/dev/null
+  SUPERDESK_UPDATE_PUBKEY="$(cat "$CONF/update-pub.b64")"
+fi
+export SUPERDESK_UPDATE_PUBKEY
+[ -n "$SUPERDESK_UPDATE_PUBKEY" ] || echo "注意：没有升级包验签公钥（SUPERDESK_UPDATE_PUBKEY），编出来的程序不会自动升级"
 VER=$(awk -F'"' '/^version/ {print $2; exit}' Cargo.toml)
 OUT="dist/release"
-rm -rf "$OUT" dist/stage; mkdir -p "$OUT" dist/stage
+BIN="dist/bin"
+# 要哪几个：mac win win7 win7x86。没给 ONLY 时照老的开关（SKIP_WIN / WIN7 / WIN7_X86）
+if [ -z "$ONLY" ]; then
+  ONLY="mac"
+  [ -n "$SKIP_WIN" ] || ONLY="$ONLY win"
+  [ -z "$WIN7" ] || ONLY="$ONLY win7"
+  [ -z "$WIN7$WIN7_X86" ] || [ -z "$WIN7_X86" ] || ONLY="$ONLY win7x86"
+fi
+want() { case " $ONLY " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
 
-# 界面（Vue）必须在编译前构建好：Tauri 在编译时把 native/ui/ 整个打进程序（新界面在 ui/v/ 下，没有就退回旧页面）
-echo "== 构建界面 frontend/ → native/ui/v/ 和 web/console/ =="
-( cd ../frontend && { [ -d node_modules ] || npm ci; } && npm run build )
-[ -f ui/v/index.html ] && [ -f ui/v/files.html ] || { echo "界面构建失败：ui/v/ 下没有产物"; exit 1; }
+if [ -z "$BIN_DIR" ]; then
+  rm -rf "$BIN"; mkdir -p "$BIN"
+  # 界面（Vue）必须在编译前构建好：Tauri 在编译时把 native/ui/ 整个打进程序（新界面在 ui/v/ 下，没有就退回旧页面）
+  echo "== 构建界面 frontend/ → native/ui/v/ 和 web/console/ =="
+  ( cd ../frontend && { [ -d node_modules ] || npm ci; } && npm run build )
+  [ -f ui/v/index.html ] && [ -f ui/v/files.html ] || { echo "界面构建失败：ui/v/ 下没有产物"; exit 1; }
 
-echo "== 编译 $VER =="
-cargo build --release
-[ -n "$SKIP_WIN" ] || cargo build --release --target x86_64-pc-windows-gnu
-# Windows 7 兼容版（不带界面，只能被控）：WIN7=1 时才编。需要 nightly 工具链和标准库源码
-#   rustup toolchain install nightly --profile minimal --component rust-src
-if [ -n "$WIN7" ]; then
-  cargo +nightly build --release -Zbuild-std=std,panic_abort --target x86_64-win7-windows-gnu --no-default-features --features win7
+  echo "== 编译 $VER（$ONLY）=="
+  if want mac; then
+    cargo build --release
+    cp "$CARGO_TARGET_DIR/release/superdesk" "$BIN/superdesk-mac-arm64"
+  fi
+  if want win; then
+    cargo build --release --target x86_64-pc-windows-gnu
+    cp "$CARGO_TARGET_DIR/x86_64-pc-windows-gnu/release/superdesk.exe" "$BIN/superdesk-win-x64.exe"
+  fi
+  # Windows 7 兼容版（不带界面，只能被控）。需要 nightly 工具链和标准库源码：
+  #   rustup toolchain install nightly --profile minimal --component rust-src
+  # .cargo/config.toml 里这两个目标的库搜索路径写死了本机的仓库位置，这里按实际位置重新给一遍（环境变量盖过配置文件）
+  NIGHTLY="${NIGHTLY:-nightly}"
+  MINGW="$(brew --prefix mingw-w64 2>/dev/null || echo /opt/homebrew/opt/mingw-w64)"
+  W7FLAGS="-C link-arg=-static-libgcc -C link-arg=-static-libstdc++ -C link-arg=-static -C link-arg=-mcrtdll=msvcrt-os"
+  if want win7; then
+    CARGO_TARGET_X86_64_WIN7_WINDOWS_GNU_RUSTFLAGS="-L native=$PWD/win/mingw-msvcrt/x86_64 -L native=$MINGW/toolchain-x86_64/x86_64-w64-mingw32/lib $W7FLAGS" \
+      cargo "+$NIGHTLY" build --release -Zbuild-std=std,panic_abort --target x86_64-win7-windows-gnu --no-default-features --features win7
+    cp "$CARGO_TARGET_DIR/x86_64-win7-windows-gnu/release/superdesk.exe" "$BIN/superdesk-win7-x64.exe"
+  fi
   # 32 位：本机 mingw 的 32 位工具链的异常处理方式（SJLJ）和 Rust 要的（DWARF）不一致，链接不上。
   # 所以 32 位包用“出错即终止”模式，不需要那套异常处理；进程万一崩了由系统服务重新拉起
-  [ -z "$WIN7_X86" ] || CARGO_PROFILE_RELEASE_PANIC=abort cargo +nightly build --release -Zbuild-std=std,panic_abort --target i686-win7-windows-gnu --no-default-features --features win7
+  if want win7x86; then
+    CARGO_TARGET_I686_WIN7_WINDOWS_GNU_RUSTFLAGS="-L native=$PWD/win/mingw-msvcrt/i686 -L native=$MINGW/toolchain-i686/i686-w64-mingw32/lib $W7FLAGS" CARGO_PROFILE_RELEASE_PANIC=abort \
+      cargo "+$NIGHTLY" build --release -Zbuild-std=std,panic_abort --target i686-win7-windows-gnu --no-default-features --features win7
+    cp "$CARGO_TARGET_DIR/i686-win7-windows-gnu/release/superdesk.exe" "$BIN/superdesk-win7-x86.exe"
+  fi
+  BIN_DIR="$BIN"
 fi
+if [ -n "$BUILD_ONLY" ]; then
+  ls -lh "$BIN"
+  exit 0
+fi
+[ -f "$BIN_DIR/superdesk-mac-arm64" ] || { echo "$BIN_DIR 里没有 superdesk-mac-arm64"; exit 1; }
+rm -rf "$OUT" dist/stage; mkdir -p "$OUT" dist/stage
 
 echo "== Mac 应用包 =="
 APP="dist/stage/SuperDesk.app"
@@ -55,7 +97,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>NSMicrophoneUsageDescription</key><string>远程控制时把你的声音传给对方电脑</string>
 </dict></plist>
 PLIST
-cp "$CARGO_TARGET_DIR/release/superdesk" "$APP/Contents/MacOS/SuperDesk"
+install -m 0755 "$BIN_DIR/superdesk-mac-arm64" "$APP/Contents/MacOS/SuperDesk"
 cp icons/icon.icns "$APP/Contents/Resources/icon.icns"
 # 被控端放在包内独立的后台组件里（不进程序坞、自己的包标识），这样它在跑时双击图标仍能打开界面。
 # 外层应用保持原来的包标识 local.superdesk.agent：macOS 把包内组件的录屏 / 辅助功能授权算在外层应用头上
@@ -77,7 +119,7 @@ cat > "$HELPER/Contents/Info.plist" <<PLIST
   <key>LSMinimumSystemVersion</key><string>13.0</string>
 </dict></plist>
 PLIST
-cp "$CARGO_TARGET_DIR/release/superdesk" "$HELPER/Contents/MacOS/superdesk-agent"
+install -m 0755 "$BIN_DIR/superdesk-mac-arm64" "$HELPER/Contents/MacOS/superdesk-agent"
 cp icons/icon.icns "$HELPER/Contents/Resources/icon.icns"
 # 固定的包标识 + 固定的签名证书：升级后 macOS 的录屏 / 辅助功能授权依然有效
 K="$HOME/Library/Keychains/superdesk-dev.keychain-db"
@@ -91,12 +133,10 @@ ditto -c -k --keepParent "$APP" "$OUT/SuperDesk-$VER-mac-arm64.zip"
 ln -s /Applications dist/stage/Applications
 hdiutil create -quiet -volname SuperDesk -srcfolder dist/stage -ov -format UDZO "$OUT/SuperDesk-$VER-mac-arm64.dmg"
 
-if [ -z "$SKIP_WIN" ]; then
-  cp "$CARGO_TARGET_DIR/x86_64-pc-windows-gnu/release/superdesk.exe" "$OUT/SuperDesk-$VER-win-x64.exe"
-fi
-if [ -n "$WIN7" ]; then
-  cp "$CARGO_TARGET_DIR/x86_64-win7-windows-gnu/release/superdesk.exe" "$OUT/SuperDesk-$VER-win7-x64.exe"
-  [ -z "$WIN7_X86" ] || cp "$CARGO_TARGET_DIR/i686-win7-windows-gnu/release/superdesk.exe" "$OUT/SuperDesk-$VER-win7-x86.exe"
-fi
+# 其余平台：目录里有哪个就带哪个（Linux 版由 GitHub 上的另一个工作流编）
+for pair in "win-x64.exe:win-x64.exe" "win7-x64.exe:win7-x64.exe" "win7-x86.exe:win7-x86.exe" "linux-x64:linux-x64" "linux-arm64:linux-arm64"; do
+  src="$BIN_DIR/superdesk-${pair%%:*}"
+  [ -f "$src" ] && cp "$src" "$OUT/SuperDesk-$VER-${pair##*:}"
+done
 node scripts/sign-release.mjs "$OUT" "$VER"
 ls -lh "$OUT"

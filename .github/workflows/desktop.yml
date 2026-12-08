@@ -1,0 +1,82 @@
+# 桌面版（Mac、Windows、Windows 7 兼容版）的编译。只编译，不签名：产物是裸的可执行文件，
+# 本机用 native/scripts/release-from-github.sh 拉下来，再做 Mac 应用签名、打 dmg、给升级清单签名。
+# Mac 应用的签名证书和升级签名私钥都不放在 GitHub 上。
+#
+# 每次编两种：
+#   public  公开版：不内置服务器地址（Windows 安装包从文件名里取，其他平台装的时候填）
+#   site    自家版：编译时把仓库变量 SUPERDESK_SERVER 内置成默认服务器（没设这个变量就不编这一种）
+# 仓库变量（Settings → Secrets and variables → Actions → Variables）：
+#   SUPERDESK_UPDATE_PUBKEY  升级包验签公钥（本机 ~/.config/superdesk-dev/update-pub.b64 的内容）；不设则编出来的程序不会自动升级
+#   SUPERDESK_SERVER         自家版内置的服务器地址，如 wss://desk.example.com
+# 仓库密钥（可选）：SUPERDESK_KEY 自家服务器要求接入密钥时才设
+# 注意：公开仓库的构建产物，登录了 GitHub 的人都能下载；自家版里的服务器地址因此不是秘密。
+name: 桌面版
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        flavor: [public, site]
+        target:
+          - { name: mac, only: 'mac' }
+          - { name: win, only: 'win' }
+          - { name: win7, only: 'win7 win7x86' }
+    # 在 Apple 芯片的 macOS 上编：Windows 版照本机的做法用 mingw-w64 交叉编译，环境和 native/.cargo/config.toml 对得上
+    runs-on: macos-15
+    name: ${{ matrix.flavor }} / ${{ matrix.target.name }}
+    env:
+      SUPERDESK_UPDATE_PUBKEY: ${{ vars.SUPERDESK_UPDATE_PUBKEY }}
+      SUPERDESK_SERVER: ${{ matrix.flavor == 'site' && vars.SUPERDESK_SERVER || '' }}
+      SUPERDESK_KEY: ${{ matrix.flavor == 'site' && secrets.SUPERDESK_KEY || '' }}
+      HAS_SITE: ${{ vars.SUPERDESK_SERVER != '' }}
+      # Windows 7 兼容版要用 nightly 现编标准库：钉住一个日期，免得哪天的 nightly 编不过
+      NIGHTLY: nightly-2026-12-02
+    steps:
+      - name: 这一种要不要编
+        id: go
+        run: |
+          if [ "${{ matrix.flavor }}" = site ] && [ "$HAS_SITE" != true ]; then echo "run=no" >> "$GITHUB_OUTPUT"; echo "没有设仓库变量 SUPERDESK_SERVER，跳过自家版"; else echo "run=yes" >> "$GITHUB_OUTPUT"; fi
+      - uses: actions/checkout@v4
+        if: steps.go.outputs.run == 'yes'
+      - uses: actions/setup-node@v4
+        if: steps.go.outputs.run == 'yes'
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: 工具链
+        if: steps.go.outputs.run == 'yes'
+        run: |
+          set -e
+          rustup toolchain install stable --profile minimal && rustup default stable
+          case "${{ matrix.target.name }}" in
+            win) brew install mingw-w64; rustup target add x86_64-pc-windows-gnu ;;
+            win7) brew install mingw-w64; rustup toolchain install "$NIGHTLY" --profile minimal --component rust-src ;;
+          esac
+          rustc --version
+      - uses: actions/cache@v4
+        if: steps.go.outputs.run == 'yes'
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            native/target
+          key: desktop-${{ matrix.target.name }}-${{ hashFiles('native/Cargo.lock') }}
+      - name: 编译
+        if: steps.go.outputs.run == 'yes'
+        run: BUILD_ONLY=1 ONLY="${{ matrix.target.only }}" CARGO_TARGET_DIR="$PWD/native/target" sh native/scripts/release.sh
+      - name: 看一眼产物
+        if: steps.go.outputs.run == 'yes'
+        run: cd native/dist/bin && file * && shasum -a 256 *
+      - uses: actions/upload-artifact@v4
+        if: steps.go.outputs.run == 'yes'
+        with:
+          name: desktop-${{ matrix.flavor }}-${{ matrix.target.name }}
+          path: native/dist/bin/*
+          if-no-files-found: error

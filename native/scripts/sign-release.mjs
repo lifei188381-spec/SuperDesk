@@ -33,6 +33,9 @@ const targets = {
   // Windows 7 兼容版（不带界面，只能被控）。没编这两个包时自动跳过
   'windows7-x86_64': { label: 'Windows 7 / 8（64 位，兼容版）', install: `SuperDesk-${version}-win7-x64.exe`, update: `SuperDesk-${version}-win7-x64.exe` },
   'windows7-x86': { label: 'Windows 7 / 8（32 位，兼容版）', install: `SuperDesk-${version}-win7-x86.exe`, update: `SuperDesk-${version}-win7-x86.exe` },
+  // Linux 服务器版（不带界面；目前不自动升级，这里的校验值给 web/install.sh 用）
+  'linux-x86_64': { label: 'Linux 服务器版（x64）', install: `SuperDesk-${version}-linux-x64`, update: `SuperDesk-${version}-linux-x64` },
+  'linux-aarch64': { label: 'Linux 服务器版（arm64）', install: `SuperDesk-${version}-linux-arm64`, update: `SuperDesk-${version}-linux-arm64` },
 };
 const files = {};
 for (const [platform, t] of Object.entries(targets)) {
