@@ -49,7 +49,7 @@ watch(seen, (v) => { if (!v) return; wantWall(props.d); wallT = setInterval(() =
 </script>
 
 <template>
-  <article ref="root" class="dc" :class="{ off: !d.online, self: d.self, quick: d.online && !d.self && !blocked }" @dblclick="quick">
+  <article ref="root" class="dc" :class="{ off: !d.online, self: d.self }" @dblclick="quick">
     <div class="cover" :class="'os-' + os">
       <img v-if="wall" :src="wall" alt="" decoding="async" draggable="false">
       <os-cover v-else :os="os" />
@@ -118,8 +118,8 @@ watch(seen, (v) => { if (!v) return; wantWall(props.d); wallT = setInterval(() =
 .os-badge{position:absolute;right:10px;bottom:9px;display:inline-flex;align-items:center;gap:5px;color:rgba(255,255,255,.9);font-size:11.5px;text-shadow:0 1px 4px rgba(0,0,0,.6)}
 .body{flex:1;display:flex;flex-direction:column;gap:6px;padding:14px 14px 12px;min-width:0}
 .t1{display:flex;align-items:center;gap:8px;min-width:0}
-.t1 b{font-size:15px;font-weight:600;flex:0 1 auto}
-.t1 .chip{flex:none}
+.t1 b{font-size:15px;font-weight:600;flex:0 1 auto;min-width:3em}
+.t1 .chip{display:block;flex:0 1 auto;min-width:36px;overflow:hidden;text-overflow:ellipsis}
 .dc.off .t1 b{color:var(--muted)}
 .t2{display:flex;align-items:center;gap:4px;font-size:13px;color:var(--muted);letter-spacing:.3px}
 .cp{flex:none;display:inline-flex;align-items:center;justify-content:center;width:22px;height:22px;border:0;border-radius:6px;background:none;color:var(--faint);cursor:pointer;transition:background .15s,color .15s}
@@ -130,7 +130,10 @@ watch(seen, (v) => { if (!v) return; wantWall(props.d); wallT = setInterval(() =
 .meta .mi:first-child{flex:0 1 auto}
 .meta .mi:last-child{flex:1 1 0}
 .meta .ic{color:var(--faint)}
-.acts{margin-top:auto;padding-top:8px;display:flex;flex-wrap:wrap;align-items:center;gap:7px;min-width:0}
-.acts .go{flex:1 0 auto}
+/* 三个按钮固定一行：办公占剩下的宽度，游戏 / 观看按内容宽；卡片再窄也不换行、不挤出卡片 */
+.acts{margin-top:auto;padding-top:8px;display:flex;flex-wrap:nowrap;align-items:center;gap:7px;min-width:0}
+.acts .go{flex:1 1 0;min-width:0}
+.acts :deep(.n-button){flex:none;padding:0 10px}
+.acts :deep(.n-button.go){flex:1 1 0;min-width:0}
 .note{flex:1;min-width:0;font-size:12px;line-height:1.5;color:var(--faint)}
 </style>
