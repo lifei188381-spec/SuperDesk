@@ -207,8 +207,10 @@ mod backend {
     pub fn virt_off_for(key: &str) {
         mac::disable_for(key);
     }
-    pub fn virt_off() {
-        mac::disable()
+    /// 返回虚拟屏拆了没有
+    pub fn virt_off() -> bool {
+        mac::disable();
+        true
     }
     pub fn phys_modes() -> Vec<(u32, u32)> {
         mac::phys_modes()
@@ -466,17 +468,21 @@ mod backend {
         virt_set(t)
     }
     pub fn virt_off_for(_key: &str) {}
-    pub fn virt_off() {
+    /// 返回虚拟屏拆了没有（物理屏被摘着又接不回来时不拆，接回后由 blank 的监视线程补拆）
+    pub fn virt_off() -> bool {
         // 先接回物理屏再拆虚拟屏，不然桌面上一块屏都没有
         if !blank::release("收虚拟屏") {
-            log::warn!("物理屏没接回来，虚拟屏先留着不拆（它是桌面上唯一的屏）");
-            return;
+            log::warn!("物理屏没接回来，虚拟屏先留着不拆（它是桌面上唯一的屏），接回后再拆");
+            blank::set_pending_off();
+            return false;
         }
         scale_restore();
         win::restore_primary();
         if let Err(e) = win::set_enabled(false) {
             log::warn!("{e}");
+            return !win::active();
         }
+        true
     }
     pub fn phys_modes() -> Vec<(u32, u32)> {
         capture::modes()
@@ -558,7 +564,9 @@ mod backend {
         virt_set(t)
     }
     pub fn virt_off_for(_key: &str) {}
-    pub fn virt_off() {}
+    pub fn virt_off() -> bool {
+        true
+    }
     pub fn phys_modes() -> Vec<(u32, u32)> {
         capture::modes()
     }
@@ -721,11 +729,58 @@ pub fn note_remote_input() {
     blank::note_remote_input();
 }
 
+/// 视频循环报：这块屏（显示器编号）上又出了一帧（`frame`），或流水线还活着、只是画面没变（Windows 的桌面复制画面不动时不出帧）
+#[allow(unused_variables)]
+pub fn note_frame(id: &str, frame: bool) {
+    #[cfg(all(windows, not(feature = "win7")))]
+    {
+        let now = std::time::Instant::now();
+        let mut v = FRAMES.lock().unwrap_or_else(|e| e.into_inner());
+        match v.iter_mut().find(|e| e.0 == id) {
+            // 断了 2 秒以上的从头算
+            Some(e) if now.duration_since(e.2) < Duration::from_secs(2) => e.2 = now,
+            Some(e) if frame => *e = (id.to_string(), now, now),
+            None if frame => v.push((id.to_string(), now, now)),
+            _ => {}
+        }
+    }
+}
+
+/// 每块屏：（编号，这一段连续出画面从什么时候开始，最近一次）
+#[cfg(all(windows, not(feature = "win7")))]
+static FRAMES: Mutex<Vec<(String, std::time::Instant, std::time::Instant)>> = Mutex::new(Vec::new());
+
+/// 远控时摘掉了物理屏（只留虚拟屏，见 blank）
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn physical_detached() -> bool {
+    #[cfg(all(windows, not(feature = "win7")))]
+    return blank::detached();
+    #[allow(unreachable_code)]
+    false
+}
+
 /// 远控用虚拟屏时摘掉物理屏（Windows）：监视线程要的会话情况
 #[cfg(all(windows, not(feature = "win7")))]
 fn blank_view_of(st: &State) -> blank::View {
-    let on_virt = !LASTS.lock().unwrap().is_empty() && WIN_EXT.lock().unwrap().is_none();
-    blank::View { sessions: st.sessions, on_virt }
+    // 所有带画面的会话都在用虚拟屏才算（有一个在看物理屏就不能摘）
+    let n = LASTS.lock().unwrap_or_else(|e| e.into_inner()).len() as u32;
+    let on_virt = st.sessions > 0 && n >= st.sessions && WIN_EXT.lock().unwrap_or_else(|e| e.into_inner()).is_none();
+    let frames_ok = win::vdd_name().is_some_and(|name| {
+        FRAMES.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|e| e.0 == name && e.2.elapsed() < Duration::from_secs(2) && e.2.duration_since(e.1) >= Duration::from_secs(3))
+    });
+    blank::View { sessions: st.sessions, on_virt, frames_ok }
+}
+
+/// 物理屏接回来之后补拆之前没拆成的虚拟屏（没有会话、确实接着物理屏时才拆）
+#[cfg(all(windows, not(feature = "win7")))]
+fn blank_finish_off() {
+    let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    if st.sessions == 0 && !st.manual && backend::virt_active() && win::has_physical() {
+        log::info!("物理屏接回来了，补拆之前没拆成的虚拟屏");
+        if backend::virt_off() {
+            st.ours = false;
+        }
+    }
 }
 
 /// 被控端启动时调一次：每 10 秒核对一次
@@ -733,11 +788,12 @@ pub fn spawn_guard_watch() {
     // 远控用虚拟屏时摘掉物理屏；启动时先接回上次异常退出没接回的物理屏（要在下面收孤儿虚拟屏之前）
     #[cfg(all(windows, not(feature = "win7")))]
     blank::spawn_watch(
-        || blank_view_of(&STATE.lock().unwrap()),
+        || blank_view_of(&STATE.lock().unwrap_or_else(|e| e.into_inner())),
         |f| {
-            let st = STATE.lock().unwrap();
+            let st = STATE.lock().unwrap_or_else(|e| e.into_inner());
             f(&blank_view_of(&st));
         },
+        blank_finish_off,
     );
     // Windows：上次被控端异常退出（实测 NVIDIA 编码器在会话结束时崩溃），它开的虚拟屏留在系统里没人收：
     // 本机一直多一块看不见的屏，鼠标、窗口会跑进去，远控标签里也多出一块屏。启动 20 秒后还没有会话、
@@ -747,10 +803,10 @@ pub fn spawn_guard_watch() {
         .name("vd-orphan".into())
         .spawn(|| {
             std::thread::sleep(Duration::from_secs(20));
-            let st = STATE.lock().unwrap();
+            let st = STATE.lock().unwrap_or_else(|e| e.into_inner());
             if st.sessions == 0 && !st.ours && !st.manual && backend::virt_active() && backend::has_physical() {
                 log::info!("发现上次留下的虚拟屏（本机接着物理屏、没有远程会话），收掉");
-                backend::virt_off();
+                let _ = backend::virt_off();
             }
         })
         .ok();
@@ -860,6 +916,9 @@ pub fn notify_restored(done: &[String]) {
 }
 
 fn restore(st: &mut State) {
+    // 虚拟屏没拆成（物理屏被摘着又接不回来）：还算我们的，接回后补拆
+    #[allow(unused_mut)]
+    let mut kept = false;
     if st.ours || st.manual || st.last.is_some() {
         log::info!("恢复原分辨率{}", if st.ours || st.manual { "，移除虚拟屏" } else { "" });
     }
@@ -873,7 +932,7 @@ fn restore(st: &mut State) {
         if !st.manual && backend::has_physical() && (st.sessions == 0 || screen_locked()) && mac::park_session_screens() {
             park_watch();
         }
-        backend::virt_off();
+        kept = !backend::virt_off();
     }
     // 一直开着的虚拟屏（没接显示器的 Windows 上它就是主屏，不拆）：分辨率改回会话前的
     #[cfg(windows)]
@@ -887,7 +946,7 @@ fn restore(st: &mut State) {
     }
     // 缩放也要改回去
     backend::scale_restore();
-    st.ours = false;
+    st.ours = kept;
     st.manual = false;
     *WIN_EXT.lock().unwrap() = None;
     backend::phys_restore(st);
@@ -915,8 +974,9 @@ fn win_ext_release(st: &mut State, key: &str) {
         drop(ext);
         if st.ours && !st.manual && backend::has_physical() && LASTS.lock().unwrap().is_empty() {
             log::info!("无线副屏断开，收掉虚拟屏");
-            backend::virt_off();
-            st.ours = false;
+            if backend::virt_off() {
+                st.ours = false;
+            }
             st.last = None;
         }
     }
@@ -1110,8 +1170,7 @@ pub fn set_manual(on: bool) -> Result<(), String> {
         // 拆屏之前把挪过去的窗口放回原位（不管是不是我们开的屏，记录都清掉）
         crate::winplace::restore_moved();
         // 不是本进程开的也拆：被控端异常退出重启后不记得之前开过，用户点了 × 就是不要它（还接着物理屏时才拆，不然会没屏可看）
-        if st.ours || (backend::virt_active() && backend::has_physical()) {
-            backend::virt_off();
+        if (st.ours || (backend::virt_active() && backend::has_physical())) && backend::virt_off() {
             st.ours = false;
         }
         st.last = None;

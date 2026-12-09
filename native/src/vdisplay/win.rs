@@ -82,6 +82,8 @@ pub fn set_enabled(on: bool) -> Result<(), String> {
     if !on && !super::blank::release("要停用虚拟屏") {
         return Err("物理屏还没接回来，先不停用虚拟屏（不然桌面上一块屏都没有）".into());
     }
+    // 虚拟屏启停了：“虚拟屏稳定 5 秒”重新计时
+    super::blank::bump_gen();
     let r = with_device(|set, d| unsafe {
         let params = SP_PROPCHANGE_PARAMS {
             ClassInstallHeader: SP_CLASSINSTALL_HEADER {
@@ -594,7 +596,7 @@ pub fn attach() -> Result<(), String> {
     dm.Anonymous1.Anonymous2.dmPosition.x = right;
     dm.Anonymous1.Anonymous2.dmPosition.y = 0;
     dm.dmFields = DM_POSITION | windows::Win32::Graphics::Gdi::DM_PELSWIDTH | windows::Win32::Graphics::Gdi::DM_PELSHEIGHT;
-    let r = unsafe { ChangeDisplaySettingsExW(PCWSTR(w.as_ptr()), Some(&dm), Some(HWND::default()), CDS_UPDATEREGISTRY | CDS_NORESET, None) };
+    let r = unsafe { ChangeDisplaySettingsExW(PCWSTR(w.as_ptr()), Some(&dm), Some(HWND::default()), reg_flag() | CDS_NORESET, None) };
     let r2 = unsafe { ChangeDisplaySettingsExW(PCWSTR::null(), None, Some(HWND::default()), CDS_TYPE(0), None) };
     if wait_active(3000) {
         log::info!("已把虚拟显示器接到桌面：{}×{}，位置 x={right}", dm.dmPelsWidth, dm.dmPelsHeight);
@@ -614,8 +616,8 @@ pub fn attach() -> Result<(), String> {
 // ---------------- 停用物理屏（只留虚拟屏） ----------------
 // 把物理屏从桌面里摘掉、只留虚拟屏：显示器收不到信号自己待机，窗口都在虚拟屏上。
 // 不是让显示器休眠——休眠的屏远控注入的键鼠也会点亮它。
-// 摘的时候不写进系统的显示配置库（不带 SDC_SAVE_TO_DATABASE）：接回来就是“按配置库里现在这组显示器的设置来”，
-// 不用自己记原来的排布；重启电脑、重新登录时系统也是按配置库来，自己就恢复了。
+// 摘的时候不写进系统的显示配置库（不带 SDC_SAVE_TO_DATABASE），摘着期间改分辨率、主屏、位置也都不写（见 reg_flag）：
+// 重启电脑、重新登录时系统按配置库来，自己就恢复了。接回时先照摘之前拍的快照（见 blank 的标记文件）恢复。
 
 /// 摘掉所有物理屏，只留虚拟屏（虚拟屏要已经接在桌面上）。返回摘掉了几块
 pub fn detach_physical() -> Result<usize, String> {
@@ -675,13 +677,140 @@ pub fn detach_physical() -> Result<usize, String> {
         std::thread::sleep(std::time::Duration::from_millis(150));
     }
     // 没摘干净：别留个半吊子，按配置库恢复
-    let _ = reattach_physical();
+    let _ = reattach_physical(None);
     Err("显示配置交上去了，但物理屏还接着".into())
 }
 
-/// 把摘掉的物理屏接回来：按系统配置库里这组显示器的设置来（就是摘之前的排布、分辨率、主屏）。
-/// 配置库里没有时退到“扩展这些显示器”
-pub fn reattach_physical() -> Result<(), String> {
+/// 读一份显示配置：`all` 为真时是全部可能的路径（QDC_ALL_PATHS，含没激活的），否则只读激活的
+fn ccd_query(all: bool) -> Result<(Vec<windows::Win32::Devices::Display::DISPLAYCONFIG_PATH_INFO>, Vec<windows::Win32::Devices::Display::DISPLAYCONFIG_MODE_INFO>), String> {
+    use windows::Win32::Devices::Display::{
+        GetDisplayConfigBufferSizes, QueryDisplayConfig, DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO, QDC_ALL_PATHS, QDC_ONLY_ACTIVE_PATHS,
+    };
+    let flags = if all { QDC_ALL_PATHS } else { QDC_ONLY_ACTIVE_PATHS };
+    unsafe {
+        let (mut np, mut nm) = (0u32, 0u32);
+        let r = GetDisplayConfigBufferSizes(flags, &mut np, &mut nm);
+        if r.0 != 0 {
+            return Err(format!("读显示配置大小失败（{}）", r.0));
+        }
+        let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); np as usize];
+        let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); nm as usize];
+        let r = QueryDisplayConfig(flags, &mut np, paths.as_mut_ptr(), &mut nm, modes.as_mut_ptr(), None);
+        if r.0 != 0 {
+            return Err(format!("读显示配置失败（{}）", r.0));
+        }
+        paths.truncate(np as usize);
+        modes.truncate(nm as usize);
+        Ok((paths, modes))
+    }
+}
+
+fn to_hex<T: Copy>(v: &[T]) -> String {
+    let b = unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, std::mem::size_of_val(v)) };
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+fn from_hex<T: Copy + Default>(s: &str) -> Option<Vec<T>> {
+    let sz = std::mem::size_of::<T>();
+    if s.len() % 2 != 0 || sz == 0 || (s.len() / 2) % sz != 0 {
+        return None;
+    }
+    let bytes: Vec<u8> = (0..s.len() / 2).map(|i| u8::from_str_radix(&s[i * 2..i * 2 + 2], 16)).collect::<Result<_, _>>().ok()?;
+    let mut out = vec![T::default(); bytes.len() / sz];
+    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), out.as_mut_ptr() as *mut u8, bytes.len()) };
+    Some(out)
+}
+
+/// 摘之前拍一份完整的显示配置（QDC_ALL_PATHS），写进标记文件，接回时优先照它恢复。
+/// 结构体按原样存（同一次开机内显卡号不变；重启过电脑系统自己就恢复了，用不上它）
+pub fn ccd_snapshot() -> Result<serde_json::Value, String> {
+    use windows::Win32::Devices::Display::{DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO};
+    let (paths, modes) = ccd_query(true)?;
+    Ok(serde_json::json!({
+        "psz": std::mem::size_of::<DISPLAYCONFIG_PATH_INFO>(),
+        "msz": std::mem::size_of::<DISPLAYCONFIG_MODE_INFO>(),
+        "paths": to_hex(&paths),
+        "modes": to_hex(&modes),
+    }))
+}
+
+/// 照快照恢复：只交快照里当时激活的那些路径（模式表整份带上，索引才对得上）
+fn ccd_apply_snapshot(s: &serde_json::Value) -> Result<(), String> {
+    use windows::Win32::Devices::Display::{
+        SetDisplayConfig, DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO, SDC_ALLOW_CHANGES, SDC_APPLY, SDC_USE_SUPPLIED_DISPLAY_CONFIG,
+    };
+    const PATH_ACTIVE: u32 = 1;
+    if s["psz"].as_u64() != Some(std::mem::size_of::<DISPLAYCONFIG_PATH_INFO>() as u64) || s["msz"].as_u64() != Some(std::mem::size_of::<DISPLAYCONFIG_MODE_INFO>() as u64) {
+        return Err("快照的结构大小对不上".into());
+    }
+    let paths: Vec<DISPLAYCONFIG_PATH_INFO> = from_hex(s["paths"].as_str().unwrap_or_default()).ok_or("快照里的路径读不出来")?;
+    let mut modes: Vec<DISPLAYCONFIG_MODE_INFO> = from_hex(s["modes"].as_str().unwrap_or_default()).ok_or("快照里的模式读不出来")?;
+    let mut active: Vec<DISPLAYCONFIG_PATH_INFO> = paths.into_iter().filter(|p| p.flags & PATH_ACTIVE != 0).collect();
+    if active.is_empty() {
+        return Err("快照里没有激活的路径".into());
+    }
+    // 摘着的时候虚拟屏的分辨率可能被会话改过：虚拟屏那一路用现在的分辨率，不退回摘之前的
+    if let (Ok((luid, src)), Some((w, h))) = (vdd_source(), vdd_size()) {
+        for p in active.iter_mut().filter(|p| p.sourceInfo.adapterId.LowPart == luid.LowPart && p.sourceInfo.adapterId.HighPart == luid.HighPart && p.sourceInfo.id == src) {
+            let si = unsafe { p.sourceInfo.Anonymous.modeInfoIdx } as usize;
+            // 目标端（时序）让系统按新尺寸重新配
+            p.targetInfo.Anonymous.modeInfoIdx = 0xffff_ffff;
+            if let Some(m) = modes.get_mut(si).filter(|m| m.infoType == windows::Win32::Devices::Display::DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE) {
+                m.Anonymous.sourceMode.width = w;
+                m.Anonymous.sourceMode.height = h;
+            }
+        }
+    }
+    let r = unsafe { SetDisplayConfig(Some(&active), Some(&modes), SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES) };
+    if r != 0 {
+        return Err(format!("系统没接受快照里的显示配置（{r}）"));
+    }
+    Ok(())
+}
+
+/// 接回后把现在生效的配置存进系统的显示配置库：万一摘着的时候有别的程序把“只有虚拟屏”写进了库，这里改回来
+fn ccd_save_current() {
+    use windows::Win32::Devices::Display::{SetDisplayConfig, SDC_ALLOW_CHANGES, SDC_APPLY, SDC_SAVE_TO_DATABASE, SDC_USE_SUPPLIED_DISPLAY_CONFIG};
+    match ccd_query(false) {
+        Ok((paths, modes)) => {
+            let r = unsafe { SetDisplayConfig(Some(&paths), Some(&modes), SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES | SDC_SAVE_TO_DATABASE) };
+            if r != 0 {
+                log::warn!("接回物理屏后把显示配置存进配置库没成功（{r}）");
+            }
+        }
+        Err(e) => log::warn!("接回物理屏后读显示配置失败：{e}"),
+    }
+}
+
+/// 有几块“接着、可用、但没接到桌面上”的物理屏（QDC_ALL_PATHS 里目标可用、却没有任何激活路径的，不算虚拟屏）。
+/// 物理屏不见了时用它分清是我们摘的（> 0），还是显示器睡眠 / 被拔掉（= 0，不是我们能接回来的）
+pub fn detached_physical_targets() -> usize {
+    use windows::Win32::Devices::Display::DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL;
+    const PATH_ACTIVE: u32 = 1;
+    let Ok((paths, _)) = ccd_query(true) else { return 0 };
+    let vdd = vdd_source().ok().map(|(l, _)| (l.LowPart, l.HighPart));
+    let key = |p: &windows::Win32::Devices::Display::DISPLAYCONFIG_PATH_INFO| (p.targetInfo.adapterId.LowPart, p.targetInfo.adapterId.HighPart, p.targetInfo.id);
+    let active: Vec<_> = paths.iter().filter(|p| p.flags & PATH_ACTIVE != 0).map(key).collect();
+    let mut idle: Vec<(u32, i32, u32)> = Vec::new();
+    for p in &paths {
+        let k = key(p);
+        if !p.targetInfo.targetAvailable.as_bool()
+            || p.targetInfo.outputTechnology == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL
+            || vdd == Some((k.0, k.1))
+            || active.contains(&k)
+            || idle.contains(&k)
+        {
+            continue;
+        }
+        idle.push(k);
+    }
+    idle.len()
+}
+
+/// 把摘掉的物理屏接回来：先照摘之前拍的快照恢复（排布、分辨率、主屏都和原来一样），
+/// 不行按系统配置库里这组显示器的设置来；都不行、而确实有接着却没上桌面的物理屏时才退到“扩展显示器”。
+/// 接回后把当前配置存一次进配置库
+pub fn reattach_physical(snap: Option<&serde_json::Value>) -> Result<(), String> {
     use windows::Win32::Devices::Display::{SetDisplayConfig, SDC_APPLY, SDC_TOPOLOGY_EXTEND, SDC_USE_DATABASE_CURRENT};
     crate::winutil::attach_input_desktop();
     let wait = || {
@@ -693,16 +822,50 @@ pub fn reattach_physical() -> Result<(), String> {
         }
         false
     };
-    let r1 = unsafe { SetDisplayConfig(None, None, SDC_APPLY | SDC_USE_DATABASE_CURRENT) };
-    if wait() {
-        return Ok(());
+    let mut notes: Vec<String> = Vec::new();
+    let mut done = None;
+    if let Some(s) = snap {
+        match ccd_apply_snapshot(s) {
+            Ok(()) if wait() => done = Some("照摘之前的快照"),
+            Ok(()) => notes.push("快照交上去了但物理屏没回来".into()),
+            Err(e) => notes.push(e),
+        }
     }
-    let r2 = unsafe { SetDisplayConfig(None, None, SDC_APPLY | SDC_TOPOLOGY_EXTEND) };
-    if wait() {
-        log::info!("按配置库没接回物理屏（返回 {r1}），已用“扩展显示器”接回");
-        return Ok(());
+    if done.is_none() {
+        let r = unsafe { SetDisplayConfig(None, None, SDC_APPLY | SDC_USE_DATABASE_CURRENT) };
+        if wait() {
+            done = Some("按配置库");
+        } else {
+            notes.push(format!("按配置库返回 {r}"));
+        }
     }
-    Err(format!("物理屏没接回来（按配置库返回 {r1}，扩展显示器返回 {r2}；{}）", desk_note(true)))
+    if done.is_none() {
+        if detached_physical_targets() == 0 {
+            return Err(format!("物理屏没接回来，也没有接着却没上桌面的物理屏（可能睡眠或被拔掉）：{}", notes.join("；")));
+        }
+        let r = unsafe { SetDisplayConfig(None, None, SDC_APPLY | SDC_TOPOLOGY_EXTEND) };
+        if wait() {
+            done = Some("用“扩展显示器”");
+        } else {
+            notes.push(format!("扩展显示器返回 {r}"));
+        }
+    }
+    let Some(how) = done else { return Err(format!("物理屏没接回来（{}；{}）", notes.join("；"), desk_note(true))) };
+    if !notes.is_empty() {
+        log::info!("{how}接回了物理屏（之前：{}）", notes.join("；"));
+    }
+    ccd_save_current();
+    Ok(())
+}
+
+/// 物理屏被我们摘着时，改显示设置一律不写进系统的显示配置库（不然“只有虚拟屏”会被存下来，
+/// 接回后下次启用虚拟屏系统又把物理屏关掉）
+fn reg_flag() -> CDS_TYPE {
+    if super::blank::detached() {
+        CDS_TYPE(0)
+    } else {
+        CDS_UPDATEREGISTRY
+    }
 }
 
 /// 这个登录会话里最近一次键鼠输入的时刻（系统开机以来的毫秒数）。本机真实的和程序注入的都算，
@@ -990,7 +1153,9 @@ fn ccd_set_mode(name: &str, w: u32, h: u32) -> Result<(), String> {
         if !hit {
             return Err(format!("显示配置里没找到 {name}（现有：{}）", seen.join("、")));
         }
-        let r = SetDisplayConfig(Some(&paths), Some(&modes), SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES | SDC_SAVE_TO_DATABASE);
+        // 物理屏被摘着时不存进配置库（见 reg_flag）
+        let save = if super::blank::detached() { windows::Win32::Devices::Display::SET_DISPLAY_CONFIG_FLAGS(0) } else { SDC_SAVE_TO_DATABASE };
+        let r = SetDisplayConfig(Some(&paths), Some(&modes), SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES | save);
         if r != 0 {
             return Err(format!("系统没接受新的显示配置（{r}；现有：{}）", seen.join("、")));
         }
@@ -1058,7 +1223,7 @@ fn vdd_set_mode_here(w: u32, h: u32) -> Result<(), String> {
                 last = format!("系统不接受虚拟屏用 {w}×{h}（代码 {}{}）", t.0, desk_note(on_input));
                 continue;
             }
-            let r = ChangeDisplaySettingsExW(PCWSTR(n.as_ptr()), Some(&dm), None, CDS_UPDATEREGISTRY, None);
+            let r = ChangeDisplaySettingsExW(PCWSTR(n.as_ptr()), Some(&dm), None, reg_flag(), None);
             if r != DISP_CHANGE_SUCCESSFUL {
                 last = format!("切换虚拟屏分辨率失败（代码 {}{}）", r.0, desk_note(on_input));
                 // 老接口应用不上：马上换新的显示配置接口试（头一轮和最后一轮各试一次，中间几轮留给“系统还没准备好”的情况）
@@ -1148,7 +1313,7 @@ pub fn place_vdd(pos: super::fit::Pos, align: f64) -> Result<bool, String> {
     dm.Anonymous1.Anonymous2.dmPosition.y = ny;
     dm.dmFields = DM_POSITION;
     let w = wide(&vdd);
-    let r = unsafe { ChangeDisplaySettingsExW(PCWSTR(w.as_ptr()), Some(&dm), Some(HWND::default()), CDS_UPDATEREGISTRY | CDS_NORESET, None) };
+    let r = unsafe { ChangeDisplaySettingsExW(PCWSTR(w.as_ptr()), Some(&dm), Some(HWND::default()), reg_flag() | CDS_NORESET, None) };
     if r.0 != 0 {
         return Err(format!("摆放虚拟屏失败（代码 {}）", r.0));
     }
@@ -1173,6 +1338,10 @@ pub fn restore_primary() {
 
 /// 主屏必须在 (0,0)：把目标挪到原点，其余显示器整体平移，然后一次性生效
 fn set_primary(name: &str) -> Result<(), String> {
+    // 物理屏被摘着：桌面上只有虚拟屏，它就是主屏；这时候换主屏会把“只有虚拟屏”的排布写进配置库，不做
+    if super::blank::detached() {
+        return Ok(());
+    }
     let pos = |n: &str| -> Option<(i32, i32, DEVMODEW)> {
         let w = wide(n);
         let mut dm = DEVMODEW { dmSize: std::mem::size_of::<DEVMODEW>() as u16, ..Default::default() };
@@ -1192,7 +1361,7 @@ fn set_primary(name: &str) -> Result<(), String> {
         dm.Anonymous1.Anonymous2.dmPosition.x = x - ox;
         dm.Anonymous1.Anonymous2.dmPosition.y = y - oy;
         dm.dmFields = DM_POSITION;
-        let mut flags: CDS_TYPE = CDS_UPDATEREGISTRY | CDS_NORESET;
+        let mut flags: CDS_TYPE = reg_flag() | CDS_NORESET;
         if d.name == name {
             flags |= CDS_SET_PRIMARY;
         }
