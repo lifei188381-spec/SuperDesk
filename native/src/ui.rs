@@ -1024,6 +1024,51 @@ async fn set_host_option(name: String, on: bool) -> R<()> {
     .map_err(es)?
 }
 
+/// 组网开放网段（协议 9.6）：本机开放给组网的网段，逗号分隔；空串 = 不开放。只在本机改，服务器改不了
+#[tauri::command]
+async fn set_net_subnets(subnets: String) -> R<String> {
+    let norm = crate::mesh::join_subnets(&crate::mesh::parse_subnets(&subnets, None)?);
+    tauri::async_runtime::spawn_blocking(move || {
+        #[cfg(windows)]
+        if crate::setup_win::is_installed() {
+            let args = vec!["--apply".to_string(), "--net-subnets".into(), norm.clone()];
+            let code = crate::setup_win::run_elevated(&crate::setup_win::installed_exe(), &crate::setup_win::quote(&args)).map_err(es)?;
+            return if code == 0 { Ok(norm) } else { Err("保存失败".into()) };
+        }
+        let mut cfg = config::load().map_err(es)?;
+        cfg.net_subnets = norm.clone();
+        cfg.save().map_err(es)?;
+        Ok(norm)
+    })
+    .await
+    .map_err(es)?
+}
+
+/// 别的设备开放的某个网段：本机用不用（on = 用）
+#[tauri::command]
+async fn set_net_route(net: String, on: bool) -> R<()> {
+    let n = crate::mesh::check_subnet(&net, None, false)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let cur = config::read().net_routes_off;
+        let mut off: Vec<_> = cur.split(',').filter_map(|x| crate::mesh::check_subnet(x, None, true).ok()).filter(|x| *x != n).collect();
+        if !on {
+            off.push(n);
+        }
+        let off = crate::mesh::join_subnets(&off);
+        #[cfg(windows)]
+        if crate::setup_win::is_installed() {
+            let args = vec!["--apply".to_string(), "--net-routes-off".into(), off];
+            let code = crate::setup_win::run_elevated(&crate::setup_win::installed_exe(), &crate::setup_win::quote(&args)).map_err(es)?;
+            return if code == 0 { Ok(()) } else { Err("保存失败".into()) };
+        }
+        let mut cfg = config::load().map_err(es)?;
+        cfg.net_routes_off = off;
+        cfg.save().map_err(es)
+    })
+    .await
+    .map_err(es)?
+}
+
 /// 桌面壁纸给谁：account（只给同账号的控制端）/ all / off。被控端每次会话里现读配置，不用重启
 #[tauri::command]
 async fn set_wall_share(mode: String) -> R<()> {
@@ -1403,7 +1448,7 @@ pub fn run() -> anyhow::Result<()> {
         .invoke_handler(tauri::generate_handler![
             sites_list, site_add, center_probe, site_remove, site_login, site_logout, site_devices,
             get_state, open_console, open_browser, latest_version, save_settings, install_agent, uninstall_agent, open_perm, net_diagnose, tunnel_state, tunnel_login, tunnel_logout, tunnel_add, tunnel_remove, open_remote, book_set, book_remove, tunnel_register, set_access, refresh_code, net_quick, set_tunnel_policy, server_call, restart_if_updated, tunnel_rename, embed_params, set_control, tunnel_open, wall_get, plugins_list, plugin_install, plugin_remove, plugin_open,
-            ident_forget, mesh_state, pass_check, pass_set, open_files, ft_state, ft_ls, ft_mkdir, ft_send, ft_cancel, ft_pause, ft_clear, ft_test_report, ft_places,
+            ident_forget, mesh_state, set_net_subnets, set_net_route, pass_check, pass_set, open_files, ft_state, ft_ls, ft_mkdir, ft_send, ft_cancel, ft_pause, ft_clear, ft_test_report, ft_places,
             open_term, term_state, term_send, term_input, term_clip, term_test_report, set_term_policy, ice_extra_get, ice_extra_set, servers_extra_get, servers_extra_set, set_lock_policy, set_wall_share, tunnels_in, set_privacy_policy, set_host_option, display_guard, set_privacy_look, privacy_preview, set_ui_theme
         ])
         .setup(|app| {

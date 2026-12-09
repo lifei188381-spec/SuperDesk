@@ -1,7 +1,12 @@
 //! 组网的虚拟网卡（Linux）：内核自带的 TUN 设备（/dev/net/tun），不用装驱动。
 //! 要 root（或 CAP_NET_ADMIN）：装成系统服务时就是 root。地址和 MTU 用 iproute2 的 `ip` 命令配。
 //! 网卡不设成常驻的：本进程一退（或关掉组网），文件描述符关闭，网卡自己消失。
-use crate::mesh::{Tun, TunHandle, MTU};
+//!
+//! 开放网段（协议 9.6）由系统转发：打开 IP 转发（net.ipv4.ip_forward，原来是关的，不再开放时改回去），
+//! 用 iptables 对“组网网段 → 开放网段”的流量做源地址伪装（MASQUERADE），并在 FORWARD 链里放行这两个方向
+//! （有的机器 FORWARD 默认丢弃，比如装了 Docker 的）。规则在不再开放、关网卡、进程退出时删掉。
+//! 没有 iptables（或者加规则失败）时不由系统转，退回程序里的用户态 NAT（mesh_nat.rs）。
+use crate::mesh::{Net, Tun, TunHandle, MTU};
 use anyhow::{bail, Context, Result};
 use std::io::{Read, Write};
 use std::net::Ipv4Addr;
@@ -31,10 +36,51 @@ fn ip(args: &[&str]) -> Result<()> {
     Ok(())
 }
 
+fn iptables(args: &[String]) -> Result<()> {
+    let out = std::process::Command::new("iptables").args(["-w", "5"]).args(args).output().context("运行 iptables 失败（没装？）")?;
+    if !out.status.success() {
+        bail!("iptables {}：{}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(())
+}
+
+const IP_FORWARD: &str = "/proc/sys/net/ipv4/ip_forward";
+
+#[derive(Default)]
+struct Fwd {
+    /// 加上的规则（-A / -I 之后的部分，删的时候换成 -D）
+    rules: Vec<Vec<String>>,
+    /// ip_forward 是本进程打开的：不再开放时改回 0
+    set_forward: bool,
+}
+impl Fwd {
+    fn clear(&mut self) {
+        for r in self.rules.drain(..).rev() {
+            let mut d = r.clone();
+            if let Some(i) = d.iter().position(|x| x == "-A" || x == "-I") {
+                d[i] = "-D".into();
+                // -I 链名 位置：删的时候不要位置
+                if r[i] == "-I" && d.get(i + 2).is_some_and(|x| x.parse::<u32>().is_ok()) {
+                    d.remove(i + 2);
+                }
+            }
+            if let Err(e) = iptables(&d) {
+                log::warn!("组网：删 iptables 规则失败：{e:#}");
+            }
+        }
+        if std::mem::take(&mut self.set_forward) {
+            let _ = std::fs::write(IP_FORWARD, "0");
+            log::info!("组网：IP 转发已改回关闭");
+        }
+    }
+}
+
 pub struct LinuxTun {
     file: std::fs::File,
     stop: Arc<AtomicBool>,
     reader: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
+    routes: std::sync::Mutex<Vec<Net>>,
+    fwd: std::sync::Mutex<Fwd>,
 }
 
 impl Tun for LinuxTun {
@@ -42,10 +88,67 @@ impl Tun for LinuxTun {
         // 一次 write 就是一个包；写不进去（队列满）就丢，和真网卡一样
         let _ = (&self.file).write(pkt);
     }
+
+    fn set_routes(&self, nets: &[Net]) -> Result<()> {
+        let mut cur = self.routes.lock().unwrap();
+        let mut err = None;
+        for n in cur.iter().filter(|n| !nets.contains(n)) {
+            let n = n.to_string();
+            let _ = ip(&["route", "del", n.as_str(), "dev", ADAPTER]);
+        }
+        let mut now = Vec::new();
+        for n in nets {
+            let ns = n.to_string();
+            match ip(&["route", "replace", ns.as_str(), "dev", ADAPTER]) {
+                Ok(()) => now.push(*n),
+                Err(e) => err = Some(e),
+            }
+        }
+        *cur = now;
+        err.map_or(Ok(()), Err)
+    }
+
+    fn set_forward(&self, nets: &[Net], mesh: Net) -> Result<bool> {
+        let mut f = self.fwd.lock().unwrap();
+        f.clear();
+        if nets.is_empty() {
+            return Ok(false);
+        }
+        let on = std::fs::read_to_string(IP_FORWARD).map(|s| s.trim() == "1").unwrap_or(false);
+        if !on {
+            if let Err(e) = std::fs::write(IP_FORWARD, "1") {
+                log::warn!("组网：打开 IP 转发失败（{e}），改由程序内的 NAT 转发");
+                return Ok(false);
+            }
+            f.set_forward = true;
+        }
+        fn sv(v: &[&str]) -> Vec<String> {
+            v.iter().map(|x| x.to_string()).collect()
+        }
+        let m = mesh.to_string();
+        let m = m.as_str();
+        let mut rules = vec![sv(&["-I", "FORWARD", "1", "-o", ADAPTER, "-d", m, "-m", "conntrack", "--ctstate", "RELATED,ESTABLISHED", "-j", "ACCEPT"])];
+        for n in nets {
+            let n = n.to_string();
+            let n = n.as_str();
+            rules.push(sv(&["-t", "nat", "-A", "POSTROUTING", "-s", m, "-d", n, "-j", "MASQUERADE"]));
+            rules.push(sv(&["-I", "FORWARD", "1", "-i", ADAPTER, "-s", m, "-d", n, "-j", "ACCEPT"]));
+        }
+        for r in rules {
+            if let Err(e) = iptables(&r) {
+                log::warn!("组网：加 iptables 规则失败（{e:#}），改由程序内的 NAT 转发");
+                f.clear();
+                return Ok(false);
+            }
+            f.rules.push(r);
+        }
+        Ok(true)
+    }
 }
 
 impl Drop for LinuxTun {
     fn drop(&mut self) {
+        self.fwd.lock().unwrap().clear();
         self.stop.store(true, Ordering::SeqCst);
         if let Some(t) = self.reader.lock().unwrap().take() {
             let _ = t.join();
@@ -113,5 +216,8 @@ pub fn open(addr: Ipv4Addr, bits: u8) -> Result<TunHandle> {
             }
         })
         .context("启动读包线程失败")?;
-    Ok(TunHandle { dev: Arc::new(LinuxTun { file, stop, reader: std::sync::Mutex::new(Some(reader)) }), rx })
+    Ok(TunHandle {
+        dev: Arc::new(LinuxTun { file, stop, reader: std::sync::Mutex::new(Some(reader)), routes: Default::default(), fwd: Default::default() }),
+        rx,
+    })
 }

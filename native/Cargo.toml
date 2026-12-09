@@ -46,6 +46,8 @@ sha1 = "0.10"
 md-5 = "0.10"
 ureq = "2"
 if-addrs = "0.13"
+# 组网开放网段时的用户态 NAT（src/mesh_nat.rs）：在程序里终结转发进来的 TCP，再用普通套接字连目标。只要 TCP 和 IPv4
+smoltcp = { version = "0.12", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "socket-tcp"] }
 # 声音回传 / 麦克风（src/audio/）：libopus 转译成的纯 Rust 版，不需要 cmake / C 编译器，交叉编译 Windows 也直接过
 unsafe-libopus = "0.2"
 

@@ -7,7 +7,7 @@
 // 每条结果：{ id, title, ref, status: 'pass' | 'fail' | 'skip', detail }
 //
 // 会在对方站点留下的痕迹：登记两三个随机设备码（名字以“一致性测试”开头）；记 2 次失败的接入
-// （P-2、P-3，样板实现同一地址 15 分钟内满 5 次会锁，所以别连着跑三遍）；P-10 会把测试账号的
+// （P-2、P-3，样板实现同一地址 15 分钟内满 5 次会锁，所以别连着跑三遍）；P-17 会让两个测试设备码各占一个组网地址；P-10 会把测试账号的
 // 密码核对限额用掉一部分。
 const crypto = require('node:crypto');
 const WebSocket = require('ws');
@@ -252,6 +252,27 @@ async function run(o) {
       await withTimeout(a.closed, 3000, '旧的那条设备连接没有被关掉');
       const c = await ctl();
       await session(c, b);
+    });
+
+    await check('P-17', '11.1', '组网开放网段：只下发合格的私有网段，关了组网就撤掉', async () => {
+      const net = { caps: ['gpake1', 'norelay', 'net1'], net: true };
+      const a = await host({ msg: { ...net, subnets: ['192.168.77.0/24', '0.0.0.0/0', '8.8.8.0/24', '192.168.77.9/24'] } });
+      if (!a.ok.net) skip('这家没有组网（ok 里没有 net）');
+      const mesh = a.ok.net;
+      const b = await host({ msg: net });
+      const seen = (f) => b.next((m) => m.type === 'net-peers' && (m.list || []).some((x) => x.id === a.id && f(x)), 3000).then((m) => m.list.find((x) => x.id === a.id));
+      let e;
+      try { e = await seen(() => true); } catch { skip('两台测试设备在这家不算能互通的设备（名单里没有对方）'); }
+      must(Array.isArray(e.subnets), 'net-peers 的条目里没有 subnets');
+      must(same(e.subnets, ['192.168.77.0/24']), '下发的网段不对（默认路由、公网、主机位不为 0 的都该丢掉）：' + JSON.stringify(e.subnets));
+      // 和组网自己的网段重叠的不下发
+      const [o1, o2] = mesh.ip.split('.');
+      a.put({ type: 'net-on', on: true, subnets: [`${o1}.${o2}.0.0/16`, '192.168.78.0/24'] });
+      e = await seen((x) => x.subnets.includes('192.168.78.0/24'));
+      must(same(e.subnets, ['192.168.78.0/24']), '和组网网段重叠的也下发了：' + JSON.stringify(e.subnets));
+      a.put({ type: 'net-on', on: false, subnets: ['192.168.78.0/24'] });
+      e = await seen((x) => !x.on);
+      must(same(e.subnets, []), '关了组网，网段还在：' + JSON.stringify(e.subnets));
     });
 
     await check('P-12', '5.2', '下发的中继凭证符合 5.2 的格式', async () => {

@@ -91,6 +91,10 @@ table { border-collapse: collapse; width: 100%; } td, th { text-align: left; pad
       <h2>组网</h2>
       <div class="row"><label class="k">开关</label><div class="v"><label><input type="checkbox" id="fNet"> 加入组网</label> <span id="netInfo" class="hint"></span></div></div>
       <div id="netPeers"></div>
+      <div class="row"><label class="k" for="fSubnets">开放网段</label><div class="v"><input id="fSubnets" placeholder="例如 192.168.3.0/24，多个用逗号隔开；留空 = 不开放">
+        <div class="hint">把本机所在的内网开放给组网里的其他设备：它们访问这些地址时，流量经本机转进去（对方看到的来源是本机）。只能填私有网段，默认不开放。</div>
+        <div id="netOffer" class="hint"></div></div></div>
+      <div id="netRoutes"></div>
     </div>
 
     <div class="card">
@@ -204,7 +208,30 @@ table { border-collapse: collapse; width: 100%; } td, th { text-align: left; pad
       cells[j * 3 + 1].appendChild(document.createTextNode(p.ip || ''));
       cells[j * 3 + 2].appendChild(document.createTextNode(p.state || p.path || (p.on ? '在线' : '未连接')));
     }
+    // 别的设备开放的网段：每条一个勾选框，去掉勾 = 本机不用这个网段（勾选框直接保存，不等“保存”按钮）
+    var off = n.off || [], rs = n.routes || [], STATE = { on: '使用中', standby: '备用（另一台设备也开放了它）', off: '已关闭', conflict: '没用' };
+    var o = n.subnets && n.subnets.length ? '已开放：' + n.subnets.join('、') + (n.fwd === 'kernel' ? '（系统转发）' : '（程序内转发）') : '';
+    if (n.offerErr) o = '设置不对，没有开放：' + n.offerErr;
+    else if (n.fwdErr) o = '开放失败：' + n.fwdErr;
+    text('netOffer', o);
+    h = '';
+    if (rs.length) {
+      h = '<table><tr><th>用</th><th>别的设备开放的网段</th><th>经哪台设备</th><th>状态</th></tr>';
+      for (var r = 0; r < rs.length; r++) h += '<tr><td><input type="checkbox"></td><td></td><td></td><td></td></tr>';
+      h += '</table>';
+    }
+    $('netRoutes').innerHTML = h;
+    var rc = $('netRoutes').getElementsByTagName('td'), boxes = $('netRoutes').getElementsByTagName('input');
+    for (var q = 0; q < rs.length; q++) {
+      var x = rs[q];
+      boxes[q].checked = x.state !== 'off';
+      boxes[q].onclick = (function (net, box) { return function () { setRoute(net, box.checked); }; })(x.net, boxes[q]);
+      rc[q * 4 + 1].appendChild(document.createTextNode(x.net));
+      rc[q * 4 + 2].appendChild(document.createTextNode((x.viaName || x.via) + ' ' + (x.viaIp || '')));
+      rc[q * 4 + 3].appendChild(document.createTextNode((STATE[x.state] || x.state) + (x.why ? '：' + x.why : '')));
+    }
     if (!form) return;
+    $('fSubnets').value = n.offerCfg || '';
     $('fName').value = s.name || ''; $('fServer').value = s.server || ''; $('fKey').value = '';
     text('fKeyHint', s.hasKey ? '已设置。留空表示不改' : '没有设置。服务器要求接入密钥时才需要填');
     $('fMode').value = m; $('fPass').value = '';
@@ -229,6 +256,17 @@ table { border-collapse: collapse; width: 100%; } td, th { text-align: left; pad
 
   // ---------- 保存 ----------
   function note(cls, s) { $('msg').className = cls; text('msg', s); }
+  // 别的设备开放的某个网段，本机用不用：改的是“关掉的网段”那一串
+  function setRoute(net, on) {
+    var list = String((cur.net || {}).offCfg || '').split(','), out = [];
+    for (var i = 0; i < list.length; i++) if (list[i] && list[i] !== net) out.push(list[i]);
+    if (!on) out.push(net);
+    api('POST', '/api/set', { netRoutesOff: out.join(',') }, function (code, d) {
+      if (code !== 200) return note('bad', d.error || '保存失败');
+      note('ok', on ? '已启用 ' + net : '已关闭 ' + net + '：发往这个网段的包不再进组网');
+      refresh(false);
+    });
+  }
   $('saveBtn').onclick = function () {
     if (!cur) return;
     var b = {}, v;
@@ -242,6 +280,7 @@ table { border-collapse: collapse; width: 100%; } td, th { text-align: left; pad
     if ($('fBridge').checked !== !!cur.bridge) b.bridge = $('fBridge').checked;
     if ($('fWall').value !== (cur.wallShare || 'account')) b.wallShare = $('fWall').value;
     if ($('fNet').checked !== !!(cur.net || {}).want) b.net = $('fNet').checked;
+    if ((v = $('fSubnets').value) !== ((cur.net || {}).offerCfg || '')) b.netSubnets = v;
     if ((v = $('fIce').value) !== (cur.iceExtra || '')) b.iceExtra = v;
     if ((v = $('fExtra').value) !== (cur.serversExtra || '')) b.serversExtra = v;
     if ($('fWebui').value !== (cur.webui === 'lan' ? 'lan' : 'local')) b.webui = $('fWebui').value;
