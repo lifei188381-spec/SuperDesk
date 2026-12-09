@@ -467,7 +467,7 @@ mod imp {
     pub fn watch(stop: Arc<AtomicBool>, send: Box<dyn Fn(String) + Send>, sel: crate::displays::Selection) {
         let _ = std::thread::Builder::new().name("cursor".into()).spawn(move || {
             let mut sent: HashSet<u32> = HashSet::new();
-            let mut last: Option<(isize, bool)> = None;
+            let mut last: Option<(isize, bool, bool)> = None;
             let mut last_id: Option<u32> = None;
             let mut attached = Instant::now() - Duration::from_secs(1);
             let mut screen = OnScreen::new(sel);
@@ -494,7 +494,7 @@ mod imp {
                     // 指针已经在画面里（软件指针）：对控制端说藏起来，并注明原因（它据此不当成“远端藏了指针”去自动锁鼠）
                     let inframe = super::in_frame();
                     let showing = showing && !inframe;
-                    let now = (ci.hCursor.0 as isize ^ (inframe as isize) << 62, showing);
+                    let now = (ci.hCursor.0 as isize, showing, inframe);
                     if last != Some(now) {
                         last = Some(now);
                         if inframe {

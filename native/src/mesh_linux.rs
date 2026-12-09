@@ -183,11 +183,12 @@ impl Tun for LinuxTun {
         }
         let mut now: Vec<Net> = cur.iter().filter(|n| nets.contains(n)).copied().collect();
         let mut err = None;
-        for n in nets.iter().filter(|n| !now.contains(n)) {
+        let todo: Vec<Net> = nets.iter().filter(|n| !now.contains(n)).copied().collect();
+        for n in todo {
             // add 不是 replace：同一网段已经有路由（同样的优先级）就报错不加，不覆盖别人的
             let ns = n.to_string();
             match ip(&["route", "add", ns.as_str(), "dev", ADAPTER, "metric", METRIC]) {
-                Ok(()) => now.push(*n),
+                Ok(()) => now.push(n),
                 Err(e) => err = Some(e),
             }
         }
