@@ -180,7 +180,7 @@ const openNet = (e) => { e.stopPropagation(); st.net.pinned = true; };
         <n-button text :disabled="!!ccBusy" @click="connectByCode('files', 'office', false, true)">传输文件</n-button>
         <span class="err grow" style="text-align:right;margin:0">{{ ccMsg }}</span>
       </div>
-      <div class="ccsub" style="opacity:.7">连别家站点上的设备：设备码后面加 @站点，例如 123 456 789@desk.example.com（那一家不开放免登录的话，先到“用户与服务中心”页登录那一家）
+      <div class="ccsub" style="opacity:.7">连别家站点上的设备：设备码后面加 @站点，例如 123 456 789@desk.example.com（那一家不开放免登录的话，先到“服务中心”页登录那一家）
       </div>
     </n-card>
 

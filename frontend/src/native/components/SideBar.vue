@@ -9,7 +9,7 @@ import NetSignal from './NetSignal.vue';
 const user = computed(() => (st.t && st.t.user) || {});
 const acctText = computed(() => (st.t && st.t.state === 'online' ? `${user.value.name || ''}${isAdmin.value ? '（管理员）' : ''}` : '正在连接服务器…'));
 const nav = computed(() => {
-  const n = [{ k: 'home', t: '首页' }, { k: 'devices', t: '我的设备' }, { k: 'net', t: '组网' }, { k: 'center', t: '用户与服务中心' }, { k: 'settings', t: '设置' }];
+  const n = [{ k: 'home', t: '首页' }, { k: 'devices', t: '我的设备' }, { k: 'net', t: '组网' }, { k: 'center', t: '服务中心' }, { k: 'settings', t: '设置' }];
   // 插件页：装了对应插件才出现
   if (hasPlugin('rdp')) n.push({ h: '插件' }, { k: 'rdp', t: '远程桌面' });
   return n;
@@ -36,7 +36,7 @@ async function logout() {
       <div v-if="loggedIn" class="who">
         <n-avatar round :size="30" class="av" @click="showPage('center')">{{ (user.name || '?').slice(0, 1).toUpperCase() }}</n-avatar>
         <div style="min-width:0">
-          <div class="nm" title="用户与服务中心" @click="showPage('center')">{{ acctText }}</div>
+          <div class="nm" title="服务中心" @click="showPage('center')">{{ acctText }}</div>
           <a class="out" @click="logout">退出登录</a>
         </div>
       </div>

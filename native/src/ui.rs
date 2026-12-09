@@ -509,7 +509,7 @@ async fn open_remote(app: tauri::AppHandle, device: String, name: String, mode: 
     let mut site_ws = String::new();
     let mut site_token = String::new();
     if !site.is_empty() {
-        // 记过的站点直接用；没记过的现读它的声明并记下来（之后在“用户与服务中心”页里能看到、能登录）
+        // 记过的站点直接用；没记过的现读它的声明并记下来（之后在“服务中心”页里能看到、能登录）
         let s = site.clone();
         let found = match crate::sites::get(&site) {
             Some(x) => Ok(Some(x)),
@@ -523,7 +523,7 @@ async fn open_remote(app: tauri::AppHandle, device: String, name: String, mode: 
         match found {
             None => site.clear(),
             Some(x) if x.token.is_empty() && !x.guest => {
-                return Err(format!("{} 要登录后才能连接：到“用户与服务中心”页里登录这一家", x.site));
+                return Err(format!("{} 要登录后才能连接：到“服务中心”页里登录这一家", x.site));
             }
             Some(x) => {
                 log::info!("连别家站点上的设备：{}（{}，{}）", x.site, x.base, if x.token.is_empty() { "免登录" } else { "已登录" });
@@ -1213,6 +1213,11 @@ fn sites_list() -> Value {
 async fn site_add(addr: String) -> R<()> {
     tauri::async_runtime::spawn_blocking(move || crate::sites::add(&addr).map(|_| ())).await.map_err(es)?
 }
+/// 检测一个地址是哪种服务中心、有哪些能力（不记任何东西）
+#[tauri::command]
+async fn center_probe(addr: String) -> R<Value> {
+    tauri::async_runtime::spawn_blocking(move || crate::sites::probe(&addr)).await.map_err(es)?
+}
 #[tauri::command]
 fn site_remove(site: String) {
     crate::sites::remove(&site)
@@ -1396,7 +1401,7 @@ pub fn run() -> anyhow::Result<()> {
             }
         })
         .invoke_handler(tauri::generate_handler![
-            sites_list, site_add, site_remove, site_login, site_logout, site_devices,
+            sites_list, site_add, center_probe, site_remove, site_login, site_logout, site_devices,
             get_state, open_console, open_browser, latest_version, save_settings, install_agent, uninstall_agent, open_perm, net_diagnose, tunnel_state, tunnel_login, tunnel_logout, tunnel_add, tunnel_remove, open_remote, book_set, book_remove, tunnel_register, set_access, refresh_code, net_quick, set_tunnel_policy, server_call, restart_if_updated, tunnel_rename, embed_params, set_control, tunnel_open, wall_get, plugins_list, plugin_install, plugin_remove, plugin_open,
             ident_forget, mesh_state, pass_check, pass_set, open_files, ft_state, ft_ls, ft_mkdir, ft_send, ft_cancel, ft_pause, ft_clear, ft_test_report, ft_places,
             open_term, term_state, term_send, term_input, term_clip, term_test_report, set_term_policy, ice_extra_get, ice_extra_set, servers_extra_get, servers_extra_set, set_lock_policy, set_wall_share, tunnels_in, set_privacy_policy, set_host_option, display_guard, set_privacy_look, privacy_preview, set_ui_theme

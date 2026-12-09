@@ -116,6 +116,70 @@ pub fn remove(site: &str) {
     save(&all);
 }
 
+/// 检测一个地址是哪种服务中心、有哪些能力（服务中心页用；只读，不记任何东西）。阻塞调用。
+/// - `stun:` / `turn:` / `turns:` 开头：只提供打洞 / 中继的中心，发一个 STUN 绑定请求看它在不在
+/// - 其余当站点地址：读它的声明（规范第 8 节的 /.well-known/superdesk），能力照声明里写的报
+/// - 读不到声明、但同一个主机的 3478 端口有 STUN 应答：也算一家只管打洞的中心
+pub fn probe(addr: &str) -> Result<Value, String> {
+    let a = addr.trim().trim_end_matches('/');
+    if a.is_empty() {
+        return Err("先填地址".into());
+    }
+    let low = a.to_lowercase();
+    if let Some((scheme, rest)) = low.split_once(':').filter(|(s, _)| matches!(*s, "stun" | "turn" | "turns")) {
+        let hp = rest.split('?').next().unwrap_or_default().trim_start_matches('/');
+        if hp.is_empty() || !hp.bytes().all(|b| b.is_ascii_alphanumeric() || b".-:[]".contains(&b)) {
+            return Err("地址不对，写成 stun:主机:端口 或 turn:主机:端口".into());
+        }
+        // 没写端口的补上默认的（[v6] 字面地址以 ] 结尾也是没写端口）
+        let hp = if hp.ends_with(']') || !hp.rsplit_once(':').is_some_and(|(_, p)| p.parse::<u16>().is_ok()) { format!("{hp}:{}", if scheme == "turns" { 5349 } else { 3478 }) } else { hp.to_string() };
+        let tcp = scheme == "turns" || low.contains("transport=tcp");
+        // 走 TCP / TLS 的中继没法用一个 UDP 包探，照实说没测
+        let rtt = if tcp { None } else { crate::netdiag::stun_alive(&hp) };
+        let host = hp.rsplit_once(':').map(|x| x.0).unwrap_or(&hp).to_string();
+        return Ok(json!({
+            "kind": "ice", "name": host, "url": format!("{scheme}:{hp}{}", if low.contains("transport=tcp") { "?transport=tcp" } else { "" }),
+            "stun": scheme == "stun", "turn": scheme != "stun", "alive": rtt.is_some(), "rtt": rtt, "tested": !tcp,
+        }));
+    }
+    let host = a.split_once("://").map(|x| x.1).unwrap_or(a).to_lowercase();
+    if host.len() > 200 || !host.bytes().all(|b| b.is_ascii_alphanumeric() || b".-:[]".contains(&b)) {
+        return Err("地址不对，写成 域名、域名:端口，或者 stun: / turn: 开头的打洞中继地址".into());
+    }
+    let bases: Vec<String> =
+        if a.starts_with("http://") || a.starts_with("https://") { vec![a.to_string()] } else if a.starts_with("ws://") || a.starts_with("wss://") { vec![crate::update::http_base(a)] } else { vec![format!("https://{host}"), format!("http://{host}")] };
+    let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(5)).build();
+    for base in bases {
+        let Some(body) = agent.get(&format!("{base}/.well-known/superdesk")).call().ok().and_then(|r| r.into_string().ok()) else { continue };
+        let Ok(v) = serde_json::from_str::<Value>(&body) else { continue };
+        if !v.is_object() || v["v"].is_null() {
+            continue;
+        }
+        let rz = &v["rendezvous"];
+        let strs = |x: &Value| -> Vec<String> { x.as_array().into_iter().flatten().filter_map(|u| u.as_str().map(String::from)).take(8).collect() };
+        let main = base.trim_end_matches('/') == crate::update::http_base(&crate::config::read().server).trim_end_matches('/');
+        return Ok(json!({
+            "kind": "site", "name": host, "site": norm(&host), "base": base, "secure": base.starts_with("https://"), "main": main,
+            "software": v["software"]["name"].as_str().unwrap_or_default().chars().take(40).collect::<String>(),
+            "build": v["software"]["build"].as_str().unwrap_or_default().chars().take(40).collect::<String>(),
+            "proto": v["identity"]["proto"].as_str().unwrap_or_default().chars().take(20).collect::<String>(),
+            "rendezvous": rz.is_object(), "guest": rz["guest"] == true, "openHost": rz["openHost"] == true,
+            // 这一家公布在声明里的接入密钥（本来就是公开的）：让本机去那里上线时界面原样带上，不显示
+            "hostKey": rz["hostKey"].as_str().is_some_and(|k| !k.is_empty()),
+            "hostKeyPub": rz["hostKey"].as_str().filter(|k| k.len() <= 200).unwrap_or_default(),
+            "stun": strs(&v["stun"]), "turn": strs(&v["turn"]["urls"]),
+            "terms": v["terms"].as_str().filter(|t| t.starts_with("http")).unwrap_or_default(),
+        }));
+    }
+    // 没有声明：看它是不是一台单独的打洞服务器
+    let hp = if host.ends_with(']') || !host.rsplit_once(':').is_some_and(|(_, p)| p.parse::<u16>().is_ok()) { format!("{host}:3478") } else { host.clone() };
+    if let Some(rtt) = crate::netdiag::stun_alive(&hp) {
+        let name = hp.rsplit_once(':').map(|x| x.0).unwrap_or(&hp).to_string();
+        return Ok(json!({ "kind": "ice", "name": name, "url": format!("stun:{hp}"), "stun": true, "turn": false, "alive": true, "rtt": rtt, "tested": true }));
+    }
+    Err(format!("{host} 上读不到服务声明，{hp} 上也没有打洞服务应答：地址不对，或者那不是 SuperDesk 协议的服务中心"))
+}
+
 fn set_token(site: &str, token: &str, user: &str) {
     let _g = LOCK.lock().unwrap();
     let mut all = load();

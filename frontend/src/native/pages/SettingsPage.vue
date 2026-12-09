@@ -20,7 +20,7 @@ async function act(which, msgRef, fn) {
   busy.value = ''; refresh();
 }
 const save = () => act('save', saveMsg, async () => {
-  // 服务器地址和接入密钥在“用户与服务中心”页改，这里原样带上
+  // 服务器地址和接入密钥在“服务中心”页改，这里原样带上
   await invoke('save_settings', { server: s.value.server, key: '', name: fName.value });
   saveMsg.value = Msg('已保存', true);
 });
@@ -121,7 +121,7 @@ const copyLan = () => s.value.lanGet && navigator.clipboard.writeText(s.value.la
   <section class="page">
     <n-card title="本机">
       <div class="fl"><span>设备名称</span><n-input v-model:value="fName" :maxlength="40" /></div>
-      <div class="muted" style="margin-top:8px">账号和登录密码、服务器地址和接入密钥，以及别家站点、打洞 / 中继服务器，都在 <n-button text type="primary" @click="showPage('center')">“用户与服务中心”</n-button> 页。</div>
+      <div class="muted" style="margin-top:8px">账号和登录密码、服务器地址和接入密钥，以及别家站点、打洞 / 中继服务器，都在 <n-button text type="primary" @click="showPage('center')">“服务中心”</n-button> 页。</div>
       <p class="err" :class="{ 'ok-msg': saveMsg.ok }">{{ saveMsg.text }}</p>
       <div class="row"><n-button type="primary" :loading="busy === 'save'" @click="save">保存</n-button><span class="grow"></span><n-button text :loading="busy === 'un'" @click="uninstall">{{ mac ? '停用被控端' : '卸载 SuperDesk' }}</n-button></div>
     </n-card>

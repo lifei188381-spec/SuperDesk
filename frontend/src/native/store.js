@@ -29,7 +29,7 @@ export const hasPlugin = (id) => st.plugins.some((p) => p.id === id && p.install
 // 权限模型只有一层：管理员（服务器上的角色）能看到并连接这台服务器上所有登记过的设备，普通账号只看自己名下的。
 // 要更细的权限，由服务方自己在服务器上做；用户、邀请码、设备归属的管理都在网页控制台
 export const isAdmin = computed(() => !!(st.t && st.t.user && st.t.user.role === 'admin'));
-export const PAGES = { home: '首页', devices: '我的设备', net: '组网', center: '用户与服务中心', settings: '设置', rdp: '远程桌面' };
+export const PAGES = { home: '首页', devices: '我的设备', net: '组网', center: '服务中心', settings: '设置', rdp: '远程桌面' };
 export function showPage(p) {
   if (!PAGES[p]) p = 'home';
   st.page = p;

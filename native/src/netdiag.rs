@@ -46,6 +46,15 @@ struct StunReply {
     rtt: Duration,
 }
 
+/// 这个地址（主机:端口）上有没有 STUN / TURN 服务在应答：发一个绑定请求，1.5 秒内有回应就算（服务中心页检测地址用）。
+/// 返回往返毫秒数
+pub fn stun_alive(host_port: &str) -> Option<u32> {
+    use std::net::ToSocketAddrs;
+    let dest = host_port.to_socket_addrs().ok()?.next()?;
+    let sock = UdpSocket::bind(if dest.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" }).ok()?;
+    stun(&sock, dest, 0x0001, Duration::from_millis(1500)).map(|r| r.rtt.as_millis() as u32)
+}
+
 /// 发一个 STUN 请求并等回应。kind：0x0001 绑定请求，0x0003 中继分配请求
 fn stun(sock: &UdpSocket, dest: SocketAddr, kind: u16, timeout: Duration) -> Option<StunReply> {
     let txid: [u8; 12] = rand::random();
