@@ -909,6 +909,32 @@ const remote = (() => {
     const fmt = ok265 && !(ok264 && c444Ok.prefer === 'h264') ? 'h265' : ok264 ? 'h264' : '';
     return !!fmt && SDWC.c444via[fmt] === 'wasm';
   };
+  // 本机屏幕的刷新率：数 40 次重绘的间隔估出来（浏览器没有直接给的接口），凑到常见的档位上；估不出来（页面在后台、
+  // 省电模式把重绘压到 30 次）就是 0 = 不知道。帧率上限默认跟着它走：超过本机刷新率的帧显示不出来，白占码率和解码；
+  // 游戏模式不限（多出来的帧能让显示的那一帧更新一点，延迟低几毫秒）
+  let localHz = 0;
+  // 对方虚拟屏的情况（随显示器列表来）：ok 能建、on 开着、hz 最高刷新率（老版本不报 = 0）、cur 现在看的就是虚拟屏、id 虚拟屏的编号
+  let vdInfo = {};
+  function measureHz() {
+    if (document.hidden || !window.requestAnimationFrame) return;
+    const ts = [];
+    const step = (t) => {
+      ts.push(t);
+      if (ts.length < 41) { requestAnimationFrame(step); return; }
+      const d = ts.slice(1).map((v, i) => v - ts[i]).sort((a, b) => a - b);
+      const raw = 1000 / d[d.length >> 1];
+      const hz = [60, 75, 90, 100, 120, 144, 165, 180, 240].reduce((a, b) => (Math.abs(b - raw) < Math.abs(a - raw) ? b : a));
+      if (!(raw > 45) || Math.abs(hz - raw) > hz * 0.08 || hz === localHz) return;
+      localHz = hz;
+      tele('log', 'ui.local-hz', { hz, raw: Math.round(raw * 10) / 10 });
+      window.dispatchEvent(new Event('sd-local-hz'));
+    };
+    requestAnimationFrame(step);
+  }
+  measureHz();
+  // 窗口拖到另一块屏幕、从后台回来：重新量
+  document.addEventListener('visibilitychange', () => setTimeout(measureHz, 500));
+  window.addEventListener('focus', () => setTimeout(measureHz, 500));
   // 软件解码吃 CPU：限制分辨率和帧率（手机 1080p / 30 帧，电脑 2K / 60 帧）。实测 Apple 芯片上 2K 4:4:4 动态画面 H.265 每帧约 7 毫秒，手机慢 3～5 倍
   const softCap = () => (document.documentElement.classList.contains('mobile') ? { res: 1080, fps: 30 } : { res: 1440, fps: 60 });
   // 真彩正在用（或者正在请求、对方还没回话）：“画质”按钮描七彩边
@@ -1106,7 +1132,7 @@ const remote = (() => {
   };
   const cfg0 = () => (PREVIEW ? { mode: 'office', fps: 20, kbps: 4000, res: 1080, diag: false } : {
     mode,
-    fps: EXTEND ? Math.min(+$('#r-fps').value || 60, 60) : +$('#r-fps').value,
+    fps: EXTEND ? Math.min(+$('#r-fps').value || 60, 60) : effFps(),
     kbps: EXTEND ? Math.min(+$('#r-quality').value || 10000, 12000) : +$('#r-quality').value || autoKbps(),
     res: +$('#r-res').value,
     diag: diagging(),
@@ -1396,6 +1422,11 @@ const remote = (() => {
       tabs.textContent = '';
       const vd = m.vd || {};
       const vdUi = !VIEW && !EXTEND && !!window.vdFit && !vdFit.phone && !!vd.ok;
+      {
+        const v = m.displays.find((d) => d.dedi || d.virt), c = m.displays.find((d) => d.id === m.cur);
+        vdInfo = { ok: vdUi, on: !!vd.on, hz: +vd.hz || 0, cur: !!(c && (c.dedi || c.virt)) || (!!vd.on && !vd.phys), id: v ? v.id : '' };
+        setTimeout(profHost, 0);
+      }
       let closable = false;
       const closeX = () => {
         const x = document.createElement('span');
@@ -2322,11 +2353,23 @@ const remote = (() => {
   let profBusy = false, profAsked = false;
   // 对方屏幕的刷新率：这次连接报的优先，没报过用上次记下的（游戏预设一连上就能用对帧率，不用先 60 再跳）
   const hostHz = () => {
+    // 现在看的是虚拟屏、而且它能换刷新率：它报上来的只是当前这一档（要 60 帧时就是 60Hz），能到多少由我们定。
+    // 按本机屏幕的刷新率来（至少给到 120，游戏模式下多出来的帧能降一点延迟），不超过虚拟屏的最高档
+    if (vdInfo.cur && vdInfo.hz > 60) return Math.min(vdInfo.hz, Math.max(localHz, 120));
     const hz = +(hostInfo && hostInfo.hz) || +(hstat && hstat.hz) || 0;
     if (hz || !lastDev) return hz;
     try { return +localStorage.getItem('sd_hz_' + lastDev.id) || 0; } catch { return 0; }
   };
   const fpsOpts = () => [...$('#r-fps').options].map((o) => +o.value).sort((a, b) => a - b);
+  // 本机屏幕给帧率定的上限：游戏模式不限，其它模式是本机刷新率（不知道时不限）
+  const localCap = () => (PROF_OFF || prof.p === 'game' ? 0 : localHz);
+  // 实际向对方要的帧率：选的那一档，超过本机刷新率时退到够得着的最高一档
+  const effFps = () => {
+    const v = +$('#r-fps').value, cap = localCap();
+    if (!cap || v <= cap) return v;
+    const ok = fpsOpts().filter((o) => o <= cap);
+    return ok.length ? ok[ok.length - 1] : v;
+  };
   // 游戏预设的帧率：对方屏幕刷新率能到的最高一档（不知道刷新率时按 60）
   const gameFps = () => { const hz = hostHz() || 60; const ok = fpsOpts().filter((v) => v <= hz); return ok.length ? ok[ok.length - 1] : fpsOpts()[0]; };
   const profWant = () => (prof.p === 'office' ? { q: '0', fps: '60', res: '0', c444: true, keys: 'office' }
@@ -2342,7 +2385,7 @@ const remote = (() => {
     const cap = +$('#r-res').value, src = (video && video.videoHeight) || 0;
     const h = cap && src ? Math.min(cap, src) : cap || src || 1440;
     let k = h <= 720 ? 6000 : h <= 1080 ? 10000 : h <= 1440 ? 16000 : 25000;
-    if (+$('#r-fps').value > 60) k *= 1.5;
+    if (effFps() > 120) k *= 2; else if (effFps() > 60) k *= 1.5;
     if (c444On() && !c444Why()) k *= 1.3;
     return Math.min(50000, Math.round(k / 500) * 500);
   }
@@ -2386,6 +2429,7 @@ const remote = (() => {
     const km = $('#r-km-sec');
     if (km) km.hidden = prof.p !== 'custom';
     $('#r-set-pop').dataset.p = prof.p;
+    tierLimit();
   }
   // 档位条：按下拉框的选项生成一排单选（从低到高；码率的“自动”排最前，分辨率的“原生”排最后）
   const tierRank = (id, v) => (id === 'r-res' && v === 0 ? Infinity : v);
@@ -2421,7 +2465,8 @@ const remote = (() => {
     const hs = hstat && Date.now() - hstat.at < 6000 ? { ...hostInfo, ...hstat } : hostInfo;
     const hz = hostHz(), old = !!(sid && hs && hs.hz === undefined && +hs.fpsCap === 60 && hstat);
     const soft = softFps ? softCap() : null;
-    const why = { 'r-fps': (v) => (hz && v > hz ? `对方屏幕 ${hz}Hz` : old && v > 60 ? '对方版本最高 60 帧，升级后可到 120' : softFps && v > softFps ? `真彩由软件解码，最高 ${softFps} 帧` : ''),
+    const lc = localCap();
+    const why = { 'r-fps': (v) => (hz && v > hz ? `对方屏幕 ${hz}Hz` : lc && v > lc ? `本机屏幕 ${lc}Hz，再高也显示不出来（游戏模式不限）` : old && v > 60 ? '对方版本最高 60 帧，升级后可到 120' : softFps && v > softFps ? `真彩由软件解码，最高 ${softFps} 帧` : ''),
       'r-res': (v) => (soft && v && v > soft.res ? `真彩由软件解码，最高 ${soft.res}p` : '') };
     for (const id of ['r-fps', 'r-res']) {
       const seg = document.querySelector(`.tiers[data-for="${id}"]`);
@@ -2429,6 +2474,8 @@ const remote = (() => {
       const notes = [];
       seg.querySelectorAll('input').forEach((r) => {
         const t = why[id](+r.value);
+        // 120 以上的帧率档：对方屏幕够得着才显示，免得一排灰的
+        if (id === 'r-fps' && +r.value > 120) { r.parentNode.hidden = !(hz >= +r.value); if (r.parentNode.hidden) return; }
         r.disabled = !!t;
         r.parentNode.classList.toggle('off', !!t);
         if (t && !notes.includes(t)) notes.push(t);
@@ -2436,12 +2483,40 @@ const remote = (() => {
       const note = seg.nextElementSibling;
       note.textContent = notes.join('；');
       note.hidden = !notes.length;
+      if (id === 'r-fps') vdHint(note, hz);
     }
+  }
+  // 游戏模式下，本机屏幕刷新率比对方物理屏高、而对方的虚拟屏能建得更高：提示改用虚拟屏（刷新率由我们定，不受对方物理屏限制）。
+  // 对方虚拟屏最高也不比物理屏高时不提示（提示了也没用）
+  let vdHinted = '';
+  function vdHint(after, hz) {
+    let el = $('#r-vd-hint');
+    const top = Math.min(localHz, vdInfo.hz || 0);
+    const show = prof.p === 'game' && !!sid && localHz && hz && vdInfo.ok && !vdInfo.cur && top > hz;
+    if (!show) { if (el) el.hidden = true; return; }
+    if (!el) {
+      el = document.createElement('small');
+      el.id = 'r-vd-hint'; el.className = 'tier-why';
+      const t = document.createElement('span'), b = document.createElement('button');
+      b.type = 'button'; b.textContent = '用虚拟屏';
+      b.onclick = () => {
+        tele('log', 'ui.vd-hint', { act: 'use', on: vdInfo.on });
+        const add = document.querySelector('#r-tabs .add');
+        if (vdInfo.on && vdInfo.id) send({ t: 'disp', id: vdInfo.id });
+        else if (add) add.click();
+      };
+      el.append(t, ' ', b);
+      after.after(el);
+    }
+    el.firstChild.textContent = `本机屏幕 ${localHz}Hz，对方屏幕只有 ${hz}Hz：改用虚拟屏可以到 ${top} 帧`;
+    el.hidden = false;
+    const k = `${localHz}/${hz}/${top}`;
+    if (k !== vdHinted) { vdHinted = k; tele('log', 'ui.vd-hint', { act: 'show', local: localHz, host: hz, top }); }
   }
   // 被控端报了属性（刷新率等）：记下刷新率，档位重新置灰；游戏预设的帧率跟着走
   function profHost() {
     const hz = +(hostInfo && hostInfo.hz) || 0;
-    if (hz && lastDev) { try { localStorage.setItem('sd_hz_' + lastDev.id, String(hz)); } catch {} }
+    if (hz && lastDev && !vdInfo.cur) { try { localStorage.setItem('sd_hz_' + lastDev.id, String(hz)); } catch {} }
     tierLimit();
     if (!PROF_OFF && prof.p === 'game' && $('#r-fps').value !== String(gameFps())) profApply(false);
   }
@@ -2450,7 +2525,7 @@ const remote = (() => {
   let limitSeen = '';
   function fpsLimit(hs, fpsNow) {
     if (!hs) return { k: '', text: '' };
-    const want = +$('#r-fps').value, hz = +hs.hz || 0, cap = +hs.fpsCap || 0, enc = +hs.encMs || 0;
+    const want = effFps(), hz = +hs.hz || 0, cap = +hs.fpsCap || 0, enc = +hs.encMs || 0;
     const top = Math.min(want, hz || Infinity, cap || Infinity);
     let k = '', text = '';
     if (enc > 0 && fpsNow > 5 && fpsNow < top * 0.92 && enc * fpsNow >= 900) {
@@ -2492,7 +2567,7 @@ const remote = (() => {
     const p = PROF_OFF ? 'custom' : prof.p;
     const max = p === 'custom' && Q_KEYS.every(atTop);
     const sum = $('#r-set-sum');
-    const q = p === 'office' ? '办公 · 清晰优先' : p === 'game' ? `游戏 · 流畅优先 · ${$('#r-fps').value} 帧` : Q_KEYS.map(txt).filter(Boolean).join(' · ') || '画质';
+    const q = p === 'office' ? '办公 · 清晰优先' : p === 'game' ? `游戏 · 流畅优先 · ${effFps()} 帧` : Q_KEYS.map(txt).filter(Boolean).join(' · ') || '画质';
     if (sum.textContent !== q || !!sum.querySelector('.q-gem') !== max) {
       sum.textContent = '';
       if (max) { const s = document.createElement('span'); s.className = 'q-gem'; s.textContent = q; sum.append(s); }
@@ -2520,10 +2595,12 @@ const remote = (() => {
         profSave();
         tele('log', 'ui.mode', { p: prof.p, via: 'pick' });
         profApply(false);
+        pushCfg();   // 帧率那一档没变，但“超过本机刷新率”的上限随模式变
       };
     });
     $('#r-mode').addEventListener('change', profEdited);
     profApply(true);
+    window.addEventListener('sd-local-hz', () => { tierLimit(); pushCfg(); });
   } else { const p = $('#r-prof'); if (p) { p.hidden = true; $('#r-prof-note').hidden = true; } }
   const pushCfg = () => { setSummary(); send({ t: 'cfg', ...cfg() }); };
   $('#r-set').onclick = (e) => { e.stopPropagation(); $('#r-pop').hidden = true; $('#r-clip-pop').hidden = true; $('#r-set-pop').hidden = !$('#r-set-pop').hidden; };

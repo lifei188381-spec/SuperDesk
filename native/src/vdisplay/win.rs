@@ -216,12 +216,56 @@ fn settings_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("C:\\VirtualDisplayDriver"))
 }
 
+/// 虚拟屏除 60Hz 之外再提供的刷新率。控制端屏幕是高刷的、对方物理屏却只有 60Hz 时，改用虚拟屏就能按控制端的刷新率出画面
+///（采集拿的是系统按显示器节拍合成的画面，物理屏 60Hz 每秒就只有 60 幅）。
+/// 模式总数 = 分辨率数 ×（1 + 这里的档数），驱动一次能报的有上限：HPY-WINSERVER 实测 96 个能接上、112 个接不上
+///（Could not report the virtual monitor）。这里是 16 ×（1 + 4）= 80，留了余量；别的机器上限更低时见 `disable_high_refresh`
+const EXTRA_HZ: [u32; 4] = [120, 144, 165, 240];
+
+/// 记号文件：这台机器带上高刷新率的模式表后虚拟屏接不上，以后只用 60Hz
+fn no_high_marker() -> PathBuf {
+    settings_dir().join("no_high_refresh")
+}
+pub fn high_refresh() -> bool {
+    !no_high_marker().exists()
+}
+pub fn disable_high_refresh() {
+    let _ = std::fs::write(no_high_marker(), b"1");
+    WANT_HZ.store(60, std::sync::atomic::Ordering::Relaxed);
+}
+/// 虚拟屏最高能到的刷新率
+pub fn max_hz() -> u32 {
+    if high_refresh() { EXTRA_HZ[EXTRA_HZ.len() - 1] } else { 60 }
+}
+
+/// 虚拟屏该用的刷新率（见 set_fps）
+static WANT_HZ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(60);
+
+/// 会话要的帧率变了：虚拟屏的刷新率取“够得着这个帧率的最低一档”（60 帧以内 60Hz，120 帧 120Hz，180 帧 240Hz）。
+/// 虚拟屏正开着就当场切过去
+pub fn set_fps(fps: u32) {
+    let hz = if !high_refresh() || fps <= 60 { 60 } else { EXTRA_HZ.iter().copied().find(|r| *r >= fps).unwrap_or(EXTRA_HZ[EXTRA_HZ.len() - 1]) };
+    if WANT_HZ.swap(hz, std::sync::atomic::Ordering::Relaxed) == hz || !active() {
+        return;
+    }
+    let Some(name) = vdd_display() else { return };
+    let n = wide(&name);
+    let mut cur = DEVMODEW { dmSize: std::mem::size_of::<DEVMODEW>() as u16, ..Default::default() };
+    if unsafe { EnumDisplaySettingsW(PCWSTR(n.as_ptr()), ENUM_CURRENT_SETTINGS, &mut cur) }.as_bool() {
+        match vdd_set_mode(cur.dmPelsWidth, cur.dmPelsHeight) {
+            Ok(()) => log::info!("虚拟屏刷新率切到 {hz}Hz（要 {fps} 帧）"),
+            Err(e) => log::warn!("虚拟屏刷新率没切到 {hz}Hz：{e}"),
+        }
+    }
+}
+
 /// 写 vdd_settings.xml：以驱动包里自带的官方配置为模板（几十项设置照原样），只换掉分辨率列表，
 /// 并打开驱动自己的日志（接不上显示器时把驱动的说法报上来）。没有模板时退回最简配置
 pub fn write_settings(modes: &[(u32, u32)]) -> Result<(), String> {
     // 分辨率 × 刷新率的组合不能太多：官方模板里全局刷新率有 6 档，配上几十个分辨率是好几百个模式，
     // 超出系统给的缓冲区，驱动就报不上显示器（HPY-WINSERVER：Input buffer is too small for target modes，
-    // 接着 Could not report the virtual monitor，0xC00000BB）。所以只留 60Hz、最多 16 个分辨率
+    // 接着 Could not report the virtual monitor，0xC00000BB）。所以最多 16 个分辨率，刷新率只留 60 和 EXTRA_HZ 那几档
+    let global: String = if high_refresh() { EXTRA_HZ.iter().map(|r| format!("<g_refresh_rate>{r}</g_refresh_rate>")).collect() } else { "<g_refresh_rate>60</g_refresh_rate>".into() };
     let modes: Vec<(u32, u32)> = modes.iter().copied().take(16).collect();
     let modes = &modes[..];
     let dir = settings_dir();
@@ -238,14 +282,14 @@ pub fn write_settings(modes: &[(u32, u32)]) -> Result<(), String> {
             let b = t.find("</resolutions>").unwrap() + "</resolutions>".len();
             let mut x = format!("{}{}{}", &t[..a], res, &t[b..]);
             x = x.replacen("<logging>false</logging>", "<logging>true</logging>", 1);
-            // 全局刷新率只留 60
+            // 全局刷新率：每个分辨率自己带 60，这里是另外加的几档（不支持高刷的机器只写 60）
             if let (Some(ga), Some(gb)) = (x.find("<global>"), x.find("</global>")) {
-                x = format!("{}<global><g_refresh_rate>60</g_refresh_rate></global>{}", &x[..ga], &x[gb + "</global>".len()..]);
+                x = format!("{}<global>{global}</global>{}", &x[..ga], &x[gb + "</global>".len()..]);
             }
             x
         }
         _ => format!(
-            "<?xml version='1.0' encoding='utf-8'?>\n<vdd_settings>\n    <monitors><count>1</count></monitors>\n    <gpu><friendlyname>default</friendlyname></gpu>\n    <global><g_refresh_rate>60</g_refresh_rate></global>\n    {res}\n    <logging><SendLogsThroughPipe>true</SendLogsThroughPipe><logging>true</logging><debuglogging>false</debuglogging></logging>\n    <cursor><HardwareCursor>true</HardwareCursor><CursorMaxX>128</CursorMaxX><CursorMaxY>128</CursorMaxY><AlphaCursorSupport>true</AlphaCursorSupport><XorCursorSupportLevel>2</XorCursorSupportLevel></cursor>\n</vdd_settings>\n"
+            "<?xml version='1.0' encoding='utf-8'?>\n<vdd_settings>\n    <monitors><count>1</count></monitors>\n    <gpu><friendlyname>default</friendlyname></gpu>\n    <global>{global}</global>\n    {res}\n    <logging><SendLogsThroughPipe>true</SendLogsThroughPipe><logging>true</logging><debuglogging>false</debuglogging></logging>\n    <cursor><HardwareCursor>true</HardwareCursor><CursorMaxX>128</CursorMaxX><CursorMaxY>128</CursorMaxY><AlphaCursorSupport>true</AlphaCursorSupport><XorCursorSupportLevel>2</XorCursorSupportLevel></cursor>\n</vdd_settings>\n"
         ),
     };
     std::fs::write(dir.join("vdd_settings.xml"), xml).map_err(|e| format!("写虚拟屏配置失败：{e}"))
@@ -254,7 +298,11 @@ pub fn write_settings(modes: &[(u32, u32)]) -> Result<(), String> {
 /// 配置是不是按官方模板写的、而且模式数没超（老版本写过过于精简的、或分辨率太多的）
 pub fn settings_ok() -> bool {
     std::fs::read_to_string(settings_dir().join("vdd_settings.xml"))
-        .map(|s| s.contains("<cursor>") && s.matches("<resolution>").count() <= 16 && s.matches("<g_refresh_rate>").count() <= 1)
+        .map(|s| {
+            // 刷新率档数要和现在该有的对得上（老版本只写了 60，升级后要重写一次才有高刷的档）
+            let rates = if high_refresh() { EXTRA_HZ.len() } else { 1 };
+            s.contains("<cursor>") && s.matches("<resolution>").count() <= 16 && s.matches("<g_refresh_rate>").count() == rates
+        })
         .unwrap_or(false)
 }
 
@@ -824,7 +872,11 @@ fn vdd_set_mode_here(w: u32, h: u32) -> Result<(), String> {
     let Some(name) = vdd_display() else { return Err("虚拟屏还没接上".into()) };
     let n = wide(&name);
     let mut cur = DEVMODEW { dmSize: std::mem::size_of::<DEVMODEW>() as u16, ..Default::default() };
-    if unsafe { EnumDisplaySettingsW(PCWSTR(n.as_ptr()), ENUM_CURRENT_SETTINGS, &mut cur) }.as_bool() && (cur.dmPelsWidth, cur.dmPelsHeight) == (w, h) {
+    let hz = WANT_HZ.load(std::sync::atomic::Ordering::Relaxed);
+    if unsafe { EnumDisplaySettingsW(PCWSTR(n.as_ptr()), ENUM_CURRENT_SETTINGS, &mut cur) }.as_bool()
+        && (cur.dmPelsWidth, cur.dmPelsHeight) == (w, h)
+        && cur.dmDisplayFrequency == hz
+    {
         return Ok(());
     }
     // 用系统列出来的那条完整模式（带色深、刷新率）去设，只填宽高有的驱动不认；
@@ -837,8 +889,9 @@ fn vdd_set_mode_here(w: u32, h: u32) -> Result<(), String> {
                 break;
             }
             if (dm.dmPelsWidth, dm.dmPelsHeight) == (w, h) && dm.dmBitsPerPel >= 32 {
-                // 同一分辨率有几档刷新率时取 60 的，没有就取第一条
-                if best.is_none() || dm.dmDisplayFrequency == 60 {
+                // 同一分辨率有几档刷新率：取要的那一档（见 set_fps），没有就取 60 的，再没有取第一条
+                let rank = |f: u32| if f == hz { 2 } else if f == 60 { 1 } else { 0 };
+                if best.as_ref().is_none_or(|b| rank(dm.dmDisplayFrequency) > rank(b.dmDisplayFrequency)) {
                     best = Some(dm);
                 }
             }

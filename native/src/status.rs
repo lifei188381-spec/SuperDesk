@@ -271,7 +271,7 @@ pub fn boot_info(via: &str) -> Value {
         "ver": env!("CARGO_PKG_VERSION"), "os": os_version(), "arch": std::env::consts::ARCH, "platform": crate::update::PLATFORM,
         "features": features, "debug": cfg!(debug_assertions),
         "displays": displays, "vd": crate::vdisplay::status(), "perms": perms,
-        "capture": capture, "encoder": encoder,
+        "capture": capture, "encoder": encoder, "encoders": crate::video::encoder_inventory(),
         "lastExit": crate::flight::last_exit(), "via": via, "pid": std::process::id(),
         "controlMode": control_mode(), "accessMode": crate::access::status()["mode"],
     })

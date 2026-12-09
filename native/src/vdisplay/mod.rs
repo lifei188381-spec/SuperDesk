@@ -356,6 +356,20 @@ mod backend {
             std::thread::sleep(Duration::from_millis(800));
         }
         win::set_enabled(true)?;
+        // 带高刷新率的模式表这台机器的系统收不下（驱动日志里是 Could not report the virtual monitor）：
+        // 记下来以后只用 60Hz，按老的模式表重写配置再起一次
+        if !win::wait_active(4000) && win::high_refresh() && win::driver_log_tail().contains("Could not report") {
+            log::warn!("虚拟屏带上高刷新率的模式后接不上，这台机器以后只用 60Hz：{}", win::driver_log_tail());
+            win::disable_high_refresh();
+            let mut modes = win::configured_modes();
+            if modes.is_empty() {
+                modes = win::win_modes();
+            }
+            win::write_settings(&modes)?;
+            let _ = win::set_enabled(false);
+            std::thread::sleep(Duration::from_millis(800));
+            win::set_enabled(true)?;
+        }
         if !win::wait_active(4000) {
             // 设备起来了但 Windows 没把显示器接到桌面上：主动接上
             if let Err(e) = win::attach() {
@@ -547,6 +561,22 @@ mod backend {
 // ---------------- 对外接口 ----------------
 
 /// 发给控制端的虚拟屏状态（放在 info 消息的 vd 字段里）
+/// 虚拟屏能建到的最高刷新率。控制端据此决定要不要提示“改用虚拟屏可以提高帧率”（对方物理屏刷新率比它低时才有用）
+pub fn virt_max_hz() -> u32 {
+    #[cfg(all(windows, not(feature = "win7")))]
+    return win::max_hz();
+    #[cfg(not(all(windows, not(feature = "win7"))))]
+    60
+}
+
+/// 会话要的帧率定了 / 变了：虚拟屏的刷新率跟着走（只有 Windows 的虚拟屏能换刷新率）
+pub fn set_fps(fps: u32) {
+    #[cfg(all(windows, not(feature = "win7")))]
+    win::set_fps(fps);
+    #[cfg(not(all(windows, not(feature = "win7"))))]
+    let _ = fps;
+}
+
 pub fn status() -> Value {
     let st = STATE.lock().unwrap();
     let sup = backend::supported();
@@ -559,6 +589,7 @@ pub fn status() -> Value {
         "manual": st.manual,
         // 能力标记：这个版本认 fit 的 virt 字段（只用虚拟屏）、wins v2（带图标的应用列表）、place 按应用
         "vfit": true,
+        "hz": virt_max_hz(),
     })
 }
 

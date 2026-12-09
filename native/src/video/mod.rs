@@ -93,6 +93,20 @@ pub fn c444_caps() -> Result<(bool, bool), String> {
     Err("这个系统的被控端暂不支持真彩".into())
 }
 
+/// 这台机器的显卡和硬件编码器清单（Windows；别的系统为空）。第一次调用时在后台去问，问完之前返回空
+pub fn encoder_inventory() -> Vec<String> {
+    #[cfg(windows)]
+    return win_mf::encoder_inventory();
+    #[cfg(not(windows))]
+    Vec::new()
+}
+
+/// `--probe-encoders` 子进程的活儿（见 win_mf::probe_encoders）
+#[cfg(windows)]
+pub fn probe_encoders() -> Vec<String> {
+    win_mf::probe_encoders()
+}
+
 thread_local! {
     /// 本线程（视频线程）在 Pipeline::next 里“没在干活”的时间（微秒）：限帧率睡的、等新画面等的。见 take_wait
     static WAITED: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };

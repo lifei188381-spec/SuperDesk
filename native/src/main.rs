@@ -222,6 +222,14 @@ fn main() -> anyhow::Result<()> {
         return Ok(());
     }
     // 命令行跑一次网络检测，结果以 JSON 输出（远程排障时方便）
+    // 列出这台机器的显卡和硬件编码器（被控端启动后在后台起这个进程问，见 video::encoder_inventory）
+    #[cfg(windows)]
+    if has("--probe-encoders") {
+        for l in video::probe_encoders() {
+            println!("{l}");
+        }
+        return Ok(());
+    }
     if has("--netdiag") {
         let ice: Vec<String> =
             status::read()["ice"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect()).unwrap_or_default();

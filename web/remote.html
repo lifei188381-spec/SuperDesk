@@ -186,6 +186,10 @@
           <option value="30" data-s="30">30 帧</option>
           <option value="60" data-s="60" selected>60 帧</option>
           <option value="120" data-s="120">120 帧</option>
+          <!-- 120 以上的档位只在对方屏幕刷新率够得着时才显示（见 app.js 的 tierLimit） -->
+          <option value="144" data-s="144">144 帧</option>
+          <option value="180" data-s="180">180 帧</option>
+          <option value="240" data-s="240">240 帧</option>
         </select>
         </div>
         <div class="tb-line tier-row"><span><svg class="mi" viewBox="0 0 24 24"><rect x="3" y="4.5" width="18" height="12.5" rx="2"/><path d="M8.5 20.5h7M12 17v3.5"/></svg>画面分辨率</span>

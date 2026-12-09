@@ -121,8 +121,8 @@ struct VideoCfg {
 
 impl VideoCfg {
     fn from_json(m: &Value) -> Self {
-        // 最高 120 帧：实际能到多少还看屏幕刷新率（见 displays::refresh_hz）和编码器跟不跟得上
-        let fps = m["fps"].as_u64().unwrap_or(30).clamp(5, 120) as u32;
+        // 最高 240 帧：实际能到多少还看屏幕刷新率（见 displays::refresh_hz）和编码器跟不跟得上
+        let fps = m["fps"].as_u64().unwrap_or(30).clamp(5, 240) as u32;
         let kbps = m["kbps"].as_u64().unwrap_or(10_000).clamp(500, 80_000) as u32;
         let res = m["res"].as_u64().unwrap_or(1440) as u32;
         Self { fps, kbps, res }
@@ -503,6 +503,7 @@ async fn run_inner(
     out.send(json!({ "type": "signal", "sid": sid, "data": crate::identity::offer_data(&sid, &local) }).to_string())?;
 
     let (cfg_tx, cfg_rx) = watch::channel(VideoCfg::from_json(&opts));
+    crate::vdisplay::set_fps(cfg_rx.borrow().fps);
     // 自动码率：起步保守一点（不超过 2.5M），线路干净再逐步加到用户选的上限
     let live = Arc::new(Live {
         codec: video_codec,
@@ -740,6 +741,8 @@ struct Live {
     fps_cap: AtomicU32,
     /// 正在采的屏幕的刷新率（Hz，0 = 不知道）：屏幕采集每秒最多出这么多帧
     screen_hz: AtomicU32,
+    /// 最近几秒实际发出去的码率峰值（kbps）。视频线程据此判断目标码率有没有被用起来（见按码率限帧率那里）
+    sent_kbps: AtomicU32,
     /// 现在这个分辨率跑满目标帧率要多少码率（kbps，0 = 还不知道）：自动码率的快车道据此放宽门槛
     need_kbps: AtomicU32,
     /// 自动码率算出来的当前目标（kbps）
@@ -770,6 +773,7 @@ impl Default for Live {
             loss_permille: AtomicU32::new(0),
             fps_cap: AtomicU32::new(0),
             screen_hz: AtomicU32::new(0),
+            sent_kbps: AtomicU32::new(0),
             need_kbps: AtomicU32::new(0),
             target: AtomicU32::new(0),
             frames: AtomicU32::new(0),
@@ -834,7 +838,9 @@ async fn rate_control(
             while sent_win.len() > 5 {
                 sent_win.pop_front();
             }
-            rc.set_sent(sent_win.iter().copied().fold(0.0, f64::max).max(1.0));
+            let peak = sent_win.iter().copied().fold(0.0, f64::max).max(1.0);
+            live.sent_kbps.store(peak as u32, Ordering::Relaxed);
+            rc.set_sent(peak);
             rc.set_need(live.need_kbps.load(Ordering::Relaxed) as f64);
         }
         let report = pc.get_stats(Instant::now(), StatsSelector::None).await;
@@ -902,6 +908,7 @@ async fn rate_control(
                 "rtt": rtt_ms.round(),
                 "encMs": if frames > 0 { ((us - last_us) as f64 / frames as f64 / 100.0).round() / 10.0 } else { 0.0 },
                 "reports": last_reports,
+                "rc": rc.why,
                 "fec": live.fec.pct.load(Ordering::Relaxed),
                 "fecPkts": live.fec.sent.load(Ordering::Relaxed),
                 "fpsCap": live.fps_cap.load(Ordering::Relaxed),
@@ -1149,6 +1156,7 @@ async fn input_loop(
                             diag.on.store(on, Ordering::Relaxed);
                         }
                         let c = VideoCfg::from_json(&m);
+                        crate::vdisplay::set_fps(c.fps);
                         cfg_tx.send_if_modified(|cur| {
                             let changed = *cur != c;
                             *cur = c;
@@ -1553,7 +1561,11 @@ fn video_thread(
             }
             // 码率低或丢包重时降帧率：每帧分到的码率多一些，画面清楚，丢包时要补的帧也少
             let loss = live.loss_permille.load(Ordering::Relaxed) as f64 / 1000.0;
-            let cap = crate::netq::fps_cap(want, w, h, cfg.fps, loss);
+            // 只在码率真不够用时才压帧率：画面没怎么动、实际发的还不到目标的一半时，每帧本来就很小，压帧率换不来清晰度，
+            // 只会白白变卡。而且目标码率在“没用到”时是不往上加的，两条规则叠在一起就成了死结：
+            // 实测局域网里 2K 屏，目标停在 6.6M、实际只发 0.2M，帧率上限却一直压在 59，直到画面大动才松开
+            let used = live.sent_kbps.load(Ordering::Relaxed) as u64 * 2 >= want as u64;
+            let cap = if used || loss > 0.10 { crate::netq::fps_cap(want, w, h, cfg.fps, loss) } else { cfg.fps };
             if cap != fps_cap {
                 log::info!("帧率上限 {fps_cap} → {cap}（码率 {want}k，丢包 {:.1}%）", loss * 100.0);
                 fps_cap = cap;

@@ -238,6 +238,8 @@ impl Interceptor for AdaptiveFec {
 /// 自动码率的决策（纯计算，便于单测）。每收到一份新的接收报告调用一次 `on_report`
 pub struct RateCtl {
     pub cur: f64,
+    /// 上一份报告之后码率的去向（见 on_report）
+    pub why: &'static str,
     /// 上次因为拥塞降码率时的码率：线路大概就能扛这么多。接近它时放慢试探
     ceiling: f64,
     min_rtt: f64,
@@ -266,7 +268,7 @@ const NC_REPORTS: u32 = 30;
 
 impl RateCtl {
     pub fn new(start: f64) -> Self {
-        Self { cur: start, ceiling: f64::MAX, min_rtt: f64::MAX, clean: 0, over: 0, q_run: 0, recent: VecDeque::new(), loss_avg: 0.0, probe: None, nc: 0, nc_level: 0.0, sent: 0.0, need: 0.0 }
+        Self { cur: start, why: "", ceiling: f64::MAX, min_rtt: f64::MAX, clean: 0, over: 0, q_run: 0, recent: VecDeque::new(), loss_avg: 0.0, probe: None, nc: 0, nc_level: 0.0, sent: 0.0, need: 0.0 }
     }
 
     /// 告诉它最近实际发了多少（kbps，取最近几秒的峰值）。目标码率只是上限，画面不怎么动时编码器用不到：
@@ -312,6 +314,30 @@ impl RateCtl {
 
     /// loss：这一段的丢包率（0~1），rtt：往返时间（秒，0 表示还没测出来），返回新码率
     pub fn on_report(&mut self, loss: f64, rtt: f64, floor: f64, max: f64) -> f64 {
+        let before = self.cur;
+        let r = self.decide(loss, rtt, floor, max);
+        // 这一份报告之后码率为什么没往上走，随 hstat 报给控制端和诊断（查“码率升得慢”用）
+        self.why = if r > before {
+            "加"
+        } else if r < before {
+            "降"
+        } else if r >= max {
+            "到上限"
+        } else if loss > 0.0 {
+            "有丢包不加"
+        } else if self.ceiling < f64::MAX {
+            "出过问题慢加"
+        } else if rtt <= 0.0 {
+            "没测到往返"
+        } else if rtt >= FAST_RTT {
+            "往返长没用到不加"
+        } else {
+            "没用到不加"
+        };
+        r
+    }
+
+    fn decide(&mut self, loss: f64, rtt: f64, floor: f64, max: f64) -> f64 {
         let cur = self.cur.clamp(floor, max);
         self.loss_avg = if self.loss_avg == 0.0 { loss } else { self.loss_avg * 0.6 + loss * 0.4 };
         let base = self.base_loss();
@@ -329,7 +355,10 @@ impl RateCtl {
         // 实测小米平板连局域网里的电脑：画面静止时往返从 30 毫秒跳了一下到 127 毫秒，目标码率从 12M 被砍到 1.8M，
         // 而且记成了“线路上限”，之后再也回不去，帧率上限一直压在 12 帧
         let slow = rtt > 0.0 && self.min_rtt < f64::MAX && rtt - self.min_rtt > 0.1 && rtt > self.min_rtt * 1.5;
-        let idle = self.sent > 0.0 && self.sent < 1000.0;
+        // 第三种不算的情况（0.12.100 实测，局域网 2K）：目标 13.7M、实际只发 1.2M，无线网顿了两秒（连着两次往返 102、607 毫秒，
+        // 一个包没丢），被当成排队把目标砍到 2.1M，还记成了线路上限，帧率上限从 120 掉到 21 再也没回去。
+        // 实际发的还不到目标的三成时，线路上的队不是我们的流量排出来的，降目标码率也不会让实际发的变少
+        let idle = self.sent > 0.0 && self.sent < (cur * 0.3).max(1000.0);
         self.q_run = if slow && !idle { self.q_run + 1 } else { 0 };
         let queued = self.q_run >= 2;
         let excess = loss - base;
@@ -475,7 +504,8 @@ pub fn need_kbps(w: u32, h: u32, fps: u32) -> f64 {
 /// 例：1080p、2Mbps → 约 32 帧；1Mbps → 约 16 帧；1440p、2.5Mbps → 约 22 帧。丢包很重时再压到 20 帧以内，给纠错和重传腾出带宽
 pub fn fps_cap(kbps: u32, w: u32, h: u32, want: u32, loss: f64) -> u32 {
     let px = (w.max(1) * h.max(1)) as f64;
-    let by_rate = (kbps as f64 * 1000.0 / (px * BPP)) as u32;
+    // 四舍五入：刚好够 60 帧的码率，除出来是 59.99，截断成 59 就对不上屏幕的节拍了
+    let by_rate = (kbps as f64 * 1000.0 / (px * BPP)).round() as u32;
     let mut fps = by_rate.clamp(10, want.max(10));
     if loss > 0.10 {
         fps = fps.min(20);
@@ -486,6 +516,33 @@ pub fn fps_cap(kbps: u32, w: u32, h: u32, want: u32, loss: f64) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rtt_spike_while_barely_sending_does_not_cut() {
+        // 局域网 2K 120 帧，目标 13.7M、实际 1.2M，往返从 6 毫秒连着两份跳到 102、607 毫秒，不丢包：不能降
+        let mut rc = RateCtl::new(13756.0);
+        rc.set_need(need_kbps(2560, 1440, 120));
+        rc.set_sent(1200.0);
+        for _ in 0..6 {
+            rc.on_report(0.0, 0.006, 300.0, 50_000.0);
+        }
+        let before = rc.cur;
+        for rtt in [0.102, 0.102, 0.607, 0.607, 0.607] {
+            rc.on_report(0.0, rtt, 300.0, 50_000.0);
+        }
+        assert!(rc.cur >= before, "不该降：{} → {}", before, rc.cur);
+        // 真在用目标码率（发了 10M）时同样的往返上涨要降
+        let mut busy = RateCtl::new(13756.0);
+        busy.set_sent(10_000.0);
+        for _ in 0..6 {
+            busy.on_report(0.0, 0.006, 300.0, 50_000.0);
+        }
+        let before = busy.cur;
+        for rtt in [0.102, 0.607, 0.607] {
+            busy.on_report(0.0, rtt, 300.0, 50_000.0);
+        }
+        assert!(busy.cur < before, "该降：{} → {}", before, busy.cur);
+    }
 
     #[test]
     fn fast_lane_ramps_quickly_even_when_idle() {

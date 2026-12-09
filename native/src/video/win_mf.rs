@@ -1540,6 +1540,142 @@ fn codec_value(codec: &ICodecAPI, api: &windows::core::GUID, vt: VARENUM, val: V
     }
 }
 
+/// 按四字符码拼出视频格式的标识（Media Foundation 的视频子类型都是这个形状）
+const fn fourcc_guid(cc: &[u8; 4]) -> windows::core::GUID {
+    windows::core::GUID::from_values(u32::from_le_bytes(*cc), 0x0000, 0x0010, [0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71])
+}
+/// AV1（windows 这个库的版本里没有带）
+pub(super) const FORMAT_AV1: windows::core::GUID = fourcc_guid(b"AV01");
+
+/// 这台机器的显卡和硬件编码器清单：每种格式（H.264 / H.265 / AV1）有哪些硬件编码器、各自吃哪些输入格式
+///（NV12 = 普通 4:2:0，P010 = 10 位，AYUV / Y410 = 4:4:4）。决定“这台机器能不能出 AV1、能不能出真彩”要靠它。
+/// 要把每个编码器真的建出来问，而建出来就把显卡厂商的组件加载进了进程（NVIDIA 的会让我们的显卡直编开不了会话，
+/// 见 win_nv::hevc_direct），所以只在 `--probe-encoders` 子进程里调用，主进程用 `encoder_inventory` 读结果
+pub fn probe_encoders() -> Vec<String> {
+    let mut out = Vec::new();
+    unsafe {
+        if let Ok(f) = CreateDXGIFactory1::<IDXGIFactory1>() {
+            let mut i = 0;
+            while let Ok(a) = f.EnumAdapters1(i) {
+                i += 1;
+                if let Ok(d) = a.GetDesc1() {
+                    // 软件渲染的那个不算显卡
+                    if d.Flags & 2 == 0 {
+                        let name = String::from_utf16_lossy(&d.Description);
+                        out.push(format!("显卡：{}（厂商 {:04x}）", name.trim_end_matches('\0'), d.VendorId));
+                    }
+                }
+            }
+        }
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        if MFStartup(MF_VERSION, MFSTARTUP_LITE).is_err() {
+            out.push("Media Foundation 不可用".into());
+            return out;
+        }
+        for (label, sub) in [("H.264", MFVideoFormat_H264), ("H.265", MFVideoFormat_HEVC), ("AV1", FORMAT_AV1)] {
+            let output = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: sub };
+            let mut list: *mut Option<IMFActivate> = std::ptr::null_mut();
+            let mut count = 0u32;
+            let flags = MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER;
+            if MFTEnumEx(MFT_CATEGORY_VIDEO_ENCODER, flags, None, Some(&output), &mut list, &mut count).is_err() || count == 0 {
+                out.push(format!("{label}：没有硬件编码器"));
+                continue;
+            }
+            let acts: Vec<IMFActivate> = std::slice::from_raw_parts_mut(list, count as usize).iter_mut().filter_map(|a| a.take()).collect();
+            CoTaskMemFree(Some(list as *const _));
+            let mut seen = Vec::new();
+            for act in acts {
+                let mut p = windows::core::PWSTR::null();
+                let mut n = 0u32;
+                let name = if act.GetAllocatedString(&MFT_FRIENDLY_NAME_Attribute, &mut p, &mut n).is_ok() {
+                    let s = p.to_string().unwrap_or_default();
+                    CoTaskMemFree(Some(p.0 as *const _));
+                    s
+                } else {
+                    String::from("未知编码器")
+                };
+                let inputs = (|| -> Result<String> {
+                    let mft = act.ActivateObject::<IMFTransform>()?;
+                    let _ = mft.GetAttributes().and_then(|a| a.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1));
+                    let ot = MFCreateMediaType()?;
+                    ot.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+                    ot.SetGUID(&MF_MT_SUBTYPE, &sub)?;
+                    ot.SetUINT32(&MF_MT_AVG_BITRATE, 8_000_000)?;
+                    ot.SetUINT64(&MF_MT_FRAME_SIZE, (1920u64 << 32) | 1080)?;
+                    ot.SetUINT64(&MF_MT_FRAME_RATE, (60u64 << 32) | 1)?;
+                    ot.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
+                    mft.SetOutputType(0, &ot, 0).context("不接受 1080p60 的输出格式")?;
+                    let mut names: Vec<String> = Vec::new();
+                    for k in 0..32 {
+                        let Ok(t) = mft.GetInputAvailableType(0, k) else { break };
+                        if let Ok(g) = t.GetGUID(&MF_MT_SUBTYPE) {
+                            let b = g.data1.to_le_bytes();
+                            let s = if b.iter().all(|c| c.is_ascii_alphanumeric()) { String::from_utf8_lossy(&b).into_owned() } else { format!("#{}", g.data1) };
+                            if !names.contains(&s) {
+                                names.push(s);
+                            }
+                        }
+                    }
+                    Ok(names.join(" "))
+                })();
+                let _ = act.ShutdownObject();
+                let line = match inputs {
+                    Ok(s) => format!("{label}：{name}，输入 {s}"),
+                    Err(e) => format!("{label}：{name}，建不起来（{e:#}）"),
+                };
+                if !seen.contains(&line) {
+                    seen.push(line.clone());
+                    out.push(line);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// 硬件编码器清单（起一个子进程去问，原因见 probe_encoders；只问一次）。还没问完时返回空
+pub fn encoder_inventory() -> Vec<String> {
+    static INV: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !STARTED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        std::thread::spawn(|| {
+            use std::os::windows::process::CommandExt;
+            let run = || -> Result<Vec<String>> {
+                let mut child = std::process::Command::new(std::env::current_exe()?)
+                    .arg("--probe-encoders")
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::null())
+                    .creation_flags(0x0800_0000) // 不弹黑框
+                    .spawn()?;
+                // 显卡驱动的组件卡住时不能把子进程一直留着
+                let t0 = Instant::now();
+                while child.try_wait()?.is_none() {
+                    if t0.elapsed() > Duration::from_secs(30) {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        bail!("30 秒没有问完");
+                    }
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+                let mut s = String::new();
+                if let Some(mut o) = child.stdout.take() {
+                    use std::io::Read;
+                    let _ = o.read_to_string(&mut s);
+                }
+                Ok(s.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect())
+            };
+            let v = match run() {
+                Ok(v) => v,
+                Err(e) => vec![format!("没能查到硬件编码器清单：{e:#}")],
+            };
+            log::info!("硬件编码器清单：{}", v.join("｜"));
+            let _ = INV.set(v);
+        });
+    }
+    INV.get().cloned().unwrap_or_default()
+}
+
 /// 数值类编码参数（VT_UI4）
 fn set_codec(codec: &ICodecAPI, api: &windows::core::GUID, v: u32) {
     codec_value(codec, api, VT_UI4, VARIANT_0_0_0 { ulVal: v });
