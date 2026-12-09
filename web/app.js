@@ -946,26 +946,24 @@ const remote = (() => {
   // 只有软件解码的机器不要（高分辨率、高帧率吃 CPU）；localStorage sd_av1=0 可手动关掉；
   // 某台设备的 AV1 解不出画面时本次打开期间对它不再用（sd_noav1_<设备>）
   const av1Dec = (() => { try { return RTCRtpReceiver.getCapabilities('video').codecs.some((c) => /^video\/av1$/i.test(c.mimeType)); } catch { return false; } })();
-  // 本机解 AV1 是不是硬件解：null = 还没问出来（当作不是）。
-  // 先按 WebRTC 问；内核不认这种问法（WebKit 会直接报错）就按普通视频问；都问不出来时，
-  // Safari 内核只在有硬件解码器的机器上才把 AV1 列进 WebRTC 能力里，列了就算硬件解。问的结果（包括问不出来）都记一笔
-  let av1Hw = null;
-  (async () => {
-    const how = [];
-    const ask = async (cfg) => { const r = await navigator.mediaCapabilities.decodingInfo(cfg); return !!(r && r.supported && r.powerEfficient); };
-    let hw = null;
-    if (av1Dec) {
-      try { hw = await ask({ type: 'webrtc', video: { contentType: 'video/AV1', width: 1920, height: 1080, bitrate: 8e6, framerate: 60 } }); how.push('webrtc'); }
-      catch (e) { how.push('webrtc:' + String((e && e.name) || e).slice(0, 40)); }
-      if (hw === null) {
-        try { hw = await ask({ type: 'media-source', video: { contentType: 'video/mp4; codecs="av01.0.08M.08"', width: 1920, height: 1080, bitrate: 8e6, framerate: 60 } }); how.push('mse'); }
-        catch (e) { how.push('mse:' + String((e && e.name) || e).slice(0, 40)); }
-      }
-      if (hw === null && /AppleWebKit/.test(navigator.userAgent) && !/Chrome|Chromium|Edg\//.test(navigator.userAgent)) { hw = true; how.push('webkit'); }
-    }
-    av1Hw = hw === true;
-    tele('log', 'av1.probe', { dec: av1Dec, hw: av1Hw, how: how.join(',') });
-  })();
+  // 本机解 AV1 是不是硬件解（只有软件解码的机器不要 AV1）。页面一打开就要连接，等不了异步的探测，所以：
+  // - Safari 内核（含 Mac 客户端的窗口）：它只在有硬件解码器的机器上才把 AV1 列进 WebRTC 能力里，列了就算；
+  //   这个内核里按 WebRTC 问解码能力的接口问不出结果（上一版这样问，Mac 客户端里结果一次都没报上来）
+  // - 其他内核：用上次探测记下的结果（sd_av1hw），每次打开再问一遍更新它，头一次打开的那一场还不知道、先不用
+  const av1Webkit = /AppleWebKit/.test(navigator.userAgent) && !/Chrome|Chromium|Edg\//.test(navigator.userAgent);
+  let av1Hw = av1Webkit ? av1Dec : (() => { try { return localStorage.getItem('sd_av1hw') === '1'; } catch { return false; } })();
+  tele('log', 'av1.cap', { dec: av1Dec, hw: av1Hw, webkit: av1Webkit });
+  if (av1Dec && !av1Webkit) {
+    try {
+      navigator.mediaCapabilities.decodingInfo({ type: 'webrtc', video: { contentType: 'video/AV1', width: 1920, height: 1080, bitrate: 8e6, framerate: 60 } })
+        .then((r) => {
+          const hw = !!(r && r.supported && r.powerEfficient);
+          if (hw !== av1Hw) tele('log', 'av1.probe', { hw });
+          av1Hw = hw;
+          try { localStorage.setItem('sd_av1hw', hw ? '1' : '0'); } catch {}
+        }).catch((e) => tele('log', 'av1.probe', { err: String((e && e.name) || e).slice(0, 40) }));
+    } catch {}
+  }
   const canAv1 = (id) => {
     try { return av1Dec && av1Hw === true && !PREVIEW && !EXTEND && localStorage.getItem('sd_av1') !== '0' && !sessionStorage.getItem('sd_noav1_' + id); } catch { return false; }
   };
