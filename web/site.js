@@ -259,17 +259,23 @@
 
   // ---------- 安装包清单 ----------
   // 平台 key 与 native/scripts/release.sh 生成的 releases/latest.json 一致（get.html、install.ps1 用的也是这一套）
-  var ORDER = ['macos-aarch64', 'macos-x86_64', 'windows-x86_64', 'windows7-x86_64', 'windows7-x86'];
+  var ORDER = ['macos-aarch64', 'macos-x86_64', 'windows-x86_64', 'windows7-x86_64', 'windows7-x86', 'linux-x86_64', 'linux-aarch64'];
   var NAMES = {
     'macos-aarch64': 'macOS（Apple 芯片）',
     'macos-x86_64': 'macOS（Intel 芯片）',
     'windows-x86_64': 'Windows 10 / 11（64 位）',
     'windows7-x86_64': 'Windows 7 / 8（64 位）',
-    'windows7-x86': 'Windows 7 / 8（32 位）'
+    'windows7-x86': 'Windows 7 / 8（32 位）',
+    'linux-x86_64': 'Linux 服务器版（x86_64）',
+    'linux-aarch64': 'Linux 服务器版（ARM64）'
   };
-  var SHORT = { 'macos-aarch64': 'macOS · Apple 芯片', 'macos-x86_64': 'macOS · Intel 芯片', 'windows-x86_64': 'Windows 10 / 11', 'windows7-x86_64': 'Windows 7 / 8 · 64 位', 'windows7-x86': 'Windows 7 / 8 · 32 位' };
+  var SHORT = { 'macos-aarch64': 'macOS · Apple 芯片', 'macos-x86_64': 'macOS · Intel 芯片', 'windows-x86_64': 'Windows 10 / 11', 'windows7-x86_64': 'Windows 7 / 8 · 64 位', 'windows7-x86': 'Windows 7 / 8 · 32 位', 'linux-x86_64': 'Linux 服务器 · x86_64', 'linux-aarch64': 'Linux 服务器 · ARM64' };
   function isLegacy(k) { return k.indexOf('windows7') === 0; }
-  function osIcon(k) { return k.indexOf('windows') === 0 ? 'windows' : 'apple'; }
+  function isLinux(k) { return k.indexOf('linux') === 0; }
+  // 不认识的平台给个中性的下载图标，不再一律当成 Mac
+  function osIcon(k) { return k.indexOf('windows') === 0 ? 'windows' : k.indexOf('macos') === 0 ? 'apple' : isLinux(k) ? 'linux' : 'download'; }
+  // Linux 服务器版不是点开就装的安装包：给一行命令（web/install.sh），装成系统服务
+  function linuxCmd() { var base = location.protocol + '//' + location.host; return 'curl -fsSL ' + base + '/install.sh | sudo sh -s -- --server ' + base.replace(/^http/, 'ws'); }
   function fmtSize(n) { n = +n; return n > 0 ? (n / 1048576).toFixed(1) + ' MB' : ''; }
   function fmtDate(s) { var m = /^(\d{4})-(\d{1,2})-(\d{1,2})/.exec(s || ''); return m ? m[1] + ' 年 ' + (+m[2]) + ' 月 ' + (+m[3]) + ' 日' : (s || ''); }
   // 清单里的文件名只认最后一段，链接固定指向本站的 releases/：不让清单把下载指到别处
@@ -280,7 +286,7 @@
       var f = files[k];
       if (!f || !f.install) return;
       var file = String(f.install).split('/').pop();
-      out.push({ key: k, name: NAMES[k] || f.label || k, short: SHORT[k] || f.label || k, file: file, size: fmtSize(f.size), url: 'releases/' + encodeURIComponent(file), legacy: isLegacy(k) });
+      out.push({ key: k, name: NAMES[k] || f.label || k, short: SHORT[k] || f.label || k, file: file, size: fmtSize(f.size), url: 'releases/' + encodeURIComponent(file), legacy: isLegacy(k), linux: isLinux(k) });
     });
     return out;
   }
@@ -289,7 +295,9 @@
     'macos-aarch64': { install: 'SuperDesk-0.12.56-mac-arm64.dmg', size: 19794113 },
     'windows-x86_64': { install: 'SuperDesk-0.12.56-win-x64.exe', size: 23466496 },
     'windows7-x86_64': { install: 'SuperDesk-0.12.56-win7-x64.exe', size: 15127552 },
-    'windows7-x86': { install: 'SuperDesk-0.12.56-win7-x86.exe', size: 12343296 }
+    'windows7-x86': { install: 'SuperDesk-0.12.56-win7-x86.exe', size: 12343296 },
+    'linux-x86_64': { install: 'SuperDesk-0.12.56-linux-x64', size: 9437184 },
+    'linux-aarch64': { install: 'SuperDesk-0.12.56-linux-arm64', size: 8912896 }
   } };
   function loadManifest() {
     var mock = LOCAL ? qs('mock') : '';
@@ -385,7 +393,12 @@
       r.title = 'Windows 7 / 8'; r.why = '服务器上暂时没有 Windows 7 / 8 兼容版的安装包。';
       return r;
     }
-    if (p.os === 'linux') { r.title = 'Linux'; r.why = '暂不提供 Linux 客户端，所以这台电脑不能被控；用网页控制台去控制别的设备不受影响。'; return r; }
+    if (p.os === 'linux') {
+      r.pkg = find(p.arch === 'arm' ? 'linux-aarch64' : 'linux-x86_64');
+      if (r.pkg) { r.kind = 'pkg'; r.note = 'Linux 只有服务器版：远程终端、文件传输、端口隧道和组网，没有界面，也没有画面。要控制别的设备，用网页控制台就行。'; return r; }
+      r.title = 'Linux'; r.why = '这台服务器上暂时没有 Linux 服务器版的安装包；用网页控制台去控制别的设备不受影响。';
+      return r;
+    }
     r.title = '没认出这台设备的系统'; r.why = '请在安装包列表里自己挑一个；只是想控制别的设备的话，直接打开网页控制台就行。';
     return r;
   }
@@ -454,9 +467,14 @@
       fill($('dl-for'), ['适合这台电脑的版本']);
       fill($('dl-os'), [icon(osIcon(d.pkg.key)), h('span', { text: d.pkg.name })]);
       var btn = $('dl-btn');
-      btn.href = d.pkg.url; btn.setAttribute('download', d.pkg.file);
-      fill(btn, [icon('download'), '下载 ' + m.version]);
-      btn.onclick = function () { tele('ui.site.download', { key: d.pkg.key, page: PAGE }); };
+      if (d.pkg.linux) {
+        btn.href = 'download#install-linux'; btn.removeAttribute('download');
+        fill(btn, ['查看安装命令', icon('arrow', 'arrow')]);
+      } else {
+        btn.href = d.pkg.url; btn.setAttribute('download', d.pkg.file);
+        fill(btn, [icon('download'), '下载 ' + m.version]);
+        btn.onclick = function () { tele('ui.site.download', { key: d.pkg.key, page: PAGE }); };
+      }
       fill($('dl-meta'), [h('span', { class: 'mono', text: d.pkg.file }), ' · ', h('span', { class: 'nb', text: d.pkg.size }), m.date ? ' · ' : null, m.date ? h('span', { class: 'nb', text: fmtDate(m.date) }) : null]);
     } else if (d.kind === 'mobile') {
       fill($('dl-for'), ['你在用' + d.title]);
@@ -478,6 +496,7 @@
     if (box) {
       box.hidden = !others.length;
       fill(box, [h('h4', { text: d.kind === 'pkg' ? '其他系统' : (d.kind === 'mobile' ? '给电脑用的安装包' : '全部安装包') })].concat(others.map(function (x) {
+        if (x.linux) return h('a', { href: 'download#install-linux' }, [h('span', { text: x.short }), h('span', {}, ['一行命令', icon('arrow')])]);
         return dlLink(x, '', [h('span', { text: x.short }), h('span', {}, [x.size, icon('download')])]);
       })));
     }
@@ -488,10 +507,10 @@
     return h('div', { class: 'pkg' + (mine ? ' mine' : '') }, [
       h('span', { class: 'pkg-ic' }, [icon(osIcon(x.key))]),
       h('div', {}, [
-        h('div', { class: 'pkg-name' }, [x.name, mine ? h('span', { class: 'badge gold', text: '这台电脑' }) : null, x.legacy ? h('span', { class: 'badge mute', text: '兼容版 · 只能被控' }) : null]),
+        h('div', { class: 'pkg-name' }, [x.name, mine ? h('span', { class: 'badge gold', text: '这台电脑' }) : null, x.legacy ? h('span', { class: 'badge mute', text: '兼容版 · 只能被控' }) : null, x.linux ? h('span', { class: 'badge mute', text: '无界面 · 命令安装' }) : null]),
         h('div', { class: 'pkg-file', text: x.file + (x.size ? ' · ' + x.size : '') })
       ]),
-      dlLink(x, 'btn btn-ghost btn-sm', [icon('download'), '下载'])
+      x.linux ? h('a', { class: 'btn btn-ghost btn-sm', href: '#install-linux', 'data-tab-link': 'linux' }, [icon('terminal'), '命令']) : dlLink(x, 'btn btn-ghost btn-sm', [icon('download'), '下载'])
     ]);
   }
   function consoleBtn(primary) { return h('a', { class: 'btn btn-lg ' + (primary ? 'btn-primary' : 'btn-ghost'), href: 'console/' }, ['打开网页控制台', icon('arrow', 'arrow')]); }
@@ -537,14 +556,26 @@
       return;
     }
 
-    if (d.kind === 'pkg') {
+    if (d.kind === 'pkg' && d.pkg.linux) {
+      var cmd = h('pre', { class: 'rec-cmd', tabindex: '0', 'aria-label': '一键安装命令', text: linuxCmd() });
+      var cp = h('button', { class: 'btn btn-primary btn-lg', type: 'button' }, [icon('copy'), h('span', { text: '复制安装命令' })]);
+      cp.addEventListener('click', function () { copyText(cmd.textContent).then(function (ok) { flash(cp, '已复制', '复制失败，请手动选中复制', ok); }); tele('ui.site.download', { key: d.pkg.key, page: PAGE }); });
+      fill(main, [
+        h('span', { class: 'rec-for' }, [h('i', { class: 'dot-ok' }), '认出来了，适合这台电脑的版本']),
+        h('div', { class: 'rec-os' }, [icon('linux'), h('span', { text: d.pkg.name })]),
+        h('p', { class: 'rec-desc' }, ['不带界面的单文件程序，装成系统服务：远程终端、文件传输、端口隧道和组网。', h('strong', { text: '在这台机器的终端里运行下面这一行就装好了。' })]),
+        cmd,
+        h('div', { class: 'rec-act' }, [cp, h('a', { class: 'tlink', href: '#install-linux', 'data-tab-link': 'linux' }, ['可选参数和卸载', icon('arrow')])]),
+        h('p', { class: 'rec-foot', text: d.note })
+      ]);
+    } else if (d.kind === 'pkg') {
       var isWin = d.pkg.key.indexOf('windows') === 0;
       fill(main, [
         h('span', { class: 'rec-for' }, [h('i', { class: 'dot-ok' }), '认出来了，适合这台电脑的版本']),
         h('div', { class: 'rec-os' }, [icon(osIcon(d.pkg.key)), h('span', { text: d.pkg.name })]),
         h('p', { class: 'rec-desc' }, d.pkg.legacy
           ? ['兼容版只有被控端：装好后这台电脑可以被远程控制，要控制别的设备请用新一点的电脑或手机。']
-          : ['被控端和界面是同一个程序：装好后这台电脑可以被远程控制，也能用它去控制别的设备。', h('strong', { text: '已内置这台服务器的地址，装好就上线。' })]),
+          : ['被控端和界面是同一个程序：装好后这台电脑可以被远程控制，也能用它去控制别的设备。', h('strong', { text: isWin ? '已内置这台服务器的地址，装好就上线。' : '第一次打开时填一下这台服务器的地址。' })]),
         h('div', { class: 'rec-act' }, [
           dlLink(d.pkg, 'btn btn-primary btn-lg', [icon('download'), '下载 ' + m.version]),
           h('a', { class: 'tlink', href: isWin ? '#install-win' : '#install-mac', 'data-tab-link': isWin ? 'win' : 'mac' }, ['下载后怎么装', icon('arrow')])
@@ -605,7 +636,7 @@
     // 默认页签：地址里指定的（#install-win）优先，其次按这台电脑的系统
     var fromHash = function () { var m = /^#install-(\w+)$/.exec(location.hash); if (m) { selectTab(m[1], false); var s = $('install'); if (s) s.scrollIntoView(); return true; } return false; };
     var p0 = fake() || sniff();
-    selectTab(p0.os === 'win' || p0.os === 'win7' ? 'win' : 'mac', false);
+    selectTab(p0.os === 'win' || p0.os === 'win7' ? 'win' : p0.os === 'linux' ? 'linux' : 'mac', false);
     fromHash();
     window.addEventListener('hashchange', fromHash);
     doc.addEventListener('click', function (e) {
@@ -620,6 +651,8 @@
     var base = location.protocol + '//' + location.host;
     cmdEl.textContent = 'powershell -NoProfile -ExecutionPolicy Bypass -Command "$b=\'' + base + '\';$w=New-Object Net.WebClient;$w.Encoding=[Text.Encoding]::UTF8;iex $w.DownloadString($b+\'/install.ps1\')"';
   }
+  var cmdLinux = $('cmd-linux');
+  if (cmdLinux) cmdLinux.textContent = linuxCmd();
   all('[data-copy]').forEach(function (btn) {
     btn.addEventListener('click', function () {
       var src = $(btn.getAttribute('data-copy'));

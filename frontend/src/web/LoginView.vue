@@ -7,6 +7,7 @@ import { login, api } from './sig';
 import SvgIcon from './SvgIcon.vue';
 
 const ICON = api('icon.svg'), HOME = api('?home'), DOWNLOAD = api('download');
+const REPO = 'https://github.com/lifei188381-spec/SuperDesk';
 const user = ref(''), pw = ref(''), invite = ref(''), reg = ref(false), err = ref(''), busy = ref(false);
 async function submit() {
   if (busy.value) return;
@@ -55,6 +56,7 @@ const POINTS = [
       <nav class="lg-links">
         <a :href="DOWNLOAD"><svg-icon name="download" :size="16" />下载客户端</a>
         <a :href="HOME"><svg-icon name="info" :size="16" />了解 SuperDesk</a>
+        <a :href="REPO" target="_blank" rel="noopener"><svg-icon name="github" :size="16" />GitHub</a>
       </nav>
     </section>
   </div>

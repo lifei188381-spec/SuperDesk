@@ -185,8 +185,10 @@
       <a href="#how">工作原理</a>
       <a href="#security">安全</a>
       <a href="#download">下载</a>
+      <a class="nav-gh-m" href="https://github.com/lifei188381-spec/SuperDesk" target="_blank" rel="noopener">GitHub 仓库</a>
     </nav>
     <div class="nav-cta">
+      <a class="btn btn-ghost btn-sm nav-gh" href="https://github.com/lifei188381-spec/SuperDesk" target="_blank" rel="noopener" aria-label="GitHub 仓库（新窗口打开）" title="源码在 GitHub"><svg class="ic" aria-hidden="true"><use href="site/icons.svg#i-github"/></svg><span>GitHub</span></a>
       <a class="btn btn-ghost btn-sm" href="console/">登录控制台</a>
       <button class="nav-toggle" id="nav-toggle" type="button" aria-expanded="false" aria-controls="nav-links" aria-label="打开菜单">
         <svg class="ic ic-m" aria-hidden="true"><use href="site/icons.svg#i-menu"/></svg>
@@ -209,11 +211,11 @@
       <a class="btn btn-primary btn-lg" href="download"><svg class="ic" aria-hidden="true"><use href="site/icons.svg#i-download"/></svg>下载客户端</a>
       <a class="btn btn-ghost btn-lg" href="console/">打开网页控制台<svg class="ic arrow" aria-hidden="true"><use href="site/icons.svg#i-arrow"/></svg></a>
     </div>
-    <p class="hero-note rise" style="--d:.28s"><span class="nb">macOS（Apple 芯片）与 Windows 客户端</span><span class="sep">·</span><span class="nb">手机、平板用浏览器即可，不用安装</span></p>
+    <p class="hero-note rise" style="--d:.28s"><span class="nb">macOS（Apple 芯片）、Windows 客户端，</span><span class="nb">Linux 服务器版</span><span class="sep">·</span><span class="nb">手机、平板用浏览器即可，不用安装</span></p>
 
     <ul class="facts rise" style="--d:.32s">
-      <li class="fact"><b>30 / 60 / 120 帧</b><span>帧率上限可选；游戏模式优先帧率，办公模式优先清晰度</span></li>
-      <li class="fact"><b>H.264 · H.265</b><span>优先用显卡硬件编码，码率跟着线路的丢包和延迟自动调整</span></li>
+      <li class="fact"><b>最高 240 帧</b><span>30 到 240 帧可选，默认跟着你的屏幕刷新率；游戏模式优先帧率，办公模式优先清晰度</span></li>
+      <li class="fact"><b>AV1 · H.265 · H.264</b><span>按两端的能力自动挑，优先显卡硬件编码；支持真彩 4:4:4 和 HDR，码率跟着线路自动调整</span></li>
       <li class="fact"><b>点对点直连</b><span>能直连就不绕服务器；连不上再走你自己服务器上的中继</span></li>
       <li class="fact"><b>单文件客户端</b><span>被控端和界面是同一个程序，不打包浏览器，装好后自动升级</span></li>
     </ul>
@@ -355,7 +357,7 @@
         <p>其余的事都在两端的设备上完成。</p>
         <ul class="pm">
           <li class="yes">每台设备有自己的密钥，画面和键鼠端到端加密</li>
-          <li class="yes">谁能控制这台设备，由设备本机的名单决定</li>
+          <li class="yes">谁能控制这台设备，由设备自己核对访问密码决定</li>
           <li class="yes">服务器可以换成别的，消息格式公开</li>
         </ul>
       </article>
@@ -372,7 +374,7 @@
         <div class="post-wire" aria-hidden="true"><i class="env"><svg class="ic"><use href="site/icons.svg#i-lock"/></svg></i></div>
         <div class="post-mid" aria-hidden="true"><svg class="ic"><use href="site/icons.svg#i-server"/></svg><b>服务器</b><span>信令 · 中继</span><em>可替换</em></div>
         <div class="post-wire" aria-hidden="true"><i class="env b"><svg class="ic"><use href="site/icons.svg#i-lock"/></svg></i></div>
-        <div class="post-end" aria-hidden="true"><svg class="ic"><use href="site/icons.svg#i-laptop"/></svg><b>设备</b><span>自己的私钥 · 本机授权名单</span></div>
+        <div class="post-end" aria-hidden="true"><svg class="ic"><use href="site/icons.svg#i-laptop"/></svg><b>设备</b><span>自己的私钥 · 自己核对密码</span></div>
       </div>
       <div class="post-cols">
         <div>
@@ -388,7 +390,7 @@
           <ul class="pm">
             <li class="yes">冒充你的设备。它没有设备的私钥，签名验证通不过</li>
             <li class="yes">偷看画面和键鼠。通道是端到端加密的，证书指纹有签名，它替换不了</li>
-            <li class="yes">设备开启锁定后，冒充控制端或偷偷加一个新的控制端</li>
+            <li class="yes">替你放行一次连接。每次连接都要设备的验证码或固定密码，由设备自己核对，密码不经过服务器</li>
           </ul>
         </div>
       </div>
@@ -397,7 +399,7 @@
     <!-- 弱中心化带来的场景 -->
     <div class="sub-head reveal">
       <h3>这样做能带来什么</h3>
-      <p>前两条现在就成立；后两条是协议接下来要做的，还没有实现。</p>
+      <p>四条现在都能用。后两条的规范还是草案，细节可能调整。</p>
     </div>
     <div class="pgrid">
       <article class="pcard glow reveal" data-fx="flip">
@@ -411,22 +413,22 @@
         <p>服务器冒充不了设备，也解不开画面，所以不是非自建不可。朋友的、公司的、社区的、商家的服务器都能用，不用把控制权一起交出去。</p>
       </article>
       <article class="pcard glow reveal" data-fx="flip" style="--d:.16s">
-        <div class="pcard-top"><div class="ic-box"><svg class="ic" aria-hidden="true"><use href="site/icons.svg#i-laptop"/></svg></div><span class="badge mute">规划中</span></div>
+        <div class="pcard-top"><div class="ic-box"><svg class="ic" aria-hidden="true"><use href="site/icons.svg#i-laptop"/></svg></div><span class="badge mute">规范草案</span></div>
         <h4>客户端可以不止一家</h4>
-        <p>消息格式定稿并公开后，任何人都能按它写控制端或被控端，做到别的系统和硬件上、嵌进别的软件里，并且和现有的设备互连。</p>
+        <p>能力规范、协议 SDK 和一致性测试都已公开。任何人都能按它写控制端、被控端或服务器，做到别的系统和硬件上、嵌进别的软件里，并且和现有的设备互连。</p>
       </article>
       <article class="pcard glow reveal" data-fx="flip" style="--d:.24s">
-        <div class="pcard-top"><div class="ic-box"><svg class="ic" aria-hidden="true"><use href="site/icons.svg#i-shield"/></svg></div><span class="badge mute">规划中</span></div>
-        <h4>不同服务器之间互通</h4>
-        <p>像电子邮件那样，用“设备码@域名”访问别家服务器上的设备。接不接受，仍然由那台设备本机的名单决定。</p>
+        <div class="pcard-top"><div class="ic-box"><svg class="ic" aria-hidden="true"><use href="site/icons.svg#i-shield"/></svg></div><span class="badge mute">试行</span></div>
+        <h4>几家服务器可以并用</h4>
+        <p>像电子邮件那样，用“设备码@站点”访问别家服务器上的设备；一台设备也可以同时挂靠几家。接不接受，仍然由那台设备自己核对密码决定。</p>
       </article>
     </div>
 
     <div class="callout reveal">
       <svg class="ic" aria-hidden="true"><use href="site/icons.svg#i-info"/></svg>
       <div>
-        <p><strong>目前的限制。</strong>第一次连接某台设备是“首次信任”；自动模式下，设备第一次记入控制端时仍然信任服务器。要完全不依赖服务器，请在设备上开启锁定。</p>
-        <p>凭设备码访问时，验证码目前仍经服务器转交。安全要求高的话，建议关掉“凭设备码访问”，并且自己部署服务器。</p>
+        <p><strong>目前的限制。</strong>第一次连接某台设备是“首次信任”：控制端在这一次记下设备的公钥，之后公钥变了会提醒你核对。</p>
+        <p>服务器看不到密码和画面，但知道哪台设备在什么时候连了哪台，也可以拒绝服务。在意这两点的话，请自己部署服务器。</p>
       </div>
     </div>
   </div>
@@ -447,7 +449,7 @@
         <h3><span class="nb">办公模式和</span><span class="nb">游戏模式</span></h3>
         <p>每台在线设备都有“办公”和“游戏”两个入口。办公模式优先清晰度，文字锐利；游戏模式优先帧率，配合“锁鼠”可以做视角控制。</p>
         <ul class="ticks">
-          <li>码率、帧率、分辨率上限随时切换，选择会记在本机浏览器里</li>
+          <li>码率、帧率、分辨率上限随时切换，办公和游戏各记各的档位；色彩可选标准、真彩 4:4:4 或 HDR</li>
           <li>被控端每秒读取线路的丢包和往返时间，自动调整码率；真实帧率、码率、丢包显示在工具栏上</li>
           <li>全屏后 Esc、Win 等系统键也交给远端；Mac 控 Windows 时 ⌘C / ⌘V 自动当作 Ctrl+C / Ctrl+V</li>
           <li>多显示器按屏切换；被控端是 Windows 时可以接手柄 <small>（需在被控端安装 ViGEmBus）</small></li>
@@ -459,7 +461,7 @@
           <div class="ui-mode"><div class="seg"><span class="on">办公</span><span>游戏</span></div><em>优先清晰度，文字锐利</em></div>
         </div>
         <div class="ui-row"><span class="ui-k">码率上限</span><div class="opts"><span>流畅 4M</span><span class="on">高清 10M</span><span>超清 25M</span><span>原画 50M</span></div></div>
-        <div class="ui-row"><span class="ui-k">帧率</span><div class="opts"><span>30 帧</span><span class="on">60 帧</span><span>120 帧</span></div></div>
+        <div class="ui-row"><span class="ui-k">帧率</span><div class="opts"><span>30 帧</span><span class="on">60 帧</span><span>120 帧</span><span>240 帧</span></div></div>
         <div class="ui-row"><span class="ui-k">分辨率上限</span><div class="opts"><span>720p</span><span>1080p</span><span class="on">2K</span><span>4K</span><span>原生</span></div></div>
         <div class="ui-live"><span class="bars" aria-hidden="true"><i></i><i></i><i></i><i></i></span><span><span class="v">60</span> 帧</span><span><span class="v">9.6</span> / 10 Mbps</span><span>丢包 <span class="v">0%</span></span><span><span class="v">12</span> ms</span><span class="badge ok">直连</span></div>
         <figcaption>界面示意：远控工具栏里的“画面设置”和实时线路数据（数值为举例）</figcaption>
@@ -496,8 +498,8 @@
         <h3><span class="nb">通过被控电脑</span><span class="nb">访问它所在的内网</span></h3>
         <p>经被控端访问它所在内网的任意 TCP 地址：端口转发，或者开一个 SOCKS5 代理让浏览器和工具直接走。点对点方案，不占用服务器端口。</p>
         <ul class="ticks">
-          <li>通道三层自动降级：点对点直连 → UDP 中继 → 经服务器的 WebSocket 转发</li>
-          <li>隧道只监听本机回环地址，登录后才能用</li>
+          <li>通道自动降级：局域网或 IPv6 直连 → 公网打洞直连 → 中继转发；内容始终端到端加密</li>
+          <li>隧道只监听本机回环地址，要先通过那台设备的密码核对才能开</li>
           <li>远程终端：在对方电脑上直接开命令行（zsh / PowerShell / CMD）</li>
         </ul>
       </div>
@@ -505,7 +507,7 @@
         <div class="tun-head"><b>端口隧道</b><span>经“书房的 Mac mini”访问它的内网</span></div>
         <div class="tun-row"><i class="dot-ok"></i><div class="tun-map"><span>127.0.0.1:13389</span><svg class="ic" aria-hidden="true"><use href="site/icons.svg#i-arrow"/></svg><span class="to">192.168.1.20:3389</span></div><span class="badge mute">端口转发</span></div>
         <div class="tun-row"><i class="dot-ok"></i><div class="tun-map"><span>127.0.0.1:1080</span><svg class="ic" aria-hidden="true"><use href="site/icons.svg#i-arrow"/></svg><span class="to">对方整个内网</span></div><span class="badge mute">SOCKS5</span></div>
-        <ol class="ladder"><li class="on">点对点直连</li><li>UDP 中继（TURN）</li><li>WebSocket 转发</li></ol>
+        <ol class="ladder"><li class="on">局域网 / IPv6 直连</li><li>公网打洞直连</li><li>中继（TURN）</li></ol>
         <figcaption>界面示意：两条隧道，以及通道的三层降级（地址为举例）</figcaption>
       </figure>
     </article>
@@ -517,11 +519,12 @@
     <div class="specs reveal" data-fx="flip">
       <section class="spec-group">
         <h4>画面与声音</h4>
-        <div class="spec"><svg class="ic" aria-hidden="true"><use href="site/icons.svg#i-vdisplay"/></svg><b>虚拟显示器</b><span>没接显示器的机器也能远程；远端分辨率可以跟随你的窗口大小</span></div>
+        <div class="spec"><svg class="ic" aria-hidden="true"><use href="site/icons.svg#i-vdisplay"/></svg><b>虚拟显示器</b><span>没接显示器的机器也能远程；分辨率跟随你的窗口，刷新率最高 240Hz</span></div>
         <div class="spec"><svg class="ic" aria-hidden="true"><use href="site/icons.svg#i-monitors"/></svg><b>多显示器</b><span>被控端按屏采集，工具栏里随时切换</span></div>
         <div class="spec"><svg class="ic" aria-hidden="true"><use href="site/icons.svg#i-volume"/></svg><b>声音与麦克风</b><span>远端的系统声音传回来，本机麦克风可以传过去</span></div>
         <div class="spec"><svg class="ic" aria-hidden="true"><use href="site/icons.svg#i-pen"/></svg><b>画笔标注</b><span>直接在远程画面上圈画，给对方指位置</span></div>
         <div class="spec"><svg class="ic" aria-hidden="true"><use href="site/icons.svg#i-eyeoff"/></svg><b>隐私屏</b><span>远控时让被控端的屏幕显示一幅遮挡画面，可同时禁用本机键鼠</span></div>
+        <div class="spec"><svg class="ic" aria-hidden="true"><use href="site/icons.svg#i-zap"/></svg><b>真彩与 HDR</b><span>真彩 4:4:4 让小字和细线不发虚；对方显示器开着 HDR 时可以原样按 HDR10 传</span></div>
       </section>
       <section class="spec-group">
         <h4>文件与数据</h4>
@@ -532,6 +535,8 @@
       </section>
       <section class="spec-group">
         <h4>网络与上线</h4>
+        <div class="spec"><svg class="ic" aria-hidden="true"><use href="site/icons.svg#i-route"/></svg><b>异地组网</b><span>开了组网的设备各得一个虚拟地址、互相直通；还可以把一台设备所在的内网网段开放给其他成员（Windows / Linux）</span></div>
+        <div class="spec"><svg class="ic" aria-hidden="true"><use href="site/icons.svg#i-globe"/></svg><b>多家服务器</b><span>一台设备同时挂靠几家；打洞和中继服务器可以自己配</span></div>
         <div class="spec"><svg class="ic" aria-hidden="true"><use href="site/icons.svg#i-bridge"/></svg><b>内网桥接</b><span>同一局域网里连不上服务器的电脑，自动借一台连得上的上线，无需配置</span></div>
         <div class="spec"><svg class="ic" aria-hidden="true"><use href="site/icons.svg#i-power"/></svg><b>远程开机</b><span>绑定一台同网设备代发唤醒包（Wake-on-LAN）</span></div>
         <div class="spec"><svg class="ic" aria-hidden="true"><use href="site/icons.svg#i-activity"/></svg><b>网络检测</b><span>测出口、NAT 类型、上下行、延迟与丢包，告诉你能否直连、卡在哪一步</span></div>
@@ -543,6 +548,7 @@
         <div class="spec"><svg class="ic" aria-hidden="true"><use href="site/icons.svg#i-ticket"/></svg><b>邀请码注册</b><span>管理员生成，可设次数和有效期</span></div>
         <div class="spec"><svg class="ic" aria-hidden="true"><use href="site/icons.svg#i-list"/></svg><b>操作记录</b><span>登录、远控、隧道、账号和授权变更都有记录</span></div>
         <div class="spec"><svg class="ic" aria-hidden="true"><use href="site/icons.svg#i-refresh"/></svg><b>自动升级</b><span>客户端定时到你的服务器取新版本，签名校验通过才安装</span></div>
+        <div class="spec"><svg class="ic" aria-hidden="true"><use href="site/icons.svg#i-server"/></svg><b>Linux 服务器版</b><span>不带界面的单文件程序：终端、文件、隧道、组网；一行命令装成系统服务，自带本机管理页</span></div>
       </section>
     </div>
   </div>
@@ -578,7 +584,7 @@
     <div class="arch reveal" data-fx="zoom" role="img" aria-label="架构示意：控制端和被控端之间优先点对点直连，画面、键鼠、文件、隧道都走这条路。信令始终经过你的服务器；直连不通时，数据经你的服务器中继。">
       <div class="arch-node arch-a" aria-hidden="true"><svg class="ic"><use href="site/icons.svg#i-phone"/></svg><b>控制端</b><span>浏览器 · 手机 / 平板 · 客户端</span></div>
       <div class="arch-direct" aria-hidden="true"><span class="arch-tag">点对点直连</span><span class="arch-sub">画面 · 键鼠 · 文件 · 隧道</span></div>
-      <div class="arch-node arch-b" aria-hidden="true"><svg class="ic"><use href="site/icons.svg#i-laptop"/></svg><b>被控端</b><span>macOS / Windows 客户端</span></div>
+      <div class="arch-node arch-b" aria-hidden="true"><svg class="ic"><use href="site/icons.svg#i-laptop"/></svg><b>被控端</b><span>macOS / Windows 客户端 · Linux 服务器版</span></div>
       <div class="arch-relay" aria-hidden="true">
         <span class="arch-tag l">信令</span><span class="arch-tag r">信令</span>
         <div class="arch-node arch-s"><svg class="ic"><use href="site/icons.svg#i-server"/></svg><b>你的服务器</b><span>登录鉴权 · 信令 · 中继（TURN）</span></div>
@@ -611,7 +617,7 @@
       <div class="sec-cell glow">
         <div class="ic-box"><svg class="ic" aria-hidden="true"><use href="site/icons.svg#i-lock"/></svg></div>
         <h3>访问密码与临时验证码</h3>
-        <p>凭设备码访问时，密码由被控端自己校验，服务器只负责转交。默认是 6 位临时验证码，每次启动更换；连续输错 5 次锁定 10 分钟。</p>
+        <p>每一次连接都要这台设备的验证码或固定密码，同账号的设备和管理员也一样。密码由设备自己核对，不经过服务器，服务器也没法离线猜。默认是 6 位临时验证码；10 分钟内输错 5 次，锁定 10 分钟并换掉验证码。</p>
       </div>
       <div class="sec-cell glow">
         <div class="ic-box"><svg class="ic" aria-hidden="true"><use href="site/icons.svg#i-prompt"/></svg></div>
@@ -626,7 +632,7 @@
       <div class="sec-cell glow">
         <div class="ic-box"><svg class="ic" aria-hidden="true"><use href="site/icons.svg#i-list"/></svg></div>
         <h3>按账号授权，有操作记录</h3>
-        <p>新设备默认只有管理员可见，要分给谁由管理员勾选。登录、远控、隧道、账号与授权变更都写进操作记录。</p>
+        <p>设备记在登录它的账号名下，管理员也可以分配给别的账号。看得到设备不等于能连，连接仍要那台设备的密码。登录、远控、隧道、账号与授权变更都写进操作记录。</p>
       </div>
     </div>
 
@@ -656,7 +662,7 @@
     <!-- 默认内容就是“读不到清单”时的降级样子；site.js 读到 releases/latest.json 后替换 -->
     <div class="dl-card reveal" data-fx="zoom" style="--d:.08s" id="dl-card" aria-live="polite">
       <div class="dl-for" id="dl-for">SuperDesk 客户端</div>
-      <div class="dl-os" id="dl-os"><svg class="ic" aria-hidden="true"><use href="site/icons.svg#i-download"/></svg><span>macOS 与 Windows</span></div>
+      <div class="dl-os" id="dl-os"><svg class="ic" aria-hidden="true"><use href="site/icons.svg#i-download"/></svg><span>macOS、Windows 与 Linux 服务器版</span></div>
       <a class="btn btn-primary btn-lg btn-block" id="dl-btn" href="download">前往下载页<svg class="ic arrow" aria-hidden="true"><use href="site/icons.svg#i-arrow"/></svg></a>
       <p class="dl-meta" id="dl-meta">在下载页挑选适合你电脑的安装包</p>
       <p class="dl-note" id="dl-note" hidden></p>
@@ -689,6 +695,14 @@
           <li><a href="console/">网页控制台</a></li>
           <li><a href="download">下载客户端</a></li>
           <li><a href="get.html">老系统下载（Windows 7 / 8）</a></li>
+        </ul>
+      </nav>
+      <nav aria-label="开源">
+        <h5>开源</h5>
+        <ul>
+          <li><a href="https://github.com/lifei188381-spec/SuperDesk" target="_blank" rel="noopener">GitHub 仓库</a></li>
+          <li><a href="https://github.com/lifei188381-spec/SuperDesk/blob/main/docs/spec.md" target="_blank" rel="noopener">能力规范</a></li>
+          <li><a href="https://github.com/lifei188381-spec/SuperDesk/issues" target="_blank" rel="noopener">反馈问题</a></li>
         </ul>
       </nav>
     </div>

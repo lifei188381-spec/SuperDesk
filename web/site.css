@@ -94,6 +94,10 @@ code, kbd, pre { font-family: var(--mono); }
 .nav-links a:hover { color: var(--text); background: rgba(255, 255, 255, .05); }
 .nav-links a[aria-current] { color: var(--text); }
 .nav-cta { display: flex; align-items: center; gap: 8px; margin-left: auto; }
+.nav-gh { gap: 7px; }
+.nav-links .nav-gh-m { display: none; }
+@media (max-width: 1020px) { .nav-gh span { display: none; } .nav-gh { width: 38px; padding: 0; } }
+@media (max-width: 560px) { .nav-gh { display: none; } .nav-links .nav-gh-m { display: block; } }
 .nav-toggle { display: none; width: 38px; height: 38px; padding: 0; border: 1px solid rgba(255, 255, 255, .13); border-radius: 10px; background: rgba(255, 255, 255, .04); cursor: pointer; align-items: center; justify-content: center; -webkit-tap-highlight-color: transparent; }
 .nav-toggle .ic-x { display: none; }
 .nav.open .nav-toggle .ic-x { display: block; }
@@ -379,7 +383,7 @@ a.pill:hover { background: rgba(201, 164, 106, .13); border-color: rgba(201, 164
 
 /* ---------- 页脚 ---------- */
 .foot { padding: 56px 0 calc(36px + env(safe-area-inset-bottom)); border-top: 1px solid var(--line-soft); font-size: 14px; color: var(--muted); }
-.foot-in { display: grid; grid-template-columns: minmax(0, 1.6fr) repeat(2, minmax(0, 1fr)); gap: 36px; }
+.foot-in { display: grid; grid-template-columns: minmax(0, 1.6fr) repeat(3, minmax(0, 1fr)); gap: 36px; }
 .foot .brand { font-size: 17px; }
 .foot-tag { max-width: 26em; margin-top: 14px; line-height: 1.75; }
 .foot h5 { margin-bottom: 12px; font-size: 12.5px; font-weight: 600; letter-spacing: .12em; color: var(--dim); }
@@ -430,6 +434,13 @@ a.pill:hover { background: rgba(201, 164, 106, .13); border-color: rgba(201, 164
 .pkg-name .badge { margin-left: 6px; vertical-align: 1px; }
 .pkg-file { margin-top: 2px; font: 12px/1.6 var(--mono); color: var(--muted); overflow-wrap: anywhere; }
 .pkg.mine .pkg-ic { border-color: rgba(201, 164, 106, .45); background: rgba(201, 164, 106, .08); color: var(--gold-l); }
+/* 安装包多了以后列表只在自己里面滚，不把整张卡片撑高（大约露出四行半，看得出下面还有） */
+#pkg-list { max-height: 300px; margin-right: -12px; padding-right: 12px; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; scrollbar-color: rgba(255, 255, 255, .22) transparent; border-radius: 4px; }
+#pkg-list::-webkit-scrollbar { width: 8px; }
+#pkg-list::-webkit-scrollbar-thumb { border-radius: 8px; background: rgba(255, 255, 255, .18); }
+#pkg-list::-webkit-scrollbar-thumb:hover { background: rgba(255, 255, 255, .3); }
+#pkg-list::-webkit-scrollbar-track { background: transparent; }
+.rec-cmd { max-width: 100%; margin: 16px 0 0; padding: 12px 14px; border: 1px solid var(--line); border-radius: 12px; background: #0b0d11; font: 12.5px/1.7 var(--mono); color: #d7dde5; white-space: pre-wrap; word-break: break-all; -webkit-user-select: all; user-select: all; }
 .pkg-empty { padding: 18px 0 6px; font-size: 14.5px; color: var(--muted); }
 .skel { display: block; height: 14px; border-radius: 6px; background: rgba(255, 255, 255, .07); animation: skel 1.4s ease-in-out infinite; }
 .skel.w40 { width: 40%; } .skel.w70 { width: 70%; } .skel.h40 { height: 40px; border-radius: 10px; }

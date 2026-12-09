@@ -62,8 +62,8 @@
       <div class="ph-text">
       <span class="pill rise"><i></i><span>客户端下载</span></span>
       <h1 class="rise" style="--d:.06s">装到要被控制的<br>那台电脑上。</h1>
-      <p class="lead rise" style="--d:.12s">安装包从这台服务器直接下载，Windows 版自带这台服务器的地址：装好就上线，开机自动待命，之后自动升级。Mac 版第一次打开时填一下服务器地址。</p>
-      <div class="ver-line rise" style="--d:.16s" id="ver-line" aria-live="polite"><span>macOS（Apple 芯片）与 Windows</span></div>
+      <p class="lead rise" style="--d:.12s">安装包从这台服务器直接下载，Windows 版自带这台服务器的地址：装好就上线，开机自动待命，之后自动升级。Mac 版第一次打开时填一下服务器地址；Linux 服务器用一行命令安装。</p>
+      <div class="ver-line rise" style="--d:.16s" id="ver-line" aria-live="polite"><span>macOS（Apple 芯片）、Windows 与 Linux 服务器版</span></div>
       </div>
       <!-- 右边：装好之后会发生什么（窄屏不显示，下面“怎么安装”一节有完整步骤） -->
       <ol class="ph-flow rise" style="--d:.2s" aria-label="装好之后">
@@ -83,8 +83,8 @@
       </div>
       <aside class="rec-side" aria-label="全部安装包">
         <h2>全部安装包<span>版本 <span class="mono" data-ver>—</span></span></h2>
-        <div id="pkg-list"><p class="pkg-empty">清单读到之后，全部安装包会列在这里。</p></div>
-        <p class="pkg-gap" id="pkg-gap"><svg class="ic" aria-hidden="true"><use href="site/icons.svg#i-info"/></svg><span><strong>Intel 芯片的 Mac 暂不提供客户端</strong>，也没有 ARM 版 Windows 和 Linux 的安装包。这些电脑仍然可以用<a class="plain" href="console/">网页控制台</a>去控制别的设备。</span></p>
+        <div id="pkg-list" tabindex="0" role="group" aria-label="安装包列表"><p class="pkg-empty">清单读到之后，全部安装包会列在这里。</p></div>
+        <p class="pkg-gap" id="pkg-gap"><svg class="ic" aria-hidden="true"><use href="site/icons.svg#i-info"/></svg><span><strong>Intel 芯片的 Mac 暂不提供客户端</strong>，也没有 ARM 版 Windows 的安装包；Linux 只有不带界面的服务器版。这些电脑仍然可以用<a class="plain" href="console/">网页控制台</a>去控制别的设备。</span></p>
       </aside>
     </div>
   </div>
@@ -102,7 +102,8 @@
     <div class="tabs reveal" role="tablist" aria-label="按系统看安装步骤">
       <button class="tab" role="tab" type="button" id="tab-mac" data-tab="mac" aria-controls="install-mac" aria-selected="true"><svg class="ic" aria-hidden="true"><use href="site/icons.svg#i-apple"/></svg>macOS</button>
       <button class="tab" role="tab" type="button" id="tab-win" data-tab="win" aria-controls="install-win" aria-selected="false" tabindex="-1"><svg class="ic" aria-hidden="true"><use href="site/icons.svg#i-windows"/></svg>Windows</button>
-      <button class="tab" role="tab" type="button" id="tab-cmd" data-tab="cmd" aria-controls="install-cmd" aria-selected="false" tabindex="-1"><svg class="ic" aria-hidden="true"><use href="site/icons.svg#i-terminal"/></svg>命令行安装</button>
+      <button class="tab" role="tab" type="button" id="tab-linux" data-tab="linux" aria-controls="install-linux" aria-selected="false" tabindex="-1"><svg class="ic" aria-hidden="true"><use href="site/icons.svg#i-linux"/></svg>Linux 服务器</button>
+      <button class="tab" role="tab" type="button" id="tab-cmd" data-tab="cmd" aria-controls="install-cmd" aria-selected="false" tabindex="-1"><svg class="ic" aria-hidden="true"><use href="site/icons.svg#i-terminal"/></svg>Windows 命令行</button>
     </div>
 
     <div class="tabpanel" role="tabpanel" id="install-mac" aria-labelledby="tab-mac" tabindex="0">
@@ -113,7 +114,7 @@
           <li><b>第一次打开：右键点图标，选“打开”</b><p>安装包用的是自签名证书，直接双击会被系统拦住。右键 →<em>“打开”</em>，或者到<em>“系统设置 → 隐私与安全性”</em>底部点<em>“仍要打开”</em>。只有第一次需要。</p></li>
           <li><b>点“安装到这台电脑”</b><p>它会装成登录自启项：登录桌面后自动在后台待命，意外退出也会自己重新拉起。</p></li>
           <li><b>授予“屏幕录制”和“辅助功能”权限</b><p>界面上会显示权限状态和<em>“去授权”</em>入口。在<em>“隐私与安全性”</em>里打开 <em>SuperDesk</em> 这一项就行：一个用来采集画面，一个用来操作键鼠。</p></li>
-          <li><b>看到设备码，就上线了</b><p>服务器地址已经内置，不用填任何东西。回到控制台，这台 Mac 会出现在设备列表里。</p></li>
+          <li><b>填上服务器地址，看到设备码就上线了</b><p>服务器地址填 <code data-origin>本站地址</code>，不用填密钥。回到控制台，这台 Mac 会出现在设备列表里。</p></li>
         </ol>
         <div>
           <div class="tip">
@@ -149,6 +150,37 @@
           <div class="tip">
             <h4><svg class="ic" aria-hidden="true"><use href="site/icons.svg#i-info"/></svg>卸载</h4>
             <p>走系统的“应用和功能”。卸载会删除服务、程序、配置和设备码。</p>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="tabpanel" role="tabpanel" id="install-linux" aria-labelledby="tab-linux" tabindex="0">
+      <h3>Linux 服务器版</h3>
+      <div class="cols">
+        <div>
+          <div class="cmd">
+            <div class="cmd-bar"><span><svg class="ic" aria-hidden="true"><use href="site/icons.svg#i-terminal"/></svg>终端（要 root）</span><button class="copy" type="button" data-copy="cmd-linux"><svg class="ic" aria-hidden="true"><use href="site/icons.svg#i-copy"/></svg><span>复制命令</span></button></div>
+            <pre id="cmd-linux" tabindex="0" aria-label="Linux 一键安装命令">（需要脚本来生成带本站地址的命令）</pre>
+          </div>
+          <ol class="howto howto-gap">
+            <li><b>在要被控制的那台 Linux 上运行这一行</b><p>它会按架构（x86_64 / ARM64）下载对应的程序，核对 SHA-256，放到 <code>/usr/local/bin/superdesk</code>，装成 systemd 服务并启动。</p></li>
+            <li><b>记下打印出来的设备码和验证码</b><p>装完会显示一次。之后随时运行 <code>superdesk</code> 再看。</p></li>
+            <li><b>回到控制台连它</b><p>可以开远程终端、传文件、开端口隧道。重复运行同一行命令就是升级。</p></li>
+          </ol>
+        </div>
+        <div>
+          <div class="tip">
+            <h4>没有界面，也没有画面</h4>
+            <p>服务器版只做远程终端、文件传输、端口隧道和组网，不采集屏幕。要远程桌面请用 macOS 或 Windows 客户端。</p>
+          </div>
+          <div class="tip">
+            <h4>可选参数</h4>
+            <p>在命令末尾加：<code>--name 名称</code>；<code>--access-pass 固定密码 --access-mode fixed</code>；<code>--net on</code> 开组网，再加 <code>--net-subnets 192.168.3.0/24</code> 开放所在网段。</p>
+          </div>
+          <div class="tip">
+            <h4>卸载</h4>
+            <p><code>sudo superdesk --uninstall &amp;&amp; sudo rm /usr/local/bin/superdesk</code></p>
           </div>
         </div>
       </div>

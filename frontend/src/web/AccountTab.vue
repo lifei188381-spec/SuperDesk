@@ -10,6 +10,7 @@ import { message, dialog, errText, copyText } from './ui';
 import SvgIcon from './SvgIcon.vue';
 
 const HOME = api('?home'), DOWNLOAD = api('download');
+const REPO = 'https://github.com/lifei188381-spec/SuperDesk';
 const host = location.host;
 
 // ---------- 改密码（改完服务器发新令牌，其它地方的登录全部失效）----------
@@ -183,6 +184,7 @@ const v = (k) => (ver.value && ver.value[k]) || '';
       <div class="links">
         <a :href="DOWNLOAD"><svg-icon name="download" :size="16" /><span><b>下载客户端</b><i>安装包和安装方法</i></span><svg-icon name="right" :size="15" /></a>
         <a :href="HOME"><svg-icon name="home" :size="16" /><span><b>SuperDesk 主页</b><i>这套东西能做什么</i></span><svg-icon name="right" :size="15" /></a>
+        <a :href="REPO" target="_blank" rel="noopener"><svg-icon name="github" :size="16" /><span><b>GitHub 仓库</b><i>源码、规范和问题反馈</i></span><svg-icon name="external" :size="15" /></a>
       </div>
       <p class="muted" style="margin:14px 0 0">SuperDesk：自建远程桌面 + SSH 网关。所有流量只经过你自己的服务器，没有第三方账号，也没有订阅费。</p>
     </section>
