@@ -187,6 +187,11 @@ struct GpuSub {
     conv: Option<HdrConv>,
     /// 普通内容在 HDR 里的亮度（系统设置的“SDR 内容亮度”，尼特），以及上次读它的时刻
     white: (f32, Instant),
+    /// 上一帧是不是 HDR 浮点画面，以及到什么时候之前加紧重读 SDR 内容亮度。
+    /// 会话中途打开 HDR 时手里的亮度还是关着时读的（系统报 80 尼特），照它换算桌面白会亮好几倍——打开 HDR 先白一下就是这个；
+    /// 所以画面种类一变就立刻重读，之后 5 秒内每 0.25 秒再读（系统切换时过一会儿才报准）
+    white_scrgb: bool,
+    white_fast_until: Instant,
 }
 
 fn make_tex(device: &ID3D11Device, w: u32, h: u32) -> Result<ID3D11Texture2D> {
@@ -279,6 +284,8 @@ impl GpuSub {
             how: "拷贝",
             conv,
             white: (sdr_white_nits().unwrap_or(SDR_WHITE_DEFAULT), Instant::now()),
+            white_scrgb: false,
+            white_fast_until: Instant::now() + Duration::from_secs(5),
         })
     }
 
@@ -304,8 +311,21 @@ impl GpuSub {
         };
         let t2 = Instant::now();
         crate::video::note_wait(t2 - t0);
-        if self.conv.is_some() && self.white.1.elapsed() > Duration::from_secs(2) {
-            self.white = (sdr_white_nits().unwrap_or(SDR_WHITE_DEFAULT), Instant::now());
+        if self.conv.is_some() {
+            let scrgb = tex16.is_some();
+            if scrgb != self.white_scrgb {
+                self.white_scrgb = scrgb;
+                self.white_fast_until = Instant::now() + Duration::from_secs(5);
+                self.white.1 = Instant::now() - Duration::from_secs(10);
+            }
+            let every = if Instant::now() < self.white_fast_until { Duration::from_millis(250) } else { Duration::from_secs(2) };
+            if self.white.1.elapsed() > every {
+                let n = sdr_white_nits().unwrap_or(SDR_WHITE_DEFAULT);
+                if (n - self.white.0).abs() >= 1.0 {
+                    log::info!("HDR 直编：SDR 内容亮度 {} → {} 尼特", self.white.0.round(), n.round());
+                }
+                self.white = (n, Instant::now());
+            }
         }
         let white = self.white.0;
         let r = match (tex, bgra) {

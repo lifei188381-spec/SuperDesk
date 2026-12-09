@@ -43,6 +43,28 @@ pub fn need_baked() -> bool {
     BAKED.load(Ordering::Relaxed) > 0 || SESSIONS.load(Ordering::Relaxed) == 0
 }
 static SESSIONS: AtomicI32 = AtomicI32::new(0);
+
+/// 系统自己把指针画进了桌面画面（软件指针）。典型是没接物理鼠标的 Windows（服务器、小主机）：
+/// 没有鼠标设备时系统不用硬件指针层，注入的鼠标移动让指针直接画进桌面，桌面复制拿到的画面里就带着它，
+/// 对指针却报“不可见”。这时控制端再自己画一个就是两个指针（一个跟手、一个在画面里慢半拍追着），
+/// 所以让控制端别画，只看画面里那个。由采集那边判定（见 win_mf.rs 的 check_soft_cursor）
+static IN_FRAME: AtomicBool = AtomicBool::new(false);
+
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn set_in_frame(on: bool, why: &str) {
+    if IN_FRAME.swap(on, Ordering::Relaxed) != on {
+        if on {
+            log::info!("系统把指针画进了画面（软件指针，常见于没接物理鼠标的机器）：控制端不再另画指针。{why}");
+        } else {
+            log::info!("指针又由显卡单独显示了（硬件指针）：控制端恢复自己画指针。{why}");
+        }
+    }
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn in_frame() -> bool {
+    IN_FRAME.load(Ordering::Relaxed)
+}
 /// macOS 取到的指针图的倍率 ×100（0 = 还没取过 / 其他系统）
 static IMG_SCALE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
@@ -469,10 +491,15 @@ mod imp {
                     // 打字时系统藏起指针，有时连句柄都给空的：那就沿用上一次的形状
                     let reuse = on && typed && ci.hCursor.is_invalid() && last_id.is_some();
                     let showing = reuse || (on && (ci.flags == CURSOR_SHOWING || typed) && !ci.hCursor.is_invalid());
-                    let now = (ci.hCursor.0 as isize, showing);
+                    // 指针已经在画面里（软件指针）：对控制端说藏起来，并注明原因（它据此不当成“远端藏了指针”去自动锁鼠）
+                    let inframe = super::in_frame();
+                    let showing = showing && !inframe;
+                    let now = (ci.hCursor.0 as isize ^ (inframe as isize) << 62, showing);
                     if last != Some(now) {
                         last = Some(now);
-                        if !showing {
+                        if inframe {
+                            send(json!({ "t": "cursor", "hide": true, "inframe": true }).to_string());
+                        } else if !showing {
                             send(json!({ "t": "cursor", "hide": true }).to_string());
                         } else if reuse {
                             send(json!({ "t": "cursor", "id": last_id }).to_string());

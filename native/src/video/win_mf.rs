@@ -359,6 +359,8 @@ struct DdaCapture {
     bgra: Vec<u8>,
     size: (usize, usize),
     cursor: Cursor,
+    /// 软件指针判定（见 check_soft_cursor）：上次看到的指针位置、连续“动了却报不可见”的次数、上次检查时间
+    soft_ptr: ((i32, i32), u32, Instant),
     /// 上次出帧时“指针画法”的版本号
     cursor_gen: u32,
     min_interval: Duration,
@@ -376,6 +378,10 @@ struct DdaCapture {
     hdr: String,
     /// HDR 时用来把浮点画面换算回普通画面的查找表
     hdr_lut: Option<Vec<u8>>,
+    /// 换算表按多少尼特的“SDR 内容亮度”建的（0 = 还没核对过），以及到什么时候之前加紧复查。
+    /// 刚打开 HDR 的那一刻系统报的常常还是关着时的 80 尼特：照它建表，桌面白被当成高光截成一片白，要等下次重建采集才恢复
+    lut_nits: f32,
+    hdr_fast_until: Instant,
     /// 建这次桌面复制时判定的 HDR 开关，以及上次复查的时刻（开关变了就重建，见 recheck_hdr）
     want_hdr: bool,
     hdr_checked: Instant,
@@ -642,6 +648,7 @@ impl DdaCapture {
         if !hdr.is_empty() {
             log::info!("显示器处于 HDR 模式：{hdr}");
         }
+        crate::cursor::set_in_frame(false, "重建桌面复制，重新判定");
         Ok(Self {
             device,
             context,
@@ -651,6 +658,7 @@ impl DdaCapture {
             bgra: Vec::new(),
             size: (0, 0),
             cursor: Cursor::default(),
+            soft_ptr: ((i32::MIN, i32::MIN), 0, Instant::now()),
             cursor_gen: crate::cursor::generation(),
             min_interval: Duration::from_secs_f64(1.0 / fps.max(1) as f64),
             last_out: Instant::now() - Duration::from_secs(1),
@@ -662,6 +670,8 @@ impl DdaCapture {
             retry_at: None,
             hdr,
             hdr_lut,
+            lut_nits: 0.0,
+            hdr_fast_until: Instant::now() + Duration::from_secs(5),
             want_hdr: is_hdr,
             hdr_checked: Instant::now(),
             burst: ReopenBurst::default(),
@@ -705,14 +715,29 @@ impl DdaCapture {
         Ok((unsafe { output.DuplicateOutput(device) }.context("桌面复制不可用")?, String::new(), None))
     }
 
-    /// 每 3 秒问一次显示器的 HDR 开关，和建这次桌面复制时不一样就重建（系统多数时候会自己让复制句柄失效，这里兜底）
+    /// 每 3 秒（刚建 / 重建采集后的 5 秒内每 0.25 秒）问一次显示器的 HDR 开关，和建这次桌面复制时不一样就重建
+    /// （系统多数时候会自己让复制句柄失效，这里兜底）；同时核对“SDR 内容亮度”，变了就重建换算表
     fn recheck_hdr(&mut self) {
-        if self.hdr_checked.elapsed() < Duration::from_secs(3) {
+        let every = if Instant::now() < self.hdr_fast_until { Duration::from_millis(250) } else { Duration::from_secs(3) };
+        if self.hdr_checked.elapsed() < every {
             return;
         }
         self.hdr_checked = Instant::now();
         if self.dupl.is_some() && hdr_on(&self.output) != self.want_hdr {
             self.reopen();
+            return;
+        }
+        if self.hdr_lut.is_some() {
+            if let Some(n) = sdr_white_nits() {
+                if (n - self.lut_nits).abs() >= 1.0 {
+                    if self.lut_nits > 0.0 {
+                        log::info!("SDR 内容亮度变了：{} → {} 尼特，重建 HDR 换算表", self.lut_nits.round(), n.round());
+                    }
+                    self.hdr_lut = Some(crate::capture::hdr_lut(n));
+                    self.lut_nits = n;
+                    self.hdr = format!("HDR 开，已换算（SDR 亮度 {} 尼特）", n.round());
+                }
+            }
         }
     }
 
@@ -728,6 +753,8 @@ impl DdaCapture {
             log::info!("显示器的 HDR 状态变了：现在{}", if is_hdr { "开着" } else { "关着" });
         }
         (self.want_hdr, self.hdr_checked) = (is_hdr, Instant::now());
+        // 重建后的几秒加紧核对 HDR 开关和 SDR 内容亮度（系统切换 HDR 时这两样要过一会儿才报准）
+        (self.lut_nits, self.hdr_fast_until) = (0.0, Instant::now() + Duration::from_secs(5));
         match Self::duplicate(&self.output, &self.device, is_hdr) {
             Ok((d, note, lut)) => {
                 self.dupl = Some(d);
@@ -1060,6 +1087,7 @@ impl DdaCapture {
                 let nits = sdr_white_nits();
                 self.hdr = format!("HDR 开，已换算（SDR 亮度 {} 尼特{}）", nits.unwrap_or(200.0).round(), if nits.is_none() { "，系统值读不到，按默认" } else { "" });
                 self.hdr_lut = Some(crate::capture::hdr_lut(nits.unwrap_or(200.0)));
+                (self.lut_nits, self.hdr_fast_until) = (nits.unwrap_or(0.0), Instant::now() + Duration::from_secs(5));
                 log::info!("拿到的是 HDR 浮点画面：{}", self.hdr);
             }
             match (&self.hdr_lut, desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT) {
@@ -1076,6 +1104,39 @@ impl DdaCapture {
         Ok(())
     }
 
+    /// 判定系统是不是把指针直接画进了桌面画面（软件指针，典型是没接物理鼠标的机器）。
+    /// 硬件指针时，指针一动桌面复制就报一次指针位置、而且“可见”；软件指针时指针已经画在画面里，
+    /// 桌面复制对指针一直报不可见。所以：系统说指针在显示、就在这块屏上、而且在动，桌面复制却从没报过可见，
+    /// 连着 8 次（每次隔 100 毫秒以上）就判定是软件指针；桌面复制一报可见就撤销。判定结果交给 cursor.rs
+    fn check_soft_cursor(&mut self, info: &DXGI_OUTDUPL_FRAME_INFO) {
+        if info.LastMouseUpdateTime != 0 && info.PointerPosition.Visible.as_bool() {
+            self.soft_ptr.1 = 0;
+            crate::cursor::set_in_frame(false, "桌面复制报指针可见");
+            return;
+        }
+        if self.cursor.visible || self.soft_ptr.2.elapsed() < Duration::from_millis(100) {
+            return;
+        }
+        self.soft_ptr.2 = Instant::now();
+        unsafe {
+            let mut ci = CURSORINFO { cbSize: std::mem::size_of::<CURSORINFO>() as u32, ..Default::default() };
+            if GetCursorInfo(&mut ci).is_err() || ci.flags != CURSOR_SHOWING {
+                return;
+            }
+            let Ok(desc) = self.output.GetDesc() else { return };
+            let r = desc.DesktopCoordinates;
+            let p = (ci.ptScreenPos.x, ci.ptScreenPos.y);
+            if p.0 < r.left || p.0 >= r.right || p.1 < r.top || p.1 >= r.bottom || p == self.soft_ptr.0 {
+                return;
+            }
+            self.soft_ptr.0 = p;
+            self.soft_ptr.1 += 1;
+            if self.soft_ptr.1 == 8 {
+                crate::cursor::set_in_frame(true, &format!("系统报指针显示、在本屏 ({},{}) 且在动，桌面复制连续 8 次报不可见", p.0, p.1));
+            }
+        }
+    }
+
     fn read_frame(&mut self, info: &DXGI_OUTDUPL_FRAME_INFO, res: Option<IDXGIResource>, want: Want) -> Result<()> {
         let Some(dupl) = self.dupl.clone() else { bail!("没有桌面复制") };
         unsafe {
@@ -1084,6 +1145,7 @@ impl DdaCapture {
                 self.cursor.x = info.PointerPosition.Position.x;
                 self.cursor.y = info.PointerPosition.Position.y;
             }
+            self.check_soft_cursor(info);
             if info.PointerShapeBufferSize > 0 {
                 let mut buf = vec![0u8; info.PointerShapeBufferSize as usize];
                 let mut need = 0u32;
@@ -1301,6 +1363,7 @@ impl GdiCapture {
                 }
             };
             SelectObject(mem, bmp.into());
+            crate::cursor::set_in_frame(false, "改用兼容截屏（截屏不带系统指针，按需自己画）");
             Ok(Self {
                 origin,
                 screen,

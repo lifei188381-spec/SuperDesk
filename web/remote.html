@@ -204,13 +204,14 @@
         </div>
         </div>
         <div class="tb-sec"><div class="tb-cap">显示</div>
-        <!-- 色彩：标准 / 真彩两段单选（图标 + 文字）。真彩 = 4:4:4 编码，小字、红字、细线边缘不发虚（被控端要有 NVIDIA 显卡，或 Apple 芯片的 Mac）。
+        <!-- 色彩：标准 / 真彩 / HDR 三段单选（图标 + 文字）。HDR = 对方显示器开着 HDR 时原样按 HDR10 发（10 位 4:2:0，和真彩互斥），默认不开。真彩 = 4:4:4 编码，小字、红字、细线边缘不发虚（被控端要有 NVIDIA 显卡，或 Apple 芯片的 Mac）。
              用不了时“真彩”置灰，旁边的 ⓘ 悬停（手机上点）看原因；开着时“画质”按钮描七彩流光边。#r-c444 仍是“真彩”那个输入框（checked = 开） -->
         <div id="r-c444-row" class="tb-line">
           <span><svg class="mi" viewBox="0 0 24 24"><path d="M12 3.5c3 3.6 5.5 6.6 5.5 10a5.5 5.5 0 0 1-11 0c0-3.4 2.5-6.4 5.5-10z"/><path d="M9.3 14.2a2.8 2.8 0 0 0 2.2 2.6"/></svg>色彩</span>
           <span id="r-c444-seg" class="tb-seg c444-seg" role="radiogroup" aria-label="色彩">
             <label title="普通画质（4:2:0）：码率省，适合游戏和视频"><input type="radio" name="r-c444-seg" id="r-c444-std" value="std" checked><span><svg class="c4-i" viewBox="0 0 16 16"><circle cx="8" cy="8" r="5.5"/><path d="M8 2.5v11"/></svg>标准</span></label>
             <label id="r-c444-lab" title="4:4:4 真彩：文字、表格、细线的颜色边缘不发虚，适合办公和设计；码率略高。切换时会重连一次，本机记住"><input type="radio" name="r-c444-seg" id="r-c444" value="c444"><span><svg class="c4-i" viewBox="0 0 16 16"><path d="M8 2.2 13.5 12H2.5Z"/><path d="M10.6 7.3 14 6M11.6 9.2l2.8.4M12 11.2l2 1.2"/></svg>真彩</span></label>
+            <label id="r-hdr-lab" title="HDR：对方显示器开着 HDR 时原样发 HDR 画面（10 位），HDR 游戏、视频的高光不再截成一片白。本机要是真 HDR 屏（亮度余量小的屏幕上画面会发灰），会关掉真彩；看桌面和文字没有好处。切换时会重连一次，本机记住"><input type="radio" name="r-c444-seg" id="r-hdr" value="hdr"><span><svg class="c4-i" viewBox="0 0 16 16"><circle cx="8" cy="8" r="2.6"/><path d="M8 1.8v1.6M8 12.6v1.6M1.8 8h1.6M12.6 8h1.6M3.6 3.6l1.1 1.1M11.3 11.3l1.1 1.1M3.6 12.4l1.1-1.1M11.3 4.7l1.1-1.1"/></svg>HDR</span></label>
           </span>
           <span id="r-c444-tip" class="c4-tip" tabindex="0" role="button" aria-label="为什么用不了真彩" hidden>
             <svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="6.5"/><path d="M8 7.2v4M8 4.9v.1"/></svg>
@@ -277,7 +278,7 @@
         <button id="r-ft" type="button" data-shut title="文件传输（本机和远端各一栏，可传文件和文件夹）" hidden><svg class="mi" viewBox="0 0 24 24"><path d="M3 7.5a2 2 0 0 1 2-2h4l2 2.2h8a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><path d="M12 16v-5M9.8 13l2.2-2.2 2.2 2.2"/></svg>文件传输…</button>
         <button id="r-paste" title="把本机剪贴板里的内容（文字、图片、文件）放进远端的剪贴板，然后在远端粘贴">本机剪贴板 → 远端</button>
         <button id="r-copy" title="把远端剪贴板里的内容取回到本机的剪贴板">远端剪贴板 → 本机</button>
-        <label class="clip-auto" id="r-clip-auto-row" hidden title="两边一复制就同步到对方的剪贴板（本机复制的 200 MB 以内的文件也直接传过去）；同时开着几个远控窗口时只提示，点一下发到当前窗口的设备。关掉后本机复制了只提示、不自动发"><input type="checkbox" id="r-clip-auto"> 复制后自动同步</label>
+        <label class="clip-auto" id="r-clip-auto-row" hidden title="连上之后两边一复制就同步到对方的剪贴板（连上之前就在剪贴板里的内容不自动发，要发点上面的按钮；本机复制的 200 MB 以内的文件也直接传过去）；同时开着几个远控窗口时只提示，点一下发到当前窗口的设备。关掉后本机复制了只提示、不自动发"><input type="checkbox" id="r-clip-auto"> 复制后自动同步</label>
         <div id="r-clip-files" hidden></div>
         <div class="clip-cap">最近</div>
         <div id="r-clip-list"><div class="clip-empty">还没有传过内容</div></div>

@@ -454,6 +454,8 @@ html:not(.mobile) .bar:has(#r-tabs:not([hidden])) { border-bottom: 2px solid var
   background-clip: text; -webkit-background-clip: text; background-color: #2c333e;
 }
 .c444-seg #r-c444:checked + span .c4-i { stroke: #ffb347; -webkit-text-fill-color: initial; }
+/* 选中“HDR”：暖金色 */
+.c444-seg #r-hdr:checked + span { color: #ffd479; }
 /* 用不了：置灰、点不了 */
 .c444-seg label.off { cursor: not-allowed; }
 .c444-seg label.off span, .c444-seg label.off:hover input:not(:checked) + span { color: #5b6370; opacity: .55; }

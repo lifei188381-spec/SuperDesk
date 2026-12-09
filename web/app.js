@@ -971,11 +971,34 @@ const remote = (() => {
   let av1Live = false;
   // HDR：本机这块屏幕现在是 HDR（窗口挪到别的屏会变，所以每次连接时问）、又能解 10 位时告诉被控端（opts.hdr），
   // 它的显示器开着 HDR、显卡能编 10 位就原样按 HDR10（10 位、BT.2020、PQ）发；否则和以前一样由它换算成普通画面。
-  // 目前能解的只有标准的 AV1 视频轨（网页内核直接解并按 HDR 显示）。localStorage sd_hdr=0 可手动关掉
+  // 目前能解的只有标准的 AV1 视频轨（网页内核直接解并按 HDR 显示）。
+  // 默认不开：要在画质面板“色彩”里选 HDR（localStorage sd_hdr=1）。以前满足条件就自动开，亮度余量小的 HDR 屏上画面整体发灰、
+  // 又用不了真彩，看桌面反而更差（同类软件也都是默认关、需要时再开）
   const hdrScreen = () => { try { return matchMedia('(dynamic-range: high)').matches; } catch { return false; } };
-  const hdrWant = (id) => {
-    try { return canAv1(id) && hdrScreen() && localStorage.getItem('sd_hdr') !== '0' ? { av1: true } : undefined; } catch { return undefined; }
+  const hdrOn = () => { try { return localStorage.getItem('sd_hdr') === '1'; } catch { return false; } };
+  // 为什么选不了 HDR（空 = 能选）
+  const hdrWhy = () => {
+    if (PREVIEW) return '页内预览不用 HDR';
+    if (EXTEND) return '无线副屏不用 HDR';
+    if (!hdrScreen()) return '本机这块屏幕不是 HDR 屏，或系统里没打开 HDR';
+    if (!av1Dec || av1Hw !== true) return 'HDR 画面用 AV1 发，本机没有 AV1 硬件解码';
+    try { if (localStorage.getItem('sd_av1') === '0' || (lastDev && sessionStorage.getItem('sd_noav1_' + lastDev.id))) return 'AV1 在这台设备上停用了，HDR 要用 AV1'; } catch {}
+    if (hostInfo && hostInfo.hdr && typeof hostInfo.hdr === 'object' && !hostInfo.hdr.can) return '对方显示器没开 HDR，或对方显卡编不了 10 位画面';
+    return '';
   };
+  const hdrWant = (id) => (hdrOn() && !c444On() && canAv1(id) && hdrScreen() ? { av1: true } : undefined);
+  // 选 HDR（要换编码方式，连着的话重连一次）。和真彩互斥：选了 HDR 就把真彩关掉
+  function setHdr(on) {
+    if (on === hdrOn() && !(on && c444On())) return false;
+    try { localStorage.setItem('sd_hdr', on ? '1' : '0'); } catch {}
+    let c4 = false;
+    if (on && c444On()) { try { localStorage.setItem('sd_c444', '0'); } catch {} c4 = true; }
+    tele('log', 'hdr.toggle', { on });
+    c444UI();
+    if (c4) profEdited();
+    if (pc && sid && lastDev) reconnect(on ? '正在切换到 HDR 画面…' : '正在关闭 HDR…', undefined, 'manual');
+    return true;
+  }
   // 被控端说这一路正在按 HDR 发（host / state 里的 hdr.on）；本机解出来的画面是不是真的 HDR（PQ 曲线）：null = 还没看 / 这个内核看不了
   let hostHdr = false, hdrSeen = null;
   // 两头都通了才算：被控端在按 HDR 发、本机屏幕是 HDR、解出来的画面没有被认成普通画面
@@ -997,6 +1020,8 @@ const remote = (() => {
   function setC444(on, user) {
     if (on === c444On()) return false;
     try { localStorage.setItem('sd_c444', on ? '1' : '0'); } catch {}
+    // 和 HDR 互斥：开真彩（人点的或切到办公模式）就把 HDR 关掉
+    if (on && hdrOn()) { try { localStorage.setItem('sd_hdr', '0'); } catch {} tele('log', 'hdr.toggle', { on: false, by: 'c444' }); }
     tele('log', 'c444.toggle', { on });
     c444UI();
     if (user) profEdited();
@@ -1013,9 +1038,21 @@ const remote = (() => {
       const cap = softCap();
       note = `本机浏览器的解码器保不住 4:4:4 的色度，真彩改由网页内置的软件解码器解（WebAssembly，占 CPU 较多，画面最高 ${cap.res}p、${cap.fps} 帧）`;
     }
+    // HDR 那一段：选不了时置灰，原因写在悬停提示里（多数屏幕都不是 HDR 屏，不占 ⓘ）
+    const hd = $('#r-hdr'), hdLab = $('#r-hdr-lab');
+    const noH = hd ? hdrWhy() : 'x';
+    if (hd) {
+      if (!hdLab.dataset.t) hdLab.dataset.t = hdLab.title;
+      hd.disabled = !!noH;
+      hd.checked = !noH && hdrOn() && !c444On();
+      hdLab.classList.toggle('off', !!noH);
+      hdLab.title = hdLab.dataset.t + (noH ? '\n\n现在用不了：' + noH : '');
+      // 选了 HDR、也连上了，对方却没按 HDR 发
+      if (!note && hd.checked && sid && hostInfo && hostInfo.hdr && typeof hostInfo.hdr === 'object' && !hostHdr) note = 'HDR 这次没开成：对方显示器没开 HDR，或对方显卡编不了 10 位画面，现在是普通画面';
+    }
     c4.disabled = !!no;
-    c4.checked = !no && c444On();
-    std.checked = !c4.checked;
+    c4.checked = !no && c444On() && !(hd && hd.checked);
+    std.checked = !c4.checked && !(hd && hd.checked);
     lab.classList.toggle('off', !!no);
     tip.hidden = !note;
     why.textContent = note;
@@ -1598,6 +1635,7 @@ const remote = (() => {
         const on = !!m.hdr.on;
         if (on !== hostHdr) { hostHdr = on; hdrSeen = null; tele('log', 'hdr.host', { on, can: !!m.hdr.can }); }
         setSummary();
+        c444UI();
         if (on) [500, 2000, 5000].forEach((ms) => setTimeout(hdrProbe, ms));
       }
       if (m.c444 && typeof m.c444 === 'object') {
@@ -2093,9 +2131,13 @@ const remote = (() => {
       }
       for (const c of css) video.style.cursor = c;
     }
+    let inframe = false;
     function on(m) {
       active = true;
-      smartMouse.cursor(!!m.hide && !m.def);
+      // inframe：被控端的系统已经把指针画进了画面（软件指针，比如没接物理鼠标的机器），本机就不再画，
+      // 免得一个跟手、一个在画面里追着跑。这不是“远端藏起了指针”，不能触发智能鼠标自动锁定
+      if (!!m.inframe !== inframe) { inframe = !!m.inframe; tele('log', 'cursor.inframe', { on: inframe }); }
+      smartMouse.cursor(!!m.hide && !m.def && !m.inframe);
       fallback = !!m.def;
       if (m.def) { hidden = false; tele('log', 'cursor.fallback', {}); return apply(); }
       if (m.hide) { hidden = true; return apply(); }
@@ -2826,7 +2868,7 @@ const remote = (() => {
     addEventListener('resize', apply);
     video.addEventListener('resize', () => { setSummary(); hdrProbe(); });   // 按钮上写的是实际分辨率
     // 窗口挪到另一块屏（HDR ↔ 普通）时更新 HDR 标识
-    try { matchMedia('(dynamic-range: high)').addEventListener('change', () => setSummary()); } catch {}
+    try { matchMedia('(dynamic-range: high)').addEventListener('change', () => { setSummary(); c444UI(); }); } catch {}
     apply();
   }
   // 把远端电脑的屏幕切到另一个分辨率（被控端支持时才显示这一项）
@@ -2860,9 +2902,18 @@ const remote = (() => {
     const c4 = $('#r-c444'), c4std = $('#r-c444-std'), c4tip = $('#r-c444-tip');
     if (c4) {
       c444UI();
-      const pick = () => { setC444(c4.checked, true); };
+      const hd = $('#r-hdr');
+      const pick = () => {
+        if (hd && hd.checked) return setHdr(true);
+        // 从 HDR 换回标准 / 真彩：真彩没变的话由这里重连（变了的话 setC444 会重连）
+        const hadHdr = hdrOn();
+        if (hadHdr) { try { localStorage.setItem('sd_hdr', '0'); } catch {} tele('log', 'hdr.toggle', { on: false }); }
+        const changed = setC444(c4.checked, true);
+        if (hadHdr && !changed) { c444UI(); if (pc && sid && lastDev) reconnect('正在关闭 HDR…', undefined, 'manual'); }
+      };
       c4.onchange = pick;
       c4std.onchange = pick;
+      if (hd) hd.onchange = pick;
       // ⓘ：鼠标悬停就显示原因；手机上没有悬停，点一下开 / 关
       c4tip.onclick = (e) => { e.preventDefault(); c4tip.classList.toggle('show'); };
       c4tip.onkeydown = (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); c4tip.classList.toggle('show'); } };
@@ -2905,6 +2956,10 @@ const remote = (() => {
     let rFiles = null;                    // 远端剪贴板里的文件清单 { list, sep }
     let lFiles = null;                    // 本机剪贴板里的文件（只有客户端窗口里拿得到）
     let lastSeq, lastKey = '', pushedKey = '', checking = null, pushing = null, pollTimer = 0, incoming = null, sendId = 0;
+    // 连上之前本机剪贴板里就有的内容不自动发过去（容易把不想给对方的东西带过去），只同步连上之后新复制的。
+    // 第一次连上时先记下当时的内容当底，之后剪贴板变了才发；断线重连不重新记底（断开期间复制的，连回来照样补发）。
+    // 想发连上之前复制的，点剪贴板面板里的“本机剪贴板 → 远端”
+    let base = true;
     const acks = new Map();
     const canWrite = () => !VIEW;
     const open = () => ch && ch.readyState === 'open';
@@ -3045,6 +3100,15 @@ const remote = (() => {
         lastSeq = r.seq;
         lFiles = r.kind === 'files' ? r.files : null;
         renderFiles();
+        // 第一次连上：只记底，不发
+        if (base && !force) {
+          base = false;
+          lastKey = r.kind === 'text' ? 't:' + r.text : r.kind === 'image' ? imgKey(r.img.size, r.img.w, r.img.h) : lastKey;
+          if (r.kind === 'files') pushedKey = filesKey(r.files);
+          tele('log', 'clip.base', { kind: r.kind });
+          return;
+        }
+        base = false;
         // 自动发：开着“自动同步”、且只开着一个远控窗口（开着好几个时不知道该发给谁，只在最近用过的那个窗口里提示，点一下发过去）
         const direct = auto && wins <= 1;
         const ask = !force && !direct && (wins <= 1 || front);
@@ -3058,7 +3122,7 @@ const remote = (() => {
           if (ask || direct) toast(`本机复制了 ${r.files.length} 个文件：${names(r.files)}`, 10000, { label: to, fn: () => pushFiles(true) });
           return;
         }
-        // 刚连上时本机剪贴板里已有的内容也同步过去（这是最常见的用法：先复制，再打开远控粘贴）；自己从远端写进来的不往回发
+        // 自己从远端写进来的不往回发
         if (!force && r.own) return;
         if (r.kind === 'text') {
           if (!force && 't:' + r.text === lastKey) return;
@@ -3161,10 +3225,14 @@ const remote = (() => {
       if ((m.t === 'text' || m.t === 'img') && rFiles) { rFiles = null; renderFiles(); }
     }
     function attach(c) {
-      ch = c; hello = null; rFiles = null; incoming = null; lastSeq = undefined;
+      ch = c; hello = null; rFiles = null; incoming = null;
       c.binaryType = 'arraybuffer';
       c.onmessage = onChMsg;
-      c.onopen = () => { $('#r-clip-auto-row').hidden = false; clearInterval(pollTimer); if (BASE) pollTimer = setInterval(() => checkLocal(), 1000); };
+      c.onopen = () => {
+        $('#r-clip-auto-row').hidden = false; clearInterval(pollTimer);
+        if (BASE) { checkLocal(); pollTimer = setInterval(() => checkLocal(), 1000); }
+        else if (base) browserBase();
+      };
       c.onclose = () => { if (ch === c) { ch = null; clearInterval(pollTimer); renderFiles(); } };
     }
 
@@ -3198,10 +3266,33 @@ const remote = (() => {
     $('#r-copy').onclick = () => { if (open()) chSend({ t: 'get' }); else send({ t: 'getclip' }); };
     $('#r-clip-auto').checked = auto;
     $('#r-clip-auto').onchange = (e) => { auto = e.target.checked; localStorage.setItem('sd_clipauto', auto ? '1' : '0'); chSend({ t: 'cfg', auto }); if (auto) { lastSeq = undefined; checkLocal(); } };
+    // 普通浏览器读本机剪贴板现在的内容：{ key, blob, w, h } 或 { key, s }；没允许读、读不到时返回 null
+    async function browserRead() {
+      if (!navigator.clipboard || !navigator.permissions) return null;
+      try {
+        if ((await navigator.permissions.query({ name: 'clipboard-read' })).state !== 'granted') return null;
+        for (const item of await navigator.clipboard.read()) {
+          const type = item.types.find((t) => t.startsWith('image/'));
+          if (type) { let blob = await item.getType(type); if (type !== 'image/png') blob = await toPng(blob); const [w, h] = await imgSize(blob); return { key: imgKey(blob.size, w, h), blob, w, h }; }
+        }
+        const s = await navigator.clipboard.readText();
+        return { key: s ? 't:' + s : '', s };
+      } catch { return null; }
+    }
+    // 普通浏览器第一次连上：读得到就把当时的内容记成底（读不到——没允许读——的话，切回页面时的同步本来也不会发生）
+    async function browserBase() {
+      const r = await browserRead();
+      if (!r || !base) return;
+      base = false;
+      if (r.key) lastKey = r.key;
+      tele('log', 'clip.base', { kind: r.blob ? 'image' : 'text' });
+    }
     // 普通浏览器：切回这个页面时，如果已经允许读剪贴板，就把本机新复制的文字 / 图片同步过去
     window.addEventListener('focus', async () => {
       if (BASE) return checkLocal();
       if (!auto || !open() || !canWrite() || !navigator.clipboard || !navigator.permissions) return;
+      // 连上时没记成底（页面当时不在前台，读不了）：这一次只记底
+      if (base) return browserBase();
       try {
         if ((await navigator.permissions.query({ name: 'clipboard-read' })).state !== 'granted') return;
         for (const item of await navigator.clipboard.read()) {
