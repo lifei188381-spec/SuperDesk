@@ -257,6 +257,9 @@ document.addEventListener('visibilitychange', () => {
 // 这次断开是不是切到后台造成的：还在后台，或者刚回前台 5 秒内（iPhone 的断开事件常常回来后才到）
 const bgCaused = () => document.hidden || Date.now() - visibleAt < 5000;
 let ice = [], relayInfo = null;
+// 档位里的“控制端多久没操作自动暂停画面”（分钟，null = 不暂停）：服务器在 ok / plan 消息里给，只对走中继的会话生效
+let idlePauseMin = null;
+const setIdlePause = (v) => { idlePauseMin = v == null ? null : Number(v) || null; };
 // 对方那一侧走的是我们服务器的中继：对端地址是中继的 IP（或浏览器拿不到地址）且端口落在中继端口段里
 function viaOurRelay(rc) {
   if (!rc || !relayInfo || rc.candidateType !== 'prflx') return false;
@@ -424,11 +427,15 @@ function connectSignal() {
     if (m.type === 'ok') {
       ice = m.ice || [];
       relayInfo = m.relayInfo || null;
+      setIdlePause(m.idlePause);
       sigReady = true;
       if (EXT_WAIT && !EMBED.device) showExtStandby();
       // 免登录入口不发设备列表：连上就直接发起（登录的等第一份设备列表，见下面的 devices）
       if (ANON && m.anon && EMBED.device && !anonTried && !remote.pc) { anonTried = true; embedConnect(); }
       remote.tryResume();
+    } else if (m.type === 'plan') {
+      // 档位变了（管理员改档位、兑换了兑换码）
+      setIdlePause(m.idlePause);
     } else if (m.type === 'ext-code-reset' && EXT_WAIT) {
       // 验证码被连续输错：换一个
       extCode = '';
@@ -811,6 +818,39 @@ const remote = (() => {
   let diagAuto = false;
   const diagging = () => diagOn || diagAuto;
   let connectedAt = 0, failRetry = 0;
+  // ---- 长时间无操作自动暂停画面（省中继流量）----
+  // 走中继的会话里，控制端 idlePauseMin 分钟没有键鼠触控：断开这次会话，停在最后一帧，盖一句“画面已暂停”，
+  // 点一下或按任意键原地重连。断开会话而不是让被控端停推流，是因为这样对所有已经装好的被控端都成立，中继流量也彻底停掉。
+  // 直连不受影响（档位只管占服务器资源的中继）。观看模式、副屏、预览不暂停
+  let lastAct = Date.now(), idleStop = null;
+  const idleResume = () => {
+    if (!idleStop || sid || pc || $('#v-remote').hidden) return false;
+    const x = idleStop;
+    idleStop = null;
+    setMsg('正在继续…');
+    tele('log', 'sess.idle-resume', { device: x.d.id, paused: Math.round((Date.now() - x.at) / 1000) });
+    request(x.d, x.m);
+    return true;
+  };
+  for (const ev of ['pointerdown', 'pointermove', 'keydown', 'wheel', 'touchstart']) {
+    addEventListener(ev, (e) => {
+      lastAct = Date.now();
+      if (ev !== 'pointermove' && idleResume() && e.cancelable) e.preventDefault();
+    }, { capture: true, passive: ev === 'pointermove' || ev === 'wheel' || ev === 'touchstart' });
+  }
+  setInterval(() => {
+    if (!idlePauseMin || !pc || !sid || !connectedAt || !curRelay || VIEW || PREVIEW || EXTEND || idleStop) return;
+    if (Date.now() - lastAct < idlePauseMin * 60e3) return;
+    // 停在最后一帧：截一张放进 poster（只在本机，不上传）
+    try {
+      const c = document.createElement('canvas');
+      c.width = video.videoWidth; c.height = video.videoHeight;
+      if (c.width && c.height) { c.getContext('2d').drawImage(video, 0, 0); video.poster = c.toDataURL('image/jpeg', 0.7); }
+    } catch {}
+    idleStop = { d: lastDev, m: mode, at: Date.now() };
+    tele('log', 'sess.idle-pause', { device: lastDev && lastDev.id, min: idlePauseMin });
+    close('长时间没有操作，画面已暂停', undefined, 'idle');
+  }, 10000);
   // 每条都进本机的环形缓冲（出事时随事故整包上传）；开了诊断才像以前一样经信令实时发给服务器
   const diag = (ev, d) => { tele('log', 'diag.' + ev, d, 'debug'); return diagging() && sid && sigSend({ type: 'diag', sid, ev, d }); };
   // 这次会话什么时候开始的（记时长用）
@@ -1130,6 +1170,8 @@ const remote = (() => {
   let proving = false, proveTok = 0;
   function request(device, m) {
     if (sid || pc || proving) return;
+    idleStop = null;
+    video.poster = '';
     // 开着真彩、本机还在检测能不能解 4:4:4（最多 3 秒）：等检测完再连，免得头一次连接用不上真彩
     if (c444On() && c444Ok === undefined && window.SDWC && SDWC.probe444 && !PREVIEW && !EXTEND) {
       if (!probeWait) probeWait = SDWC.probe444().catch(() => {}).then(() => { probeWait = null; request(device, m); });
@@ -1755,6 +1797,13 @@ const remote = (() => {
     if (window.__sdFsExit) window.__sdFsExit();
     if (window.__sdGkSync) window.__sdGkSync(false);
     if (!pendingReconnect) failRetry = 0;
+    // 长时间没操作自动暂停的：留在远控画面（最后一帧在 poster 里），点一下继续
+    if (idleStop && !pendingReconnect) {
+      resume = null;
+      show('remote');
+      setMsg(`${idlePauseMin || ''} 分钟没有操作，画面已暂停（走中继时节省流量）。点任意处或按任意键继续`);
+      return;
+    }
     // 手机切到后台时浏览器会掐掉连接：连上过的就留在远控画面，回到前台自动重连（见 tryResume），不退回设备列表
     if (!pendingReconnect && bgCaused() && connectedAt && lastDev && !kicked) {
       resume = { d: lastDev, m: mode, at: Date.now() };

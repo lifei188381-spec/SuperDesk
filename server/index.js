@@ -11,6 +11,7 @@ const net = require('net');
 const zlib = require('zlib');
 const { WebSocketServer } = require('ws');
 const turncred = require('./turncred');
+const planMod = require('./plans');
 const { Client: SSHClient } = require('ssh2');
 const { createTelemetry, hashFiles } = require('./telemetry');
 
@@ -154,6 +155,9 @@ const stripPass = (book) => {
 }
 data.devices = data.devices || {};
 data.invites = data.invites || [];
+// 档位模板（server/plans.js）：演示站用，不接支付。用量每 30 秒落一次盘
+const plans = planMod.create(data, saveData);
+setInterval(() => plans.flush(), 30e3).unref();
 // 0.10 起“谁的设备”按账号归属算：在哪个账号下登录了客户端，这台设备就归谁。
 // 升级前没分配给任何人的设备只有管理员看得到——一次性把它们记到管理员名下，升级后列表不至于空掉
 if (!data.ownersMigrated) {
@@ -178,7 +182,7 @@ const verAtLeast = (v, major, minor, patch = 0) => {
   return p[0] > major || (p[0] === major && ((p[1] || 0) > minor || ((p[1] || 0) === minor && (p[2] || 0) >= patch)));
 };
 const userByName = (n) => data.users.find((u) => u.name.toLowerCase() === String(n || '').trim().toLowerCase());
-const publicUser = (u) => ({ id: u.id, name: u.name, role: u.role, disabled: !!u.disabled, created: u.created });
+const publicUser = (u) => ({ id: u.id, name: u.name, role: u.role, disabled: !!u.disabled, created: u.created, plan: u.plan || '', planUntil: u.planUntil || 0 });
 // 令牌：到期时间.账号.密码版本.签名。改密码或停用账号后，旧令牌立刻失效
 const makeToken = (u) => {
   const body = `${Date.now() + TOKEN_TTL}.${u.id}.${u.ver || 0}`;
@@ -498,6 +502,8 @@ async function handle(req, res) {
     if (typeof body.password !== 'string' || body.password.length < 8 || body.password.length > 200) return send(400, JSON.stringify({ error: '密码至少 8 位' }));
     const salt = crypto.randomBytes(16).toString('hex');
     const u = { id: 'u' + crypto.randomBytes(6).toString('hex'), name, salt, hash: hashPw(body.password, salt), role: 'user', ver: 0, created: Date.now(), invite: inv.code };
+    // 邀请码可以带档位（演示站开通档位的办法之一）
+    if (inv.plan && plans.byId(inv.plan)) plans.assign(u, inv.plan, inv.planDays || 0, 'invite:' + inv.code);
     data.users.push(u);
     inv.used = (inv.used || 0) + 1;
     saveData();
@@ -629,11 +635,12 @@ async function handle(req, res) {
   // 中继短期凭证（第 5 节，TURN REST API 的应答格式）：要带登录令牌 Authorization: Bearer …
   if (url.pathname === '/api/turn-credential') {
     const noStore = { 'Cache-Control': 'no-store' };
-    if (!bearer(req)) return send(401, JSON.stringify({ error: '需要登录令牌（Authorization: Bearer …）' }), undefined, noStore);
+    const bu = bearer(req);
+    if (!bu) return send(401, JSON.stringify({ error: '需要登录令牌（Authorization: Bearer …）' }), undefined, noStore);
     const ice = iceServers(ipOf(req));
     const uris = ice.filter((x) => x.username).map((x) => x.urls);
     if (!uris.length) return send(404, JSON.stringify({ error: '这台服务器没有中继' }), undefined, noStore);
-    const c = turnCred(false);
+    const c = turnCred(false, 'u.' + bu.id);
     return send(200, JSON.stringify({ username: c.username, password: c.credential, ttl: config.turn.credTtl, uris }), undefined, noStore);
   }
   // 诊断数据的查询（给命令行 sdlog 和 AI 用）：GET /api/telemetry/<overview|issues|issue|events|sessions|session|env>?参数
@@ -818,7 +825,9 @@ const turnSecret = () => config.turn.secret || data.turnSecret;
 // 已经有分配在用的用户名：凭证过期了也让它续期，不掐断正在走中继的会话
 const turnLive = (name) => !!turnServer && Object.values(turnServer.allocations || {}).some((a) => a && a.user && a.user.username === name);
 const turnCreds = turncred.table(turnSecret, turnLive);
-const turnCred = (host) => turncred.issue(turnSecret(), host ? config.turn.hostCredTtl : config.turn.credTtl, 'sd');
+// 凭证标签说明是谁的（中继据此按档位计量、限速，见下面“中继按档位”）：u.<账号 id> 控制端；d.<设备码> 设备；sd 是老格式。
+// 标签被 HMAC 覆盖，改不了；另架的 coturn 不认标签也照样能用（只是不计量、不限速）
+const turnCred = (host, tag) => turncred.issue(turnSecret(), host ? config.turn.hostCredTtl : config.turn.credTtl, tag || 'sd');
 // ---- 给 node-turn 这个库打的补丁（它有三个缺陷，都是实际踩到的）----
 // 1. 续期算出无效时间：库里把上限写成了一个不存在的字段名（maxAllocateTimeout），客户端带着时长来续期时
 //    算出来是 NaN，这次分配马上就被作废——表现为“走中继的连接过几分钟就断”。这里把那个字段补上。
@@ -912,6 +921,7 @@ function patchTurn(srv) {
       } catch {}
       return discard0.apply(this, a);
     };
+    require('node-turn/lib/methods/allocate').prototype.checkQuota = (username) => relayQuota(username);
     const Allocation = require('node-turn/lib/allocation');
     Allocation.prototype.update = function (lifetime) {
       const self = this;
@@ -926,9 +936,111 @@ function patchTurn(srv) {
     set(t, k, v) {
       t[k] = v;
       for (const sock of (v && v.sockets) || []) turnSockets.set(sock, v);
+      relayMeter(v);
       return true;
     },
   });
+}
+
+// ---------- 中继按档位计量、限速（server/plans.js）----------
+// 计费规则：只有主动发起远控的人（控制端账号）需要中继额度，被控端和它的主人不出额度。
+// 但 ICE 最后用哪一端的分配由不得服务器（设备在对称 NAT 后面时，流量可能只走设备那一侧的分配）：
+// 控制端的分配（标签 u.<账号>）直接记到那个账号；设备的分配（d.<设备码>，老凭证 sd）按对端地址归到会话上——
+//   对端是正连着这台设备的控制端的公网地址 → 记那个控制端账号，按它的档位限速；
+//   对端是本服务器的中继（两端都走中继）→ 不计、不限，控制端那一份已经记过；
+//   对不上会话（组网、免登录的控制端等）→ 不记到任何人，按默认档限速，免得被当成不限速的免费中继。
+// 带宽两个方向各一个令牌桶；超出的包丢掉（UDP，WebRTC 的拥塞控制会自己降码率）。每 3 秒按最新档位和用量重算一次，
+// 所以升档、超额立刻在正在走的中继上生效
+const relayMeta = new WeakMap(); // 分配 -> { tag, uid, kbps, up, down, at, win, active }
+const relayTag = (username) => { const n = String(username || ''); const i = n.indexOf(':'); return i < 0 ? '' : n.slice(i + 1); };
+function relayOwner(alloc, tag) {
+  if (tag.startsWith('u.')) return { user: data.users.find((x) => x.id === tag.slice(2)) || null };
+  const peers = new Set(Object.keys(alloc.permissions || {}).map(normIp));
+  if (!peers.size) return { user: null };
+  for (const ip of [turnIp, lanIp()]) if (ip && peers.has(ip)) return { skip: true };
+  const dev = tag.startsWith('d.') ? tag.slice(2) : '';
+  for (const s of sessions.values()) {
+    if (dev && s.devId !== dev) continue;
+    if (peers.has(normIp(s.client.peerIp))) return { user: s.user && s.user.role !== 'anon' ? s.user : null };
+    // 老凭证分不清是哪一端的：对端是会话里的设备，那这份就是控制端的
+    const hp = !dev && hosts.get(s.devId);
+    if (hp && peers.has(normIp(hp.info.pub))) return { user: s.user && s.user.role !== 'anon' ? s.user : null };
+  }
+  return { user: null };
+}
+function relayRefresh(m, alloc, now) {
+  const o = relayOwner(alloc, m.tag);
+  m.uid = (o.user && o.user.id) || '';
+  m.kbps = o.skip ? null : plans.relayKbps(o.user);
+  m.skip = !!o.skip;
+  // 上一个周期的平均速率（字节 / 秒），给实时监测看
+  if (m.at) m.rate = Math.round((m.win * 1000) / Math.max(1, now - m.at));
+  m.win = 0;
+  m.at = now;
+}
+function relayPass(alloc, dir, n) {
+  const m = relayMeta.get(alloc);
+  if (!m) return true;
+  const now = Date.now();
+  if (now - m.at > 3000) relayRefresh(m, alloc, now);
+  if (!m[dir].take(n, m.kbps, now)) { m.dropped += n; return false; }
+  m.win += n;
+  m.total += n;
+  // 一个重算周期（3 秒）里过了 16 KB 以上算“在用”：只用来数同时走中继的连接（打通了直连的那些分配只有零星的保活包）
+  if (m.win > 16 * 1024) m.active = now;
+  // 两端都走中继时设备那一份不计（控制端那份已经计过）；对不上账号的记在“未归属”名下，只进平台统计
+  if (!m.skip) plans.addUsage(m.uid, 'relay', n);
+  return true;
+}
+function relayMeter(alloc) {
+  if (!alloc || !alloc.sockets || relayMeta.has(alloc)) return;
+  relayMeta.set(alloc, { tag: relayTag(alloc.user && alloc.user.username), uid: '', kbps: null, up: new planMod.Bucket(), down: new planMod.Bucket(), at: 0, win: 0, active: 0, since: Date.now(), total: 0, dropped: 0, rate: 0, skip: false });
+  // 分配是在构造函数里登记的，那时它还没挂收包的监听：等构造完再套上
+  queueMicrotask(() => {
+    for (const sock of alloc.sockets) {
+      // 客户端 → 对端（Send 指示和通道数据最后都走这个套接字的 send）
+      const send0 = sock.send.bind(sock);
+      sock.send = (buf, ...rest) => (relayPass(alloc, 'up', buf.length) ? send0(buf, ...rest) : undefined);
+      // 对端 → 客户端
+      const ls = sock.listeners('message');
+      sock.removeAllListeners('message');
+      sock.on('message', (buf, rinfo) => {
+        if (!relayPass(alloc, 'down', buf.length)) return;
+        for (const l of ls) l.call(sock, buf, rinfo);
+      });
+    }
+  });
+}
+/** 正在内置中继上的分配（实时监测）：归属、限速、累计、最近速率。超过 10 秒没流量的速率按 0 算 */
+function relayLive() {
+  const out = [];
+  const now = Date.now();
+  for (const a of Object.values((turnServer && turnServer.allocations) || {})) {
+    const m = a && relayMeta.get(a);
+    if (!m) continue;
+    out.push({
+      tag: m.tag.replace(/^d\./, '设备 ').replace(/^u\./, '账号 ') || '老凭证', uid: m.uid, kbps: m.kbps, since: m.since, total: m.total, dropped: m.dropped,
+      rate: now - m.at > 10000 ? 0 : m.rate, active: now - m.active < 15000, skip: m.skip,
+    });
+  }
+  return out.sort((x, y) => y.rate - x.rate || y.total - x.total);
+}
+/** 开新分配前按档位检查（控制端的凭证才查）：本月超了又设了“超了以后 0”，或者同时走中继的连接满了，回 486 */
+function relayQuota(username) {
+  const tag = relayTag(username);
+  if (!tag.startsWith('u.')) return true;
+  const u = data.users.find((x) => x.id === tag.slice(2));
+  if (!u) return true;
+  if (!plans.relayAllowed(u)) return false;
+  const cap = plans.limit(u, 'relaySessions');
+  if (cap === null) return true;
+  let n = 0;
+  const now = Date.now();
+  for (const a of Object.values((turnServer && turnServer.allocations) || {})) {
+    const m = a && relayMeta.get(a);
+    if (m && m.uid === u.id && now - m.active < 15000) n++;
+  }
+  return n < cap;
 }
 // 中继诊断：请求的重传计数（事务号 -> 次数、方法、我们的回复），以及转发不出去的通道数据按原因计数
 const turnTx = new Map();
@@ -1176,8 +1288,8 @@ function relayInfo() {
 
 // 把最新的打洞 / 中继地址推给所有在线的设备和控制端（它们只在上线时拿一次）
 function pushIce() {
-  hosts.forEach((h) => tx(h.ws, { type: 'ice', ice: iceServers(h.ws.peerIp, true) }));
-  clients.forEach((c) => tx(c, { type: 'ice', ice: iceServers(c.peerIp) }));
+  hosts.forEach((h) => tx(h.ws, { type: 'ice', ice: iceServers(h.ws.peerIp, true, 'd.' + h.info.id) }));
+  clients.forEach((c) => tx(c, { type: 'ice', ice: iceServers(c.peerIp, false, c.user && 'u.' + c.user.id) }));
 }
 // 中继凭证有期限：定期给在线的换新的（本来就在用的分配不受影响，换新只为之后新开的会话）
 setInterval(() => {
@@ -1210,9 +1322,10 @@ function wellKnown(req) {
 
 // `ip`：要拿这份列表的设备 / 控制端的地址。和服务器同一个内网的，中继走服务器的内网地址：
 // 绕到公网 IP 再拐回来（路由器“回流”）的那条路有的路由器只撑三四十秒，表现为一走中继就每 40 秒断一次
-function iceServers(ip, host) {
+// `tag`：凭证标签（见 turnCred）
+function iceServers(ip, host, tag) {
   // 另外配置的中继（同一个共享密钥签凭证），内置中继关掉时也照发
-  const more = (config.turn.extra || []).filter((u) => /^turns?:/.test(u)).map((u) => ({ urls: u, ...turnCred(host) }));
+  const more = (config.turn.extra || []).filter((u) => /^turns?:/.test(u)).map((u) => ({ urls: u, ...turnCred(host, tag) }));
   if (!config.turn.enabled) return more;
   // 自己的地址也发 IP：设备那边 DNS 慢的时候，解析域名会让打洞晚十几秒才开始。
   // 公网 IP 是动态的，所以地址一变（refreshTurn 里）会立刻把新的推给所有在线的设备和控制端；离线的设备重连时自然拿到新的
@@ -1231,7 +1344,7 @@ function iceServers(ip, host) {
     .filter(Boolean);
   const lan = sameLan(ip) ? lanIp() : null;
   const t = lan ? `${lan}:${config.turn.port}` : h;
-  return [{ urls: `stun:${h}` }, { urls: `turn:${t}?transport=udp`, ...turnCred(host) }, ...more, ...extra, ...v6];
+  return [{ urls: `stun:${h}` }, { urls: `turn:${t}?transport=udp`, ...turnCred(host, tag) }, ...more, ...extra, ...v6];
 }
 
 // ---------- 信令 ----------
@@ -1385,22 +1498,71 @@ function normSubnets(list) {
   }
   return out;
 }
-// 一台设备看到的对端名单：分配过虚拟 IP 的、能互通的设备。on = 在线且开着组网
-function netPeers(id) {
+// 设备主人的档位里某项限额：几个主人取最宽的（null = 不限）；没有主人（只归管理员）的设备不限
+function deviceCap(id, key) {
+  const owners = ((data.devices[id] || {}).owners || []).map((o) => data.users.find((x) => x.id === o)).filter(Boolean);
+  if (!owners.length) return null;
+  let best = -1;
+  for (const u of owners) {
+    const v = plans.limit(u, key);
+    if (v === null) return null;
+    best = Math.max(best, v);
+  }
+  return best;
+}
+// 档位限额：组网设备数、开放网段数（协议 9.6 / 规范 11.1：开放什么由设备决定，服务方只能少转告）。
+// 每个账号按设备登记的先后取前 N 台进网、按同样顺序取前 M 个开放网段；一台设备只要在任一个主人的额度里就算进网。
+// 没有主人（只归管理员）的设备不受限。结果给 netPeers 用：allowed = 进网的设备，subnets = 每台设备能转告的网段
+function meshQuota() {
+  const allowed = new Set(), subnets = new Map();
+  const owned = new Map(); // 账号 id -> [设备 id]，按登记先后
+  for (const [id, d] of Object.entries(data.devices)) {
+    if (!d.vip) continue;
+    const ow = d.owners || [];
+    if (!ow.length) { allowed.add(id); const h = hosts.get(id); subnets.set(id, (h && h.info.subnets) || []); continue; }
+    for (const o of ow) (owned.get(o) || owned.set(o, []).get(o)).push(id);
+  }
+  for (const [uid, ids] of owned) {
+    const u = data.users.find((x) => x.id === uid);
+    if (!u) continue;
+    ids.sort((a, b) => (data.devices[a].first || 0) - (data.devices[b].first || 0) || (a < b ? -1 : 1));
+    const nCap = plans.limit(u, 'meshDevices'), sCap = plans.limit(u, 'meshSubnets');
+    let left = sCap === null ? Infinity : sCap;
+    for (const id of nCap === null ? ids : ids.slice(0, nCap)) {
+      allowed.add(id);
+      const h = hosts.get(id), mine = (h && h.info.net && h.info.subnets) || [];
+      const take = mine.slice(0, Math.max(0, left));
+      left -= take.length;
+      subnets.set(id, [...new Set([...(subnets.get(id) || []), ...take])]);
+    }
+  }
+  return { allowed, subnets };
+}
+// 一台设备看到的对端名单：分配过虚拟 IP 的、能互通的设备。on = 在线且开着组网。
+// q：meshQuota() 的结果（批量下发时算一次传进来）；超出档位的设备不进名单，自己超了就是空名单
+function netPeers(id, q = meshQuota()) {
   const out = [];
+  if (!q.allowed.has(id)) return out;
   for (const [pid, d] of Object.entries(data.devices)) {
-    if (!d.vip || !vipInNet(d.vip) || !netLinked(id, pid)) continue;
+    if (!d.vip || !vipInNet(d.vip) || !netLinked(id, pid) || !q.allowed.has(pid)) continue;
     const h = hosts.get(pid);
     const on = netCapable(h) && !!h.info.net;
-    out.push({ id: pid, ip: d.vip, name: (h && h.info.name) || d.name || '', on, pub: d.idKey || '', subnets: (on && h.info.subnets) || [] });
+    out.push({ id: pid, ip: d.vip, name: (h && h.info.name) || d.name || '', on, pub: d.idKey || '', subnets: (on && q.subnets.get(pid)) || [] });
   }
   return out.sort((x, y) => (x.id < y.id ? -1 : 1));
 }
+// 档位、档位表或豁免设置变了：组网名单按新额度重发（中继是实时按档位算的，不用推）
+function planChanged() {
+  try { broadcastNetPeers(); } catch {}
+  // 控制端的“多久没操作自动暂停画面”跟着档位走
+  clients.forEach((c) => c.user && tx(c, { type: 'plan', idlePause: plans.limit(c.user, 'idlePauseMin') || null }));
+}
 // 名单变了才发（设备上下线、改归属、开关组网都会走到这里）
 function broadcastNetPeers() {
+  const q = meshQuota();
   for (const [id, h] of hosts) {
     if (!netCapable(h)) continue;
-    const s = JSON.stringify(netPeers(id));
+    const s = JSON.stringify(netPeers(id, q));
     if (s === h.netSent) continue;
     h.netSent = s;
     tx(h.ws, { type: 'net-peers', list: JSON.parse(s) });
@@ -1572,6 +1734,11 @@ function api(u, m, ip) {
       if (!d || !safeEq(sha256(String(m.secret || '')), d.secret)) throw new Error('设备验证失败');
       d.owners = d.owners || [];
       if (!d.owners.includes(u.id)) {
+        // 档位限额：账号名下设备数（已经超了的不动，只是不能再加）
+        const cap = plans.limit(u, 'devices');
+        if (cap !== null && Object.values(data.devices).filter((x) => (x.owners || []).includes(u.id)).length >= cap) {
+          throw new Error(`账号名下的设备已达档位上限（${cap} 台），可以在控制台“账号”页升级档位`);
+        }
         d.owners.push(u.id);
         saveData();
         audit(u, 'device-bind', d.name || m.device, ip);
@@ -1613,6 +1780,99 @@ function api(u, m, ip) {
       if (!h) throw new Error('设备不在线，或者设备码不对');
       return { id: h.info.id, name: h.info.name, platform: h.info.platform, mine: isOwner(u, h.info.id), guestOk: verAtLeast(h.info.version, 0, 10) };
     }
+    // ---- 档位模板（server/plans.js；演示站，不接支付）----
+    case 'plan-info':
+      // 自己的档位、限额、本月用量，以及能看到的档位列表（给“账号”页的档位卡片）
+      return { ...plans.info(u), plans: plans.visible(u), limitsDef: planMod.LIMITS, featuresDef: planMod.FEATURES };
+    case 'plans-get':
+      need();
+      return { plans: data.plans, cfg: data.planCfg, limitsDef: planMod.LIMITS, featuresDef: planMod.FEATURES, defaults: planMod.DEFAULT_PLANS };
+    case 'plans-set': {
+      need();
+      const list = plans.setPlans(m.plans);
+      audit(u, 'plans-set', list.map((p) => p.name).join('、'), ip);
+      planChanged();
+      return list;
+    }
+    case 'plan-cfg': {
+      need();
+      if (m.adminExempt !== undefined) data.planCfg.adminExempt = !!m.adminExempt;
+      saveData();
+      audit(u, 'plan-cfg', `管理员${data.planCfg.adminExempt ? '不受' : '也受'}档位限制`, ip);
+      planChanged();
+      return data.planCfg;
+    }
+    case 'plan-assign': {
+      need();
+      const t = data.users.find((x) => x.id === m.id);
+      if (!t) throw new Error('账号不存在');
+      const days = Math.min(Math.max(parseInt(m.days, 10) || 0, 0), 3650);
+      plans.assign(t, m.plan ? String(m.plan) : '', days, 'admin:' + u.name);
+      saveData();
+      audit(u, 'plan-assign', `${t.name} → ${m.plan ? plans.byId(String(m.plan)).name : '默认档'}${days ? '，' + days + ' 天' : ''}`, ip);
+      planChanged();
+      return publicUser(t);
+    }
+    case 'plan-usage':
+      // 管理员看所有账号本月的档位和用量
+      need();
+      return data.users.map((x) => ({ id: x.id, name: x.name, ...plans.info(x) }));
+    case 'usage-mine':
+      // 个人流量统计：最近 N 天按天的中继用量 + 本月合计和额度
+      return { daily: plans.daily(u.id, Math.min(Math.max(parseInt(m.days, 10) || 30, 1), 92)), ...plans.info(u), live: relayLive().filter((x) => x.uid === u.id) };
+    case 'usage-platform': {
+      // 平台流量统计：按天合计、本月按账号排行、正在走中继的连接
+      need();
+      const p = plans.platform(Math.min(Math.max(parseInt(m.days, 10) || 30, 1), 92));
+      const name = (uid) => (uid === '-' ? '未归属（免登录 / 对不上会话）' : (data.users.find((x) => x.id === uid) || {}).name || uid);
+      return {
+        ...p, users: p.users.map((x) => ({ ...x, name: name(x.uid), plan: (data.users.find((y) => y.id === x.uid) || {}).plan || '' })),
+        live: relayLive().map((x) => ({ ...x, name: x.uid ? name(x.uid) : '' })), turn: !!turnServer,
+      };
+    }
+    case 'redeem-list':
+      need();
+      return data.redeems.map((x) => ({ ...x, by: (data.users.find((y) => y.id === x.by) || {}).name || '', users: data.users.filter((y) => y.planBy === 'redeem:' + x.code).map((y) => y.name) }));
+    case 'redeem-add': {
+      need();
+      if (data.redeems.length >= 500) throw new Error('兑换码太多了，先删掉一些');
+      if (!plans.byId(String(m.plan || ''))) throw new Error('要选一个档位');
+      const abc = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
+      const code = 'R' + Array.from(crypto.randomBytes(11), (b) => abc[b % abc.length]).join('');
+      const max = Math.min(Math.max(parseInt(m.max, 10) || 1, 1), 1000);
+      const expDays = Math.min(Math.max(parseInt(m.expires, 10) || 0, 0), 3650);
+      const r = {
+        code, plan: String(m.plan), days: Math.min(Math.max(parseInt(m.days, 10) || 0, 0), 3650), max, used: 0,
+        note: str(m.note, 40), created: Date.now(), expires: expDays ? Date.now() + expDays * 86400e3 : 0, by: u.id,
+      };
+      data.redeems.push(r);
+      saveData();
+      audit(u, 'redeem-add', `${code}（${plans.byId(r.plan).name}，${r.days ? r.days + ' 天' : '不过期'}，可用 ${max} 次）`, ip);
+      return r;
+    }
+    case 'redeem-del': {
+      need();
+      data.redeems = data.redeems.filter((x) => x.code !== m.code);
+      saveData();
+      audit(u, 'redeem-del', String(m.code || ''), ip);
+      return null;
+    }
+    case 'redeem': {
+      // 用户自己输兑换码开通档位（演示站上“升级”的办法）。输错按来源地址记失败，和登录共用限流
+      if (locked(ip)) throw new Error('尝试次数过多，请 15 分钟后再试');
+      const code = str(m.code, 40).toUpperCase();
+      const r = data.redeems.find((x) => safeEq(x.code, code));
+      if (!r || (r.max && r.used >= r.max) || (r.expires && r.expires < Date.now()) || !plans.byId(r.plan)) {
+        noteFail(ip);
+        throw new Error('兑换码无效、已用完或已过期');
+      }
+      plans.assign(u, r.plan, r.days, 'redeem:' + r.code);
+      r.used = (r.used || 0) + 1;
+      saveData();
+      audit(u, 'redeem', `${r.code} → ${plans.byId(r.plan).name}`, ip);
+      planChanged();
+      return plans.info(u);
+    }
     case 'invite-list':
       need();
       return data.invites.map((x) => ({ ...x, by: (data.users.find((y) => y.id === x.by) || {}).name || '', users: data.users.filter((y) => y.invite === x.code).map((y) => y.name) }));
@@ -1625,6 +1885,12 @@ function api(u, m, ip) {
       const max = Math.min(Math.max(parseInt(m.max, 10) || 1, 1), 1000);
       const days = Math.min(Math.max(parseInt(m.days, 10) || 0, 0), 3650);
       const inv = { code, note: str(m.note, 40), max, used: 0, created: Date.now(), expires: days ? Date.now() + days * 86400e3 : 0, by: u.id };
+      // 可选：用这个码注册的账号直接挂上某个档位，planDays 天后到期（0 = 不过期）
+      if (m.plan) {
+        if (!plans.byId(String(m.plan))) throw new Error('没有这个档位');
+        inv.plan = String(m.plan);
+        inv.planDays = Math.min(Math.max(parseInt(m.planDays, 10) || 0, 0), 3650);
+      }
       data.invites.push(inv);
       saveData();
       audit(u, 'invite-add', `${code}（可用 ${max} 次${days ? '，' + days + ' 天有效' : ''}）`, ip);
@@ -1823,7 +2089,7 @@ wssSignal.on('connection', (ws, req) => {
         if (typeof m.cid === 'string' && /^c-[\w.-]{3,38}$/.test(m.cid)) ws.cid = m.cid;
         clients.add(ws);
         ws.peerIp = ip;
-        tx(ws, { type: 'ok', ice: iceServers(ip), relayInfo: relayInfo(), user: publicUser(authed), userdata: data.userdata[authed.id] || {} });
+        tx(ws, { type: 'ok', ice: iceServers(ip, false, 'u.' + authed.id), relayInfo: relayInfo(), user: publicUser(authed), userdata: data.userdata[authed.id] || {}, idlePause: plans.limit(authed, 'idlePauseMin') || null });
         tx(ws, { type: 'devices', list: deviceList(authed) });
       } else if (m.type === 'anon' && config.open.guest) {
         // 免登录的控制端（协议第 4.1 节）：只能找设备、和设备核对密码、转交握手。放不放行照旧由设备自己凭密码决定。
@@ -1836,7 +2102,7 @@ wssSignal.on('connection', (ws, req) => {
         ws.peerIp = ip;
         ws.user = { id: 'anon:' + ip, name: '未登录', role: 'anon' };
         // 只给打洞用的 STUN，不给中继（中继要登录）
-        tx(ws, { type: 'ok', anon: true, ice: iceServers(ip).filter((x) => !x.username) });
+        tx(ws, { type: 'ok', anon: true, ice: iceServers(ip).filter((x) => !x.username), idlePause: plans.limit(null, 'idlePauseMin') || null });
       } else if (m.type === 'host' && (config.open.host !== false || safeEq(m.key || '', data.hostKey)) && /^\d{9}$/.test(m.id || '')) {
         // 接入密钥只管“谁能把设备挂上来”，默认不要（config.open.host）。设备码和设备私钥绑定：
         // 首次注册时登记私钥的哈希，之后同一设备码必须带同一把私钥，防止冒充已有设备
@@ -1940,7 +2206,7 @@ wssSignal.on('connection', (ws, req) => {
         hosts.get(deviceId).teleCfg = JSON.stringify(teleCfg);
         // 认得组网的设备：分一个虚拟 IP（开关关着也给，界面要显示），随应答下发
         const vip = netCapable(hosts.get(deviceId)) ? netAssign(deviceId) : '';
-        tx(ws, { type: 'ok', ice: iceServers(ip, true), latest: latestVersion, tele: teleCfg, ...(vip ? { net: { ip: vip, bits: netCidr.bits } } : {}) });
+        tx(ws, { type: 'ok', ice: iceServers(ip, true, 'd.' + m.id), latest: latestVersion, tele: teleCfg, ...(vip ? { net: { ip: vip, bits: netCidr.bits } } : {}) });
         broadcastDevices();
         console.log(`[被控端上线] ${m.name} (${deviceId})`);
       } else {
@@ -1984,10 +2250,19 @@ wssSignal.on('connection', (ws, req) => {
       // 隧道能进到对方内网：只给自己账号的设备，以及自己主动加了标记的设备
       // 免登录的没有设备簿，不拦：对方设备自己的隧道开关和“来访要本机同意”照样管着
       if (role !== 'anon' && guest && tunnel && !(bookOf(ws.user)[m.device] || {}).tag) return tx(ws, { type: 'error', message: '只有自己账号的设备，或者加了分组标记的设备才能开隧道' });
+      // 档位限额：同一台设备同时连几个控制端（按设备主人里档位最高的算；隧道不算）
+      if (!tunnel) {
+        const cap = deviceCap(m.device, 'viewers');
+        if (cap !== null) {
+          let n = 0;
+          for (const s of sessions.values()) if (s.devId === m.device && !s.tunnel) n++;
+          if (n >= cap) return tx(ws, { type: 'error', code: 'plan-limit', message: `这台设备同时连接的控制端已达档位上限（${cap} 个）` });
+        }
+      }
       const sid = crypto.randomUUID();
       const o = m.opts && typeof m.opts === 'object' ? m.opts : {};
       const fromIp = ipOf(req).replace(/^::ffff:/, '');
-      sessions.set(sid, { client: ws, host: h.ws, dev: h.info.name, devId: h.info.id, user: ws.user, ip: ipOf(req), at: Date.now() });
+      sessions.set(sid, { client: ws, host: h.ws, dev: h.info.name, devId: h.info.id, user: ws.user, ip: ipOf(req), at: Date.now(), tunnel });
       // 每次会话都记（以前只有开了诊断模式才记）：谁、从哪、连哪台、对方什么版本、两端是不是同一个公网出口、用的什么参数
       tele.srv('sess.start', {
         user: ws.user.name, userIp: fromIp, dev: h.info.id, devName: h.info.name, devVer: h.info.version, devIp: h.info.pub, devVia: h.info.via, devOs: h.info.os,
