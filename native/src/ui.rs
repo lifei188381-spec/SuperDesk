@@ -88,6 +88,9 @@ fn get_state() -> Value {
         "indicator": !cfg.hide_indicator,
         "wallShare": crate::wallpaper::share_mode(&cfg),
         "muteLocal": cfg.mute_local,
+        // 远控用虚拟屏时摘掉物理屏：只有装得了虚拟屏驱动的 Windows（不含 Windows 7 兼容版）有这个功能
+        "blankOk": cfg!(all(windows, not(feature = "win7"))),
+        "blankPhysical": cfg.blank_physical,
         // 显示设置被别的程序改了（不是本机的人在系统设置里改的）：首页提示恢复 / 保留
         "displayChanged": crate::vdisplay::guard_changed().map(|(from, to)| json!({ "from": from, "to": to })),
         "lockDisconnect": cfg.lock_on_disconnect,
@@ -1001,6 +1004,7 @@ async fn set_host_option(name: String, on: bool) -> R<()> {
     let flag = match name.as_str() {
         "indicator" => "--indicator",
         "mute" => "--mute-local",
+        "blank" => "--blank-physical",
         "net" => "--net",
         _ => return Err("参数不对".into()),
     };
@@ -1016,6 +1020,7 @@ async fn set_host_option(name: String, on: bool) -> R<()> {
         match name.as_str() {
             "indicator" => cfg.hide_indicator = !on,
             "net" => cfg.net = on,
+            "blank" => cfg.blank_physical = on,
             _ => cfg.mute_local = on,
         }
         cfg.save().map_err(es)

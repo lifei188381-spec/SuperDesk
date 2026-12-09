@@ -16,6 +16,8 @@ pub mod fit;
 mod mac;
 #[cfg(all(windows, not(feature = "win7")))]
 mod win;
+#[cfg(all(windows, not(feature = "win7")))]
+mod blank;
 
 use fit::{FitReq, Target};
 
@@ -41,7 +43,8 @@ pub fn dedicated_display_for(key: &str) -> Option<String> {
     #[cfg(all(windows, not(feature = "win7")))]
     {
         if LASTS.lock().unwrap().iter().any(|p| p.0 == key) {
-            return win::vdd_secondary();
+            // 物理屏被摘掉时虚拟屏成了唯一的屏（也就是主屏）：仍然点名它，接回物理屏后会话不用重新切
+            return win::vdd_secondary().or_else(|| if blank::detached() { win::vdd_name() } else { None });
         }
         return None;
     }
@@ -302,14 +305,15 @@ mod backend {
             Err(e) => log::warn!("虚拟屏缩放没能改回 {p}%：{e}"),
         }
     }
+    /// 物理屏被我们摘掉（远控时只留虚拟屏，见 blank）也算接着：它只是暂时不在桌面上
     pub fn has_physical() -> bool {
-        win::has_physical()
+        win::has_physical() || blank::detached()
     }
     /// 显示器睡眠时（尤其 DP 接口）系统会把它当成拔掉了，看起来像没接显示器，会话一来就给开了虚拟屏、当成唯一的屏
     /// （实测：嗨皮杨-PC 接着显示器，人不在时连上去只剩一块虚拟屏）。所以先当它睡着了：
     /// 模拟一下鼠标（挪 1 像素再挪回来，等同碰了一下鼠标）把显示器唤醒，最多等 3 秒再下结论
     pub fn has_physical_wake() -> bool {
-        if win::has_physical() {
+        if has_physical() {
             return true;
         }
         win::wake_display();
@@ -463,6 +467,11 @@ mod backend {
     }
     pub fn virt_off_for(_key: &str) {}
     pub fn virt_off() {
+        // 先接回物理屏再拆虚拟屏，不然桌面上一块屏都没有
+        if !blank::release("收虚拟屏") {
+            log::warn!("物理屏没接回来，虚拟屏先留着不拆（它是桌面上唯一的屏）");
+            return;
+        }
         scale_restore();
         win::restore_primary();
         if let Err(e) = win::set_enabled(false) {
@@ -706,8 +715,30 @@ fn same_modes(a: &[mac::ModeSnap], b: &[mac::ModeSnap]) -> bool {
     a.len() == b.len() && a.iter().all(|x| b.iter().any(|y| y.display == x.display && y.id == x.id))
 }
 
+/// 远控注入了一次键鼠：本机“有没有人在动键鼠”的判断要把它排除掉（见 blank）
+pub fn note_remote_input() {
+    #[cfg(all(windows, not(feature = "win7")))]
+    blank::note_remote_input();
+}
+
+/// 远控用虚拟屏时摘掉物理屏（Windows）：监视线程要的会话情况
+#[cfg(all(windows, not(feature = "win7")))]
+fn blank_view_of(st: &State) -> blank::View {
+    let on_virt = !LASTS.lock().unwrap().is_empty() && WIN_EXT.lock().unwrap().is_none();
+    blank::View { sessions: st.sessions, on_virt }
+}
+
 /// 被控端启动时调一次：每 10 秒核对一次
 pub fn spawn_guard_watch() {
+    // 远控用虚拟屏时摘掉物理屏；启动时先接回上次异常退出没接回的物理屏（要在下面收孤儿虚拟屏之前）
+    #[cfg(all(windows, not(feature = "win7")))]
+    blank::spawn_watch(
+        || blank_view_of(&STATE.lock().unwrap()),
+        |f| {
+            let st = STATE.lock().unwrap();
+            f(&blank_view_of(&st));
+        },
+    );
     // Windows：上次被控端异常退出（实测 NVIDIA 编码器在会话结束时崩溃），它开的虚拟屏留在系统里没人收：
     // 本机一直多一块看不见的屏，鼠标、窗口会跑进去，远控标签里也多出一块屏。启动 20 秒后还没有会话、
     // 又接着物理屏（拆了不会没屏可看）时收掉。手动开的虚拟屏本来就不跨进程记，重启后同样收掉

@@ -73,6 +73,10 @@ pub struct Config {
     /// 远控期间让这台电脑静音（声音照样传给控制端），断开后恢复
     #[serde(default)]
     pub mute_local: bool,
+    /// 远控用虚拟屏时摘掉本机的物理屏（Windows，默认关）：远端只看到、只操作虚拟屏，本机屏幕熄掉不露画面；
+    /// 本机有人动键鼠、会话结束时接回（见 vdisplay::blank）。被控端随用随读，不用重启
+    #[serde(default)]
+    pub blank_physical: bool,
     /// 隐私屏显示什么：text 提示文字（默认）/ black 纯黑 / theme:主题名 / image 自定义图片。由被控端决定，
     /// 只有同账号的控制端能远程改
     #[serde(default)]
@@ -321,6 +325,9 @@ pub fn load_at(p: &std::path::Path) -> Result<Config> {
     }
     if let Some(v) = arg("--mute-local").filter(|v| matches!(v.as_str(), "on" | "off")) {
         cfg.mute_local = v == "on";
+    }
+    if let Some(v) = arg("--blank-physical").filter(|v| matches!(v.as_str(), "on" | "off")) {
+        cfg.blank_physical = v == "on";
     }
     if let Some(v) = arg("--lock-connect").filter(|v| matches!(v.as_str(), "on" | "off")) {
         cfg.lock_on_connect = v == "on";
