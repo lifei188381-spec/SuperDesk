@@ -1645,7 +1645,7 @@ fn display_info(sel: &crate::displays::Selection, sid_key: &str, error: Option<S
     let mut d = crate::displays::info_json(sel);
     // 标出哪块是这个会话的虚拟屏（协议字段沿用 dedi）
     // 按会话找不到时（被控端重启过、不是这个会话开的）也按“现在开着的虚拟屏”标，免得它显示成普通显示器、旁边再多一个“虚拟屏 ×”
-    let dedi = crate::vdisplay::dedicated_display_for(sid_key).or_else(crate::vdisplay::active_virtual_display);
+    let dedi = crate::vdisplay::dedicated_display_for(sid_key).or_else(crate::vdisplay::virtual_display_name);
     if let (Some(dedi), Some(list)) = (dedi, d["displays"].as_array_mut()) {
         for x in list.iter_mut() {
             if x["id"].as_str() == Some(dedi.as_str()) || x["id"].as_u64().map(|n| n.to_string()) == Some(dedi.clone()) {

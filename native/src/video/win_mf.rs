@@ -1413,7 +1413,11 @@ impl DdaSub {
             let guard = self.hub.frame.lock().unwrap();
             let last = self.last_seq;
             let (guard, _) = self.hub.cv.wait_timeout_while(guard, timeout, |f| f.as_ref().is_none_or(|f| f.seq <= last || f.bgra.is_none())).unwrap();
-            let f = guard.as_ref().filter(|f| f.seq > last)?;
+            let Some(f) = guard.as_ref().filter(|f| f.seq > last) else {
+                // 没等到新画面：等的这段不算编码耗时（见 win_nv 里同一处）
+                crate::video::note_wait(t0.elapsed());
+                return None;
+            };
             let bgra = f.bgra.clone()?;
             self.last_seq = f.seq;
             (bgra, f.w, f.h)
@@ -1488,6 +1492,8 @@ struct MfEncoder {
     readback: String,
     /// 编的是 H.264 还是 H.265
     format: Codec,
+    /// 输出是 AV1（只有编码器自测用）
+    av1: bool,
     /// 创建这个编码器的激活对象：用完要 ShutdownObject，显卡驱动里的编码会话才会真正释放
     /// （以前不释放，重建几次之后 Intel 核显的编码器就不再响应，画面卡住）
     act: Option<IMFActivate>,
@@ -1629,8 +1635,101 @@ pub fn probe_encoders() -> Vec<String> {
                 }
             }
         }
+        // 有 AV1 硬件编码器的：真的编几十帧，把码流长什么样报上来（做 AV1 要照着它来打包，不能靠猜）
+        if out.iter().any(|l| l.starts_with("AV1：") && l.contains("，输入 ")) {
+            out.push(av1_trial());
+        }
     }
     out
+}
+
+/// 一帧 AV1 码流里依次有哪些单元、各多长
+fn obu_list(d: &[u8]) -> String {
+    let mut v: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < d.len() && v.len() < 10 {
+        let b = d[i];
+        if b & 0x80 != 0 {
+            v.push(format!("不是单元头 {b:02x}"));
+            break;
+        }
+        let name = match (b >> 3) & 15 {
+            1 => "序列头",
+            2 => "时间分隔",
+            3 => "帧头",
+            4 => "瓦片组",
+            5 => "元数据",
+            6 => "帧",
+            7 => "重复帧头",
+            15 => "填充",
+            _ => "未知",
+        };
+        i += 1 + usize::from(b & 4 != 0);
+        if b & 2 == 0 {
+            v.push(format!("{name}(不带长度)"));
+            break;
+        }
+        let (mut len, mut shift) = (0usize, 0);
+        while i < d.len() && shift < 35 {
+            let x = d[i];
+            i += 1;
+            len |= ((x & 0x7f) as usize) << shift;
+            shift += 7;
+            if x & 0x80 == 0 {
+                break;
+            }
+        }
+        v.push(format!("{name}{len}"));
+        i += len;
+    }
+    let head: String = d.iter().take(12).map(|b| format!("{b:02x}")).collect();
+    format!("{}（开头 {head}）", v.join("+"))
+}
+
+/// AV1 实编自测：1080p60、8M，30 帧会动的画面，第 21 帧要一次关键帧
+fn av1_trial() -> String {
+    let (w, h, n) = (1920usize, 1080usize, 30usize);
+    let mut enc = match MfEncoder::new_with(w as u32, h as u32, 60, 8000, Codec::H264, true) {
+        Ok(e) => e,
+        Err(e) => return format!("AV1 实编：建不起来（{e:#}）"),
+    };
+    let mut frame = vec![0x80u8; w * h * 3 / 2];
+    let mut outs: Vec<Encoded> = Vec::new();
+    let (mut err, mut asked_at) = (String::new(), 0);
+    let t0 = Instant::now();
+    for i in 0..n {
+        // 一条竖带每帧往右挪
+        let x = (i * 32) % (w - 64);
+        for row in frame[..w * h].chunks_mut(w) {
+            row.fill(0x60);
+            row[x..x + 64].fill(0xd0);
+        }
+        if i == 20 {
+            asked_at = outs.len();
+        }
+        match enc.encode(&frame, i == 20) {
+            Ok(v) => outs.extend(v),
+            Err(e) => {
+                err = format!("，第 {} 帧出错：{e:#}", i + 1);
+                break;
+            }
+        }
+    }
+    let ms = t0.elapsed().as_secs_f64() * 1000.0 / n as f64;
+    let name = enc.name.clone();
+    enc.close();
+    let keys: Vec<String> = outs.iter().enumerate().filter(|(_, e)| e.key).map(|(i, _)| (i + 1).to_string()).collect();
+    let forced = outs.iter().enumerate().any(|(i, e)| e.key && i >= asked_at.max(1));
+    let first = outs.first().map(|e| obu_list(&e.data)).unwrap_or_default();
+    let later = outs.iter().skip(1).find(|e| !e.key).map(|e| obu_list(&e.data)).unwrap_or_default();
+    let total: usize = outs.iter().map(|e| e.data.len()).sum();
+    format!(
+        "AV1 实编：{name}，喂 {n} 帧出 {} 帧共 {} 字节，每帧 {ms:.1} 毫秒，关键帧在第 {} 帧，要关键帧{}{err}｜首帧 {first}｜后续帧 {later}",
+        outs.len(),
+        total,
+        if keys.is_empty() { "无".to_string() } else { keys.join("、") },
+        if forced { "生效" } else { "没生效" },
+    )
 }
 
 /// 硬件编码器清单（起一个子进程去问，原因见 probe_encoders；只问一次）。还没问完时返回空
@@ -1688,8 +1787,13 @@ fn set_codec_bool(codec: &ICodecAPI, api: &windows::core::GUID, v: bool) {
 
 impl MfEncoder {
     fn new(width: u32, height: u32, fps: u32, kbps: u32, format: Codec) -> Result<Self> {
+        Self::new_with(width, height, fps, kbps, format, false)
+    }
+
+    /// av1：输出改成 AV1（这时 format 不起作用）。现在只有编码器自测（probe_encoders）用，会话还不走这条路
+    fn new_with(width: u32, height: u32, fps: u32, kbps: u32, format: Codec, av1: bool) -> Result<Self> {
         let input = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: MFVideoFormat_NV12 };
-        let subtype = if format == Codec::H265 { MFVideoFormat_HEVC } else { MFVideoFormat_H264 };
+        let subtype = if av1 { FORMAT_AV1 } else if format == Codec::H265 { MFVideoFormat_HEVC } else { MFVideoFormat_H264 };
         let output = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: subtype };
         let candidates = [
             (MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER, true),
@@ -1698,7 +1802,7 @@ impl MfEncoder {
         let mut errors = Vec::new();
         for (flags, hardware) in candidates {
             // H.265 只用显卡的硬件编码器：系统的软件 HEVC 编码器（要另装扩展）太慢，不适合实时远控
-            if format == Codec::H265 && !hardware {
+            if (format == Codec::H265 || av1) && !hardware {
                 continue;
             }
             let mut list: *mut Option<IMFActivate> = std::ptr::null_mut();
@@ -1723,7 +1827,7 @@ impl MfEncoder {
                 };
                 match unsafe { act.ActivateObject::<IMFTransform>() }
                     .map_err(anyhow::Error::from)
-                    .and_then(|mft| Self::configure(mft, width, height, fps, kbps, hardware, format))
+                    .and_then(|mft| Self::configure(mft, width, height, fps, kbps, hardware, format, av1))
                 {
                     Ok(mut enc) => {
                         log::info!("Media Foundation 编码器：{name}（{}）{}", if hardware { "硬件" } else { "软件" }, enc.readback);
@@ -1738,11 +1842,11 @@ impl MfEncoder {
                 }
             }
         }
-        bail!("没有可用的 {} 编码器：{}", if format == Codec::H265 { "H.265" } else { "H.264" }, errors.join("；"))
+        bail!("没有可用的 {} 编码器：{}", if av1 { "AV1" } else if format == Codec::H265 { "H.265" } else { "H.264" }, errors.join("；"))
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn configure(mft: IMFTransform, width: u32, height: u32, fps: u32, kbps: u32, hardware: bool, format: Codec) -> Result<Self> {
+    fn configure(mft: IMFTransform, width: u32, height: u32, fps: u32, kbps: u32, hardware: bool, format: Codec, av1: bool) -> Result<Self> {
         unsafe {
             if hardware {
                 // 异步硬件编码器默认是锁定的，必须先解锁才能用
@@ -1761,7 +1865,7 @@ impl MfEncoder {
 
             let out = MFCreateMediaType()?;
             out.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
-            out.SetGUID(&MF_MT_SUBTYPE, if format == Codec::H265 { &MFVideoFormat_HEVC } else { &MFVideoFormat_H264 })?;
+            out.SetGUID(&MF_MT_SUBTYPE, if av1 { &FORMAT_AV1 } else if format == Codec::H265 { &MFVideoFormat_HEVC } else { &MFVideoFormat_H264 })?;
             out.SetUINT32(&MF_MT_AVG_BITRATE, kbps.saturating_mul(1000))?;
             out.SetUINT64(&MF_MT_FRAME_SIZE, size)?;
             out.SetUINT64(&MF_MT_FRAME_RATE, rate)?;
@@ -1769,7 +1873,9 @@ impl MfEncoder {
             // Baseline：和浏览器协商的 42e01f 对得上（无 B 帧，浏览器都能硬解）
             // H.265 用 Main（8 位 4:2:0），浏览器协商的是 profile-id=1
             let profile = if format == Codec::H265 { eAVEncH265VProfile_Main_420_8.0 } else { eAVEncH264VProfile_Base.0 };
-            out.SetUINT32(&MF_MT_MPEG2_PROFILE, profile as u32)?;
+            if !av1 {
+                out.SetUINT32(&MF_MT_MPEG2_PROFILE, profile as u32)?;
+            }
             mft.SetOutputType(0, &out, 0).context("设置输出格式失败")?;
 
             let inp = MFCreateMediaType()?;
@@ -1812,6 +1918,7 @@ impl MfEncoder {
                 name: String::new(),
                 readback,
                 format,
+                av1,
                 act: None,
                 closed: false,
                 need_input: 0,
@@ -1895,7 +2002,7 @@ impl MfEncoder {
                 let mut data = std::slice::from_raw_parts(p, len as usize).to_vec();
                 buf.Unlock()?;
                 let key = sample.GetUINT32(&MFSampleExtension_CleanPoint).unwrap_or(0) == 1;
-                if key && !has_param_sets(&data, self.format) {
+                if key && !self.av1 && !has_param_sets(&data, self.format) {
                     if self.seq_header.is_empty() {
                         self.refresh_seq_header();
                     }

@@ -253,7 +253,16 @@ pub fn set_fps(fps: u32) {
     let mut cur = DEVMODEW { dmSize: std::mem::size_of::<DEVMODEW>() as u16, ..Default::default() };
     if unsafe { EnumDisplaySettingsW(PCWSTR(n.as_ptr()), ENUM_CURRENT_SETTINGS, &mut cur) }.as_bool() {
         match vdd_set_mode(cur.dmPelsWidth, cur.dmPelsHeight) {
-            Ok(()) => log::info!("虚拟屏刷新率切到 {hz}Hz（要 {fps} 帧）"),
+            Ok(()) => {
+                // 照实记：配置里没有这一档时设上的还是 60Hz
+                let mut now = DEVMODEW { dmSize: std::mem::size_of::<DEVMODEW>() as u16, ..Default::default() };
+                let got = if unsafe { EnumDisplaySettingsW(PCWSTR(n.as_ptr()), ENUM_CURRENT_SETTINGS, &mut now) }.as_bool() { now.dmDisplayFrequency } else { 0 };
+                if got == hz {
+                    log::info!("虚拟屏刷新率切到 {hz}Hz（要 {fps} 帧）");
+                } else {
+                    log::warn!("虚拟屏刷新率想切到 {hz}Hz（要 {fps} 帧），实际是 {got}Hz（{}）", mode_diag());
+                }
+            }
             Err(e) => log::warn!("虚拟屏刷新率没切到 {hz}Hz：{e}"),
         }
     }
@@ -615,6 +624,11 @@ pub fn make_primary() -> Result<(), String> {
         ORIG_PRIMARY.lock().unwrap().get_or_insert(p.name.clone());
     }
     set_primary(&vdd)
+}
+
+/// 虚拟屏接着时它的设备名（是不是主屏都算）
+pub fn vdd_name() -> Option<String> {
+    vdd_display()
 }
 
 /// 虚拟屏接着、但不是主屏时它的设备名（会话要点名切过去）；是主屏或没接上返回 None

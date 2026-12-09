@@ -213,6 +213,9 @@ impl GpuSub {
             let last = self.last_seq;
             let (guard, _) = self.hub.cv.wait_timeout_while(guard, timeout, |f| f.as_ref().is_none_or(|f| f.seq <= last)).unwrap();
             let Some(f) = guard.as_ref().filter(|f| f.seq > last) else {
+                // 没等到新画面也是“等”：不记的话，画面静止时每 33 毫秒空等一次全算进了编码耗时，
+                // 控制端显示“编码耗时 32 毫秒”并据此报“编码跟不上”（实际编码 3.8 毫秒）
+                crate::video::note_wait(t0.elapsed());
                 return Got::Timeout;
             };
             self.last_seq = f.seq;

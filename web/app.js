@@ -2338,31 +2338,33 @@ const remote = (() => {
   }
 
   // ---------- 画质 + 模式一体化面板 ----------
-  // 最上面 办公 / 游戏 / 自定义：办公、游戏各是一组默认值，点一下整组切换；手动改了任何一档就跳到“自定义”。
+  // 最上面 办公 / 游戏：模式定的是按键鼠标怎么发（#r-mode 跟着它走）和帧率受不受本机刷新率限制，外加一组默认档位。
+  // 档位在哪个模式下都能改，改了不换模式，各模式各记各的（以前改一档就跳到第三个模式“自定义”：想要“游戏的操作 + 4K”
+  // 就被踢出游戏预设，帧率上限、虚拟屏这些按“是不是游戏模式”判断的规则在自定义下说不清）。
   // 码率 / 帧率 / 分辨率在界面上是档位条，背后还是原来的三个下拉框（藏着）：档位条改下拉框的值并派发 change，
-  // 下拉框变了档位条跟着变。#r-mode 只有 office / game：预设下跟着模式走，自定义下由“按键鼠标”一行决定。
-  // 记在本机 sd_profile：{ p: 'office' | 'game' | 'custom', custom: { q, fps, res, c444, keys } }
+  // 下拉框变了档位条跟着变。
+  // 记在本机 sd_profile：{ p: 'office' | 'game', set: { office: {…}, game: {…} } }，set 里只有那个模式下改过的档（q / fps / res / c444）；
+  // 没改过的跟默认走（游戏的默认帧率会随对方屏幕变）。老格式 { p: 'custom', custom: {…} } 在下面迁过来
   const TIERS = ['r-quality', 'r-fps', 'r-res'];
   const PROF_OFF = PREVIEW || EXTEND;   // 页内预览、无线副屏不走这一套
   const prof = (() => { try { const v = JSON.parse(localStorage.getItem('sd_profile') || '{}'); return v && typeof v === 'object' ? v : {}; } catch { return {}; } })();
   const profCur = () => ({ q: $('#r-quality').value, fps: $('#r-fps').value, res: $('#r-res').value, c444: c444On(), keys: $('#r-mode').value === 'game' ? 'game' : 'office' });
-  // 以前存过码率 / 帧率 / 分辨率的老用户：原样当作“自定义”，不替人改成预设；新用户默认办公
-  if (!['office', 'game', 'custom'].includes(prof.p)) prof.p = TIERS.some((id) => prefs[id]) ? 'custom' : 'office';
-  if (!prof.custom || typeof prof.custom !== 'object') prof.custom = profCur();
-  const profSave = () => { try { localStorage.setItem('sd_profile', JSON.stringify({ p: prof.p, custom: prof.custom })); } catch {} };
+  if (!prof.set || typeof prof.set !== 'object') prof.set = {};
+  const profSave = () => { try { localStorage.setItem('sd_profile', JSON.stringify({ p: prof.p, set: prof.set })); } catch {} };
   let profBusy = false, profAsked = false;
   // 对方屏幕的刷新率：这次连接报的优先，没报过用上次记下的（游戏预设一连上就能用对帧率，不用先 60 再跳）
   const hostHz = () => {
-    // 现在看的是虚拟屏、而且它能换刷新率：它报上来的只是当前这一档（要 60 帧时就是 60Hz），能到多少由我们定。
-    // 按本机屏幕的刷新率来（至少给到 120，游戏模式下多出来的帧能降一点延迟），不超过虚拟屏的最高档
-    if (vdInfo.cur && vdInfo.hz > 60) return Math.min(vdInfo.hz, Math.max(localHz, 120));
+    // 现在看的是虚拟屏、而且它能换刷新率：它报上来的只是当前这一档（要 60 帧时就是 60Hz），能到多少由我们定，
+    // 所以能选到它的最高档（游戏预设默认选多少另算，见 gameFps）
+    if (vdInfo.cur && vdInfo.hz > 60) return vdInfo.hz;
     const hz = +(hostInfo && hostInfo.hz) || +(hstat && hstat.hz) || 0;
     if (hz || !lastDev) return hz;
     try { return +localStorage.getItem('sd_hz_' + lastDev.id) || 0; } catch { return 0; }
   };
   const fpsOpts = () => [...$('#r-fps').options].map((o) => +o.value).sort((a, b) => a - b);
   // 本机屏幕给帧率定的上限：游戏模式不限，其它模式是本机刷新率（不知道时不限）
-  const localCap = () => (PROF_OFF || prof.p === 'game' ? 0 : localHz);
+  // “游戏模式”指游戏预设，或者自定义里按键选了“全部发给远端”（在游戏预设上手动改帧率会跳到自定义，不能因此又被限住）
+  const localCap = () => (PROF_OFF || prof.p === 'game' || $('#r-mode').value === 'game' ? 0 : localHz);
   // 实际向对方要的帧率：选的那一档，超过本机刷新率时退到够得着的最高一档
   const effFps = () => {
     const v = +$('#r-fps').value, cap = localCap();
@@ -2371,9 +2373,31 @@ const remote = (() => {
     return ok.length ? ok[ok.length - 1] : v;
   };
   // 游戏预设的帧率：对方屏幕刷新率能到的最高一档（不知道刷新率时按 60）
-  const gameFps = () => { const hz = hostHz() || 60; const ok = fpsOpts().filter((v) => v <= hz); return ok.length ? ok[ok.length - 1] : fpsOpts()[0]; };
-  const profWant = () => (prof.p === 'office' ? { q: '0', fps: '60', res: '0', c444: true, keys: 'office' }
-    : prof.p === 'game' ? { q: '0', fps: String(gameFps()), res: '1440', c444: false, keys: 'game' } : prof.custom);
+  // 虚拟屏的刷新率由我们定，默认不直接顶到最高档（240 帧的码率和解码负担是 60 帧的四倍）：按本机屏幕的刷新率，至少 120；
+  // 想更高的自己点
+  const gameFps = () => {
+    let hz = hostHz() || 60;
+    if (vdInfo.cur && vdInfo.hz > 60) hz = Math.min(hz, Math.max(localHz, 120));
+    const ok = fpsOpts().filter((v) => v <= hz);
+    return ok.length ? ok[ok.length - 1] : fpsOpts()[0];
+  };
+  const PROF_KEYS = ['q', 'fps', 'res', 'c444'];
+  const profDef = (p) => (p === 'game' ? { q: '0', fps: String(gameFps()), res: '1440', c444: false } : { q: '0', fps: '60', res: '0', c444: true });
+  // cur 里和这个模式的默认不一样的那几档
+  const profDiff = (p, cur) => {
+    const d = profDef(p), o = {};
+    for (const k of PROF_KEYS) if (cur[k] != null && String(cur[k]) !== String(d[k])) o[k] = cur[k];
+    return o;
+  };
+  // 老格式：自定义的按它当时的按键方式归到办公或游戏，档位原样留着；更早只存过档位的老用户归到办公、档位也留着；新用户默认办公
+  if (prof.p !== 'office' && prof.p !== 'game') {
+    const old = prof.p === 'custom' && prof.custom && typeof prof.custom === 'object' ? prof.custom : TIERS.some((id) => prefs[id]) ? profCur() : null;
+    prof.p = old && old.keys === 'game' ? 'game' : 'office';
+    if (old) prof.set[prof.p] = profDiff(prof.p, old);
+    profSave();
+  }
+  const profSet = () => { const o = prof.set[prof.p]; return o && typeof o === 'object' ? o : {}; };
+  const profWant = () => ({ ...profDef(prof.p), ...profSet(), keys: prof.p });
   // 连接时用哪个模式。m：发起方（控制台 / 客户端）给的；它明确要游戏模式的，头一次连接切到游戏预设（不改记住的选择）
   function profMode(m) {
     if (PROF_OFF) return m;
@@ -2412,22 +2436,72 @@ const remote = (() => {
     profUI();
     setSummary();
   }
-  // 人手动改了某一档：记成自定义的值；原来在预设上的跳到“自定义”
+  // 人手动改了某一档：记在当前模式名下（和默认一样的不记，那一档继续跟默认走），模式不变
   function profEdited() {
     if (PROF_OFF || profBusy) return;
-    prof.custom = profCur();
-    if (prof.p !== 'custom') { prof.p = 'custom'; tele('log', 'ui.mode', { p: 'custom', via: 'edit' }); }
+    // 按键方式被别处改了：它就是模式本身，当作切模式
+    const km = $('#r-mode').value === 'game' ? 'game' : 'office';
+    if (km !== prof.p) {
+      prof.p = km;
+      profSave();
+      tele('log', 'ui.mode', { p: prof.p, via: 'keys' });
+      profApply(false);
+      return;
+    }
+    prof.set[prof.p] = profDiff(prof.p, profCur());
     profSave();
     profUI();
     setSummary();
   }
+  const MODE_ICON = {
+    office: '<svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="12.5" rx="2" stroke="#6ab0ff"/><path d="M9 20.5h6M12 16.5v4" stroke="#6ab0ff"/><path d="M7 8.5h7M7 12h4.5" stroke="#bfe0ff"/></svg>',
+    game: '<svg viewBox="0 0 24 24"><path d="M7.5 7h9a5 5 0 0 1 4.9 4.1l.9 4.6a2.4 2.4 0 0 1-4.2 2L16.4 16H7.6l-1.7 1.7a2.4 2.4 0 0 1-4.2-2l.9-4.6A5 5 0 0 1 7.5 7z" stroke="#f0b95a"/><path d="M8 10v3M6.5 11.5h3" stroke="#ffe1a3"/><circle cx="15" cy="12.6" r="1.1" fill="#6ee7a8" stroke="none"/><circle cx="17.6" cy="10.4" r="1.1" fill="#ff7a7a" stroke="none"/></svg>',
+  };
+  // 某个模式的说明：有哪些限制、默认档位是什么、这个模式下改过哪些（说明卡和工具栏按钮的悬停提示都用它）
+  function modeTip(p) {
+    const d = profDef(p), o = prof.set[p] && typeof prof.set[p] === 'object' ? prof.set[p] : {};
+    const opt = (id, v) => { const x = [...$(id).options].find((e) => e.value === String(v)); return x ? x.textContent : String(v); };
+    const rows = p === 'game' ? [
+      ['按键', '全部发给远端（含系统快捷键），鼠标可锁定'],
+      ['帧率', `默认 ${d.fps} 帧：对方屏幕能到的最高档，看虚拟屏时按本机刷新率、至少 120。不受本机刷新率限制，可以选得更高`],
+      ['分辨率', `默认${opt('#r-res', d.res)}`],
+      ['色彩', '默认标准色彩'],
+      ['码率', '默认自动；超过 60 帧时上限跟着提高'],
+    ] : [
+      ['按键', '系统快捷键留给本机，鼠标不锁定'],
+      ['帧率', `默认 60 帧；最高到本机屏幕的刷新率${localHz ? `（${localHz}Hz）` : ''}，再高的档选不了`],
+      ['分辨率', `默认${opt('#r-res', d.res)}`],
+      ['色彩', '默认真彩 4:4:4；对方出不了时用标准色彩'],
+      ['码率', '默认自动'],
+    ];
+    const chg = [];
+    if ('q' in o) chg.push('码率 ' + opt('#r-quality', o.q));
+    if ('fps' in o) chg.push('帧率 ' + opt('#r-fps', o.fps));
+    if ('res' in o) chg.push('分辨率 ' + opt('#r-res', o.res));
+    if ('c444' in o) chg.push(o.c444 ? '真彩开' : '真彩关');
+    return { title: p === 'game' ? '游戏模式 · 流畅优先' : '办公模式 · 清晰优先', rows, chg };
+  }
+  function tipShow(p, at) {
+    const el = $('#r-prof-tip');
+    if (!el) return;
+    const t = modeTip(p), mk = (tag, txt) => { const e = document.createElement(tag); e.textContent = txt; return e; };
+    const dl = document.createElement('dl');
+    for (const [k, v] of t.rows) dl.append(mk('dt', k), mk('dd', v));
+    el.replaceChildren(mk('b', t.title), dl);
+    if (t.chg.length) { const c = mk('div', '你改过：' + t.chg.join('、')); c.className = 'chg'; el.append(c); }
+    el.dataset.p = p;
+    el.style.top = (at.offsetTop + at.offsetHeight + 6) + 'px';
+    el.hidden = false;
+  }
   function profUI() {
     document.querySelectorAll('#r-prof input').forEach((r) => { r.checked = r.value === prof.p; });
     const note = $('#r-prof-note');
-    if (note) note.textContent = prof.p === 'office' ? '清晰优先：文字、细线不发虚；本机快捷键保留'
-      : prof.p === 'game' ? '流畅优先：帧率拉到对方屏幕的上限；按键全部发给远端，鼠标可锁定' : '每一档自己选，本机记住';
+    if (note) note.textContent = prof.p === 'game' ? '流畅优先：按键全部发给远端，鼠标可锁定；帧率不受本机刷新率限制'
+      : '清晰优先：文字、细线不发虚；系统快捷键留给本机';
     const km = $('#r-km-sec');
-    if (km) km.hidden = prof.p !== 'custom';
+    if (km) km.hidden = true;
+    const rs = $('#r-prof-reset');
+    if (rs) rs.hidden = !Object.keys(profSet()).length;
     $('#r-set-pop').dataset.p = prof.p;
     tierLimit();
   }
@@ -2492,7 +2566,7 @@ const remote = (() => {
   function vdHint(after, hz) {
     let el = $('#r-vd-hint');
     const top = Math.min(localHz, vdInfo.hz || 0);
-    const show = prof.p === 'game' && !!sid && localHz && hz && vdInfo.ok && !vdInfo.cur && top > hz;
+    const show = !localCap() && !PROF_OFF && !!sid && localHz && hz && vdInfo.ok && !vdInfo.cur && top > hz;
     if (!show) { if (el) el.hidden = true; return; }
     if (!el) {
       el = document.createElement('small');
@@ -2518,7 +2592,7 @@ const remote = (() => {
     const hz = +(hostInfo && hostInfo.hz) || 0;
     if (hz && lastDev && !vdInfo.cur) { try { localStorage.setItem('sd_hz_' + lastDev.id, String(hz)); } catch {} }
     tierLimit();
-    if (!PROF_OFF && prof.p === 'game' && $('#r-fps').value !== String(gameFps())) profApply(false);
+    if (!PROF_OFF && prof.p === 'game' && $('#r-fps').value !== String(profWant().fps)) profApply(false);
   }
   // 帧率被什么限住了。靠估计：实际帧数明显低于上限、而“编码每帧耗时 × 实际帧数”已经占满一秒，就是编码跟不上，
   // 优先于屏幕刷新率 / 码率的解释。k：enc 编码 / hz 屏幕 / old 老版本 / cap 码率低时被控端主动降的 / '' 没被限
@@ -2556,18 +2630,28 @@ const remote = (() => {
     el.replaceChildren(a);
     if (lim.k === 'enc' || lim.k === 'cap') { const b = document.createElement('span'); b.className = 'warn'; b.textContent = lim.text; el.append(b); }
     el.hidden = false;
-    // 游戏预设的按钮上带着帧数：刷新率变了要跟着改
+    // 游戏模式的按钮上带着帧数：刷新率变了要跟着改
     if (prof.p === 'game') setSummary();
   }
-  // 标题栏上“画质”按钮：办公显示“办公 · 清晰优先”；游戏显示“游戏 · 流畅优先 · N 帧”并描金边（按键会全部发给远端）；
-  // 自定义才显示码率 · 帧率 · 分辨率三个具体值。自定义下三项都拉到最高档时那一段换成暗金色并带流光（q-max）
+  // 标题栏上“画质”按钮：模式用彩色图标表示（办公是蓝色显示器、描蓝边；游戏是金色手柄、描金边，一眼看出按键会全部发给远端），
+  // 图标后面只跟这个模式下改过的档，游戏模式另外总带着帧数；悬停提示是这个模式的完整说明。
+  // 三项都拉到最高档时那一段换成暗金色并带流光（q-max）。页内预览、无线副屏没有模式，照旧显示三个具体值
   const setSummary = () => {
     const txt = (id) => { const e = $(id); return e.options[e.selectedIndex] ? e.options[e.selectedIndex].textContent : ''; };
     const btn = $('#r-set');
-    const p = PROF_OFF ? 'custom' : prof.p;
-    const max = p === 'custom' && Q_KEYS.every(atTop);
+    const p = PROF_OFF ? '' : prof.p;
+    const max = Q_KEYS.every(atTop);
     const sum = $('#r-set-sum');
-    const q = p === 'office' ? '办公 · 清晰优先' : p === 'game' ? `游戏 · 流畅优先 · ${effFps()} 帧` : Q_KEYS.map(txt).filter(Boolean).join(' · ') || '画质';
+    const o = p ? profSet() : {};
+    const q = !p ? Q_KEYS.map(txt).filter(Boolean).join(' · ') || '画质'
+      : [('q' in o) && txt('#r-quality'), (p === 'game' || 'fps' in o) && `${effFps()} 帧`, ('res' in o) && txt('#r-res')].filter(Boolean).join(' · ');
+    const ico = $('#r-set-ico');
+    if (ico && ico.dataset.p !== p) { ico.dataset.p = p; ico.innerHTML = MODE_ICON[p] || ''; }
+    if (p) {
+      const t = modeTip(p);
+      btn.title = [t.title, ...t.rows.map(([k, v]) => `${k}：${v}`), ...(t.chg.length ? ['你改过：' + t.chg.join('、')] : [])].join('\n');
+      btn.setAttribute('aria-label', (p === 'game' ? '游戏模式' : '办公模式') + (q ? '，' + q : ''));
+    }
     if (sum.textContent !== q || !!sum.querySelector('.q-gem') !== max) {
       sum.textContent = '';
       if (max) { const s = document.createElement('span'); s.className = 'q-gem'; s.textContent = q; sum.append(s); }
@@ -2576,6 +2660,7 @@ const remote = (() => {
     syncModeSeg();
     tierSync();
     btn.classList.toggle('game', p === 'game');
+    btn.classList.toggle('office', p === 'office');
     btn.classList.toggle('q-max', max);
     Q_KEYS.forEach((id) => $(id).classList.toggle('q-max', max));
     if (max && qMax === false) {
@@ -2598,6 +2683,18 @@ const remote = (() => {
         pushCfg();   // 帧率那一档没变，但“超过本机刷新率”的上限随模式变
       };
     });
+    // 鼠标停在模式上：弹出这个模式的说明卡（触屏没有悬停，工具栏按钮的提示和下面那行说明照样在）
+    document.querySelectorAll('#r-prof label').forEach((l) => {
+      l.addEventListener('pointerenter', (e) => { if (e.pointerType === 'mouse') tipShow(l.querySelector('input').value, $('#r-prof')); });
+      l.addEventListener('pointerleave', () => { $('#r-prof-tip').hidden = true; });
+    });
+    $('#r-prof-reset').onclick = () => {
+      prof.set[prof.p] = {};
+      profSave();
+      tele('log', 'ui.mode', { p: prof.p, via: 'reset' });
+      profApply(false);
+      pushCfg();
+    };
     $('#r-mode').addEventListener('change', profEdited);
     profApply(true);
     window.addEventListener('sd-local-hz', () => { tierLimit(); pushCfg(); });

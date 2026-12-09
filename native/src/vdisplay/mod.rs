@@ -62,6 +62,16 @@ pub fn active_virtual_display() -> Option<String> {
     None
 }
 
+/// 现在接着的虚拟屏是哪一块，不管它是不是主屏（给屏幕列表打“虚拟屏”标记用）。
+/// `active_virtual_display` 只在它不是主屏时才有值（那是给“点名切过去”用的）；没接真显示器的服务器上虚拟屏就是主屏，
+/// 用那个来打标记就漏了：它显示成“显示器 1”，旁边还多出一个认不出是谁的“虚拟屏 ×”
+pub fn virtual_display_name() -> Option<String> {
+    #[cfg(all(windows, not(feature = "win7")))]
+    return win::vdd_name();
+    #[allow(unreachable_code)]
+    None
+}
+
 /// 驱动安装子进程（main.rs 的 --vdd-install）调用：在本进程里直接装
 #[cfg(all(windows, not(feature = "win7")))]
 pub fn win_install(dir: &std::path::Path) -> Result<(), String> {
@@ -332,6 +342,13 @@ mod backend {
         }
     }
     fn virt_on() -> Result<(), String> {
+        // 虚拟屏开着、配置却是老版本写的（没有高刷新率那几档）：先关掉，落到下面按新配置重写再开。
+        // 以前只在“没开着”时才检查配置，一直开着虚拟屏的机器（没接显示器的服务器）升级后永远用不上新档
+        if win::active() && win::installed() && !win::settings_ok() {
+            log::info!("虚拟屏的配置是老版本写的，重写并重启一次虚拟屏");
+            let _ = win::set_enabled(false);
+            std::thread::sleep(Duration::from_millis(500));
+        }
         if win::active() {
             // 已经开着（比如刚装完驱动）也要让它当主屏：以前这里直接返回，接着真显示器的电脑上虚拟屏一直是第二块屏，
             // 采集、键鼠都还在真显示器上

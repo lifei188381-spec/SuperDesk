@@ -159,16 +159,17 @@
          元素 id 都没改（mobile.js 和客户端自测脚本按 id 找），只是挪了位置 -->
     <!-- 画质：按钮上显示当前的选择 -->
     <span class="tb-more">
-      <button id="r-set" data-pop="r-set-pop" aria-haspopup="true" aria-expanded="false" title="模式和画质：办公 / 游戏 / 自定义，码率、帧率、分辨率、色彩"><span id="r-set-sum">画质</span> ▾</button>
+      <button id="r-set" data-pop="r-set-pop" aria-haspopup="true" aria-expanded="false" title="模式和画质"><span id="r-set-ico" class="set-ico"></span><span id="r-set-sum">画质</span> ▾</button>
       <div id="r-set-pop" class="tb-pop set right" hidden>
-        <!-- 画质和模式是一个面板：最上面选 办公 / 游戏 / 自定义。办公、游戏各是一组默认值（档位 + 按键鼠标怎么发），点一下整组切换；
-             手动改了下面任何一档就自动跳到“自定义”。逻辑见 app.js 的“画质 + 模式一体化面板” -->
+        <!-- 画质和模式是一个面板：最上面选 办公 / 游戏。模式定的是按键鼠标怎么发、帧率受不受本机刷新率限制，外加一组默认档位；
+             下面的档位在哪个模式下都能改，改了不换模式，各模式各记各的，“恢复默认”清掉。鼠标停在模式上弹出说明卡（#r-prof-tip）。
+             逻辑见 app.js 的“画质 + 模式一体化面板” -->
         <span id="r-prof" class="tb-seg prof-seg" role="radiogroup" aria-label="模式">
-          <label title="办公：清晰优先。自动码率、60 帧、原生分辨率、真彩（能用时），本机快捷键保留"><input type="radio" name="r-prof" value="office" checked><span>办公</span></label>
-          <label title="游戏：流畅优先。自动码率、对方屏幕能到的最高帧率、分辨率最高 2K、标准色彩，按键全部发给远端、鼠标可锁定"><input type="radio" name="r-prof" value="game"><span>游戏</span></label>
-          <label title="自定义：每一档自己选，本机记住"><input type="radio" name="r-prof" value="custom"><span>自定义</span></label>
+          <label><input type="radio" name="r-prof" value="office" checked><span><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="12.5" rx="2" stroke="#6ab0ff"/><path d="M9 20.5h6M12 16.5v4" stroke="#6ab0ff"/><path d="M7 8.5h7M7 12h4.5" stroke="#bfe0ff"/></svg>办公</span></label>
+          <label><input type="radio" name="r-prof" value="game"><span><svg viewBox="0 0 24 24"><path d="M7.5 7h9a5 5 0 0 1 4.9 4.1l.9 4.6a2.4 2.4 0 0 1-4.2 2L16.4 16H7.6l-1.7 1.7a2.4 2.4 0 0 1-4.2-2l.9-4.6A5 5 0 0 1 7.5 7z" stroke="#f0b95a"/><path d="M8 10v3M6.5 11.5h3" stroke="#ffe1a3"/><circle cx="15" cy="12.6" r="1.1" fill="#6ee7a8" stroke="none"/><circle cx="17.6" cy="10.4" r="1.1" fill="#ff7a7a" stroke="none"/></svg>游戏</span></label>
         </span>
-        <div id="r-prof-note" class="prof-note"></div>
+        <div id="r-prof-tip" class="prof-tip" hidden></div>
+        <div class="prof-row"><div id="r-prof-note" class="prof-note"></div><button type="button" id="r-prof-reset" class="prof-reset" hidden title="把这个模式下改过的档位恢复成默认">恢复默认</button></div>
         <!-- 码率 / 帧率 / 分辨率：界面上是档位条（app.js 按下拉框的选项生成，到不了的档位置灰并在下面写原因）。
              三个下拉框留着不显示：档位条改它们的值并派发 change，别处照旧按 id 读写 -->
         <div class="tb-sec"><div class="tb-cap">画质</div>
@@ -221,7 +222,7 @@
           <button id="r-scale" type="button" title="适应窗口"><svg class="i-fit" viewBox="0 0 16 16"><path d="M9.5 2.5h4v4M13.5 2.5l-4.5 4.5M6.5 13.5h-4v-4M2.5 13.5 7 9"/></svg><b class="i-one">1:1</b><span class="t-fit">适应窗口</span><span class="t-one">原始大小</span></button>
         </label>
         </div>
-        <!-- 按键鼠标：只在“自定义”下显示（办公、游戏两个预设跟着模式走）。#r-mode 只有 office / game 两个值，由这一行决定；
+        <!-- 按键鼠标：不再显示（按键怎么发就是模式本身）。#r-mode 只有 office / game 两个值，跟着模式走；
              下拉框 #r-mode 留着不显示，脚本照旧读写它 -->
         <div class="tb-sec" id="r-km-sec" hidden><div class="tb-cap">按键鼠标</div>
         <div class="tb-line"><span><svg class="mi" viewBox="0 0 24 24"><rect x="2.5" y="6" width="19" height="12" rx="2"/><path d="M6 10h.01M9.5 10h.01M13 10h.01M16.5 10h.01M8 14h8"/></svg>快捷键</span>
