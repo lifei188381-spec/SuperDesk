@@ -1648,6 +1648,10 @@ fn video_thread(
             let t0 = Instant::now();
             video::take_wait();
             let Some(enc) = pipe.next(Duration::from_millis(300)) else {
+                // 出过画面的流水线还活着，只是画面没变（远控时摘物理屏前要确认虚拟屏在出画面，见 vdisplay::blank）
+                if got_frame {
+                    crate::vdisplay::note_frame(&target0, false);
+                }
                 // 采集和编码器都建起来了，却一直没有画面出来
                 if !got_frame && opened.elapsed() > Duration::from_secs(5) {
                     *live.error.lock().unwrap() = "采集已启动，但一直没有拿到画面（可能这个会话没有连接显示器，或显卡不支持桌面复制）".into();
@@ -1658,6 +1662,7 @@ fn video_thread(
                 got_frame = true;
                 live.error.lock().unwrap().clear();
             }
+            crate::vdisplay::note_frame(&target0, true);
             // 每 2 秒更新一次各环节耗时，随监测数据发给控制端
             if detail_at.elapsed() > Duration::from_secs(2) {
                 detail_at = Instant::now();

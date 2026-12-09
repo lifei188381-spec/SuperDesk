@@ -58,7 +58,9 @@ pub fn set_mode(w: u32, h: u32) -> Result<(), String> {
         if t != DISP_CHANGE_SUCCESSFUL {
             return Err(format!("系统不接受 {w}×{h}（代码 {}）", t.0));
         }
-        let r = ChangeDisplaySettingsExW(PCWSTR::null(), Some(&dm), None, CDS_UPDATEREGISTRY, None);
+        // 远控时摘掉了物理屏（见 vdisplay::blank）：主屏就是虚拟屏，改分辨率不写进系统的显示配置库
+        let flags = if crate::vdisplay::physical_detached() { windows::Win32::Graphics::Gdi::CDS_TYPE(0) } else { CDS_UPDATEREGISTRY };
+        let r = ChangeDisplaySettingsExW(PCWSTR::null(), Some(&dm), None, flags, None);
         if r != DISP_CHANGE_SUCCESSFUL {
             return Err(format!("切换分辨率失败（代码 {}）", r.0));
         }
