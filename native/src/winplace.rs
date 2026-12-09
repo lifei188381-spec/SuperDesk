@@ -1185,6 +1185,7 @@ mod win {
         }
         if GetForegroundWindow() != h {
             // 按下 → 切过去 → 松开：松开落在新窗口上，两边都不会因为“单按了一下 Alt”把菜单栏点亮
+            crate::vdisplay::note_remote_input();
             keybd_event(VK_MENU.0 as u8, 0, KEYBD_EVENT_FLAGS(0), 0);
             let _ = SetForegroundWindow(h);
             keybd_event(VK_MENU.0 as u8, 0, KEYEVENTF_KEYUP, 0);

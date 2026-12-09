@@ -231,6 +231,10 @@ fn worker(rx: mpsc::Receiver<Job>, sel: crate::displays::Selection) {
                 j
             }
         };
+        // 远程注入的键鼠不算“本机有人”（远控时摘掉物理屏的功能靠这个判断本机的人回来了没有）
+        if matches!(job, Job::Event(_) | Job::ReleaseAll) {
+            crate::vdisplay::note_remote_input();
+        }
         // Windows：UAC、锁屏、登录界面在另一个“安全桌面”上，注入线程要跟过去，按键和点击才落得到
         #[cfg(windows)]
         if last_attach.elapsed() > std::time::Duration::from_millis(500) {

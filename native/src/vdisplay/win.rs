@@ -78,6 +78,10 @@ pub fn installed() -> bool {
 
 /// 启用/禁用虚拟屏设备（禁用后虚拟显示器就从系统里消失了）
 pub fn set_enabled(on: bool) -> Result<(), String> {
+    // 物理屏被摘掉时虚拟屏是桌面上唯一的屏：停用 / 重启它之前先把物理屏接回来，绝不让桌面一块屏都没有
+    if !on && !super::blank::release("要停用虚拟屏") {
+        return Err("物理屏还没接回来，先不停用虚拟屏（不然桌面上一块屏都没有）".into());
+    }
     let r = with_device(|set, d| unsafe {
         let params = SP_PROPCHANGE_PARAMS {
             ClassInstallHeader: SP_CLASSINSTALL_HEADER {
@@ -470,6 +474,8 @@ pub fn has_physical() -> bool {
 pub fn wake_display() {
     use windows::Win32::UI::Input::KeyboardAndMouse::{SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_MOVE, MOUSEINPUT};
     let mv = |dx: i32| INPUT { r#type: INPUT_MOUSE, Anonymous: INPUT_0 { mi: MOUSEINPUT { dx, dy: 0, mouseData: 0, dwFlags: MOUSEEVENTF_MOVE, time: 0, dwExtraInfo: 0 } } };
+    // 是我们模拟的，不算本机有人
+    super::blank::note_remote_input();
     unsafe {
         let _ = SendInput(&[mv(1), mv(-1)], std::mem::size_of::<INPUT>() as i32);
     }
@@ -708,6 +714,26 @@ pub fn last_input_tick() -> u32 {
         let _ = GetLastInputInfo(&mut li);
     }
     li.dwTime
+}
+
+/// 系统开机以来的毫秒数（和 last_input_tick 同一个时钟）
+pub fn tick_now() -> u32 {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetTickCount() -> u32;
+    }
+    unsafe { GetTickCount() }
+}
+
+/// 虚拟屏接着时它现在的分辨率（读不到当前模式算没出画面）
+pub fn vdd_size() -> Option<(u32, u32)> {
+    let name = vdd_display()?;
+    let w = wide(&name);
+    let mut dm = DEVMODEW { dmSize: std::mem::size_of::<DEVMODEW>() as u16, ..Default::default() };
+    unsafe { EnumDisplaySettingsW(PCWSTR(w.as_ptr()), ENUM_CURRENT_SETTINGS, &mut dm) }
+        .as_bool()
+        .then_some((dm.dmPelsWidth, dm.dmPelsHeight))
+        .filter(|m| m.0 > 0 && m.1 > 0)
 }
 
 /// 主屏是不是一块真显示器（基本显示驱动、远程桌面那种不算）

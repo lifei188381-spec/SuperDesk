@@ -85,6 +85,9 @@ table { border-collapse: collapse; width: 100%; } td, th { text-align: left; pad
         <option value="all">连进来的都给</option>
         <option value="off">都不给</option>
         </select><div class="hint">控制端的设备列表里用它做这台设备的封面。远控时直接发给对方、存在对方电脑上，不经服务器。</div></div></div>
+      <div class="row hide" id="rowBlank"><label class="k">本机屏幕</label><div class="v">
+        <label><input type="checkbox" id="fBlank"> 远控用虚拟屏时熄掉本机屏幕</label>
+        <div class="hint">对方用虚拟屏时把本机的显示器摘掉，本机不露画面；本机有人动键鼠、远控结束时自动接回。</div></div></div>
     </div>
 
     <div class="card">
@@ -211,6 +214,7 @@ table { border-collapse: collapse; width: 100%; } td, th { text-align: left; pad
     text('fPassHint', s.access.fixed ? '已设置。留空表示不改' : '还没有设置（至少 6 位）');
     $('fTerm').checked = !!s.term; $('fTunnel').checked = !!s.tunnel; $('fBridge').checked = !!s.bridge; $('fWall').value = s.wallShare || 'account';
     $('fNet').checked = !!n.want;
+    $('rowBlank').className = s.blankOk ? 'row' : 'row hide'; $('fBlank').checked = !!s.blankPhysical;
     $('fIce').value = s.iceExtra || ''; $('fExtra').value = s.serversExtra || '';
     $('fWebui').value = s.webui === 'lan' ? 'lan' : 'local'; $('fAdmin').value = '';
     text('fAdminHint', s.hasAdminPass ? '已设置。留空表示不改' : '还没有设置（至少 8 位）。没设时只有本机能打开管理页');
@@ -242,6 +246,7 @@ table { border-collapse: collapse; width: 100%; } td, th { text-align: left; pad
     if ($('fBridge').checked !== !!cur.bridge) b.bridge = $('fBridge').checked;
     if ($('fWall').value !== (cur.wallShare || 'account')) b.wallShare = $('fWall').value;
     if ($('fNet').checked !== !!(cur.net || {}).want) b.net = $('fNet').checked;
+    if (cur.blankOk && $('fBlank').checked !== !!cur.blankPhysical) b.blankPhysical = $('fBlank').checked;
     if ((v = $('fIce').value) !== (cur.iceExtra || '')) b.iceExtra = v;
     if ((v = $('fExtra').value) !== (cur.serversExtra || '')) b.serversExtra = v;
     if ($('fWebui').value !== (cur.webui === 'lan' ? 'lan' : 'local')) b.webui = $('fWebui').value;

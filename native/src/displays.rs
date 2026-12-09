@@ -320,6 +320,7 @@ mod imp {
                     mi: MOUSEINPUT { dx: nx, dy: ny, mouseData: 0, dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK, time: 0, dwExtraInfo: 0 },
                 },
             };
+            crate::vdisplay::note_remote_input();
             if SendInput(&[input], std::mem::size_of::<INPUT>() as i32) == 0 {
                 log::debug!("移动鼠标失败");
             }
