@@ -605,6 +605,111 @@ pub fn attach() -> Result<(), String> {
     ))
 }
 
+// ---------------- 停用物理屏（只留虚拟屏） ----------------
+// 把物理屏从桌面里摘掉、只留虚拟屏：显示器收不到信号自己待机，窗口都在虚拟屏上。
+// 不是让显示器休眠——休眠的屏远控注入的键鼠也会点亮它。
+// 摘的时候不写进系统的显示配置库（不带 SDC_SAVE_TO_DATABASE）：接回来就是“按配置库里现在这组显示器的设置来”，
+// 不用自己记原来的排布；重启电脑、重新登录时系统也是按配置库来，自己就恢复了。
+
+/// 摘掉所有物理屏，只留虚拟屏（虚拟屏要已经接在桌面上）。返回摘掉了几块
+pub fn detach_physical() -> Result<usize, String> {
+    use windows::Win32::Devices::Display::{
+        GetDisplayConfigBufferSizes, QueryDisplayConfig, SetDisplayConfig, DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE,
+        DISPLAYCONFIG_PATH_INFO, QDC_ONLY_ACTIVE_PATHS, SDC_ALLOW_CHANGES, SDC_APPLY, SDC_USE_SUPPLIED_DISPLAY_CONFIG,
+    };
+    const PATH_ACTIVE: u32 = 1;
+    crate::winutil::attach_input_desktop();
+    let (luid, src) = vdd_source()?;
+    let n = unsafe {
+        let (mut np, mut nm) = (0u32, 0u32);
+        let r = GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut np, &mut nm);
+        if r.0 != 0 {
+            return Err(format!("读显示配置大小失败（{}）", r.0));
+        }
+        let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); np as usize];
+        let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); nm as usize];
+        let r = QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &mut np, paths.as_mut_ptr(), &mut nm, modes.as_mut_ptr(), None);
+        if r.0 != 0 {
+            return Err(format!("读显示配置失败（{}）", r.0));
+        }
+        paths.truncate(np as usize);
+        modes.truncate(nm as usize);
+        let is_vdd = |p: &DISPLAYCONFIG_PATH_INFO| p.sourceInfo.adapterId.LowPart == luid.LowPart && p.sourceInfo.adapterId.HighPart == luid.HighPart && p.sourceInfo.id == src;
+        let mut off = 0;
+        for p in paths.iter_mut() {
+            if is_vdd(p) {
+                // 只剩它一块：放到原点（主屏必须在原点）
+                let si = p.sourceInfo.Anonymous.modeInfoIdx as usize;
+                if let Some(m) = modes.get_mut(si).filter(|m| m.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE) {
+                    m.Anonymous.sourceMode.position.x = 0;
+                    m.Anonymous.sourceMode.position.y = 0;
+                }
+            } else if p.flags & PATH_ACTIVE != 0 {
+                p.flags &= !PATH_ACTIVE;
+                off += 1;
+            }
+        }
+        if off == 0 {
+            return Err("没有接着的物理屏可停用".into());
+        }
+        if off == paths.len() {
+            return Err("显示配置里没找到虚拟屏，不停用物理屏".into());
+        }
+        let r = SetDisplayConfig(Some(&paths), Some(&modes), SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES);
+        if r != 0 {
+            return Err(format!("系统没接受“只留虚拟屏”的显示配置（{r}；{}）", desk_note(true)));
+        }
+        off
+    };
+    // 交上去“成功”不等于真摘了：读回来确认
+    for _ in 0..20 {
+        if !has_physical() && active() {
+            return Ok(n);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(150));
+    }
+    // 没摘干净：别留个半吊子，按配置库恢复
+    let _ = reattach_physical();
+    Err("显示配置交上去了，但物理屏还接着".into())
+}
+
+/// 把摘掉的物理屏接回来：按系统配置库里这组显示器的设置来（就是摘之前的排布、分辨率、主屏）。
+/// 配置库里没有时退到“扩展这些显示器”
+pub fn reattach_physical() -> Result<(), String> {
+    use windows::Win32::Devices::Display::{SetDisplayConfig, SDC_APPLY, SDC_TOPOLOGY_EXTEND, SDC_USE_DATABASE_CURRENT};
+    crate::winutil::attach_input_desktop();
+    let wait = || {
+        for _ in 0..20 {
+            if has_physical() {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(150));
+        }
+        false
+    };
+    let r1 = unsafe { SetDisplayConfig(None, None, SDC_APPLY | SDC_USE_DATABASE_CURRENT) };
+    if wait() {
+        return Ok(());
+    }
+    let r2 = unsafe { SetDisplayConfig(None, None, SDC_APPLY | SDC_TOPOLOGY_EXTEND) };
+    if wait() {
+        log::info!("按配置库没接回物理屏（返回 {r1}），已用“扩展显示器”接回");
+        return Ok(());
+    }
+    Err(format!("物理屏没接回来（按配置库返回 {r1}，扩展显示器返回 {r2}；{}）", desk_note(true)))
+}
+
+/// 这个登录会话里最近一次键鼠输入的时刻（系统开机以来的毫秒数）。本机真实的和程序注入的都算，
+/// 所以只在没有远程会话时拿它判断“本机有人”
+pub fn last_input_tick() -> u32 {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+    let mut li = LASTINPUTINFO { cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
+    unsafe {
+        let _ = GetLastInputInfo(&mut li);
+    }
+    li.dwTime
+}
+
 /// 主屏是不是一块真显示器（基本显示驱动、远程桌面那种不算）
 pub fn primary_is_physical() -> bool {
     displays().iter().any(|d| d.attached && d.primary && !is_virtual(&d.desc))

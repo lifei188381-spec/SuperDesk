@@ -389,6 +389,8 @@ struct DdaCapture {
     cpu_stale: bool,
     /// 最近一帧桌面是不是普通 8 位画面（HDR 的浮点画面不走显卡直编）
     fmt8: bool,
+    /// 建采集时系统报的显示器色彩空间（排查 HDR 用）
+    color_note: String,
     /// 在显卡上画指针时，读回指针那一小块用的暂存纹理
     cur_stage: Option<(ID3D11Texture2D, u32, u32)>,
 }
@@ -525,11 +527,13 @@ impl DdaCapture {
         // 显卡直编时编码线程也要用这个设备：打开多线程保护（D3D 运行时自己加锁）
         let gpu_ok = context.cast::<ID3D11Multithread>().map(|mt| unsafe { mt.SetMultithreadProtected(true) }).is_ok();
         // 色彩空间为 “G2084 / P2020” 即 HDR10
-        let is_hdr = output
-            .cast::<IDXGIOutput6>()
-            .ok()
-            .and_then(|o| unsafe { o.GetDesc1() }.ok())
-            .is_some_and(|d| d.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020);
+        let desc1 = output.cast::<IDXGIOutput6>().ok().and_then(|o| unsafe { o.GetDesc1() }.ok());
+        let is_hdr = desc1.as_ref().is_some_and(|d| d.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020);
+        // 系统报的色彩空间、位深、峰值亮度：画面发白 / 发灰时靠它判断是不是 HDR 没认出来（随首帧那条记录上报）
+        let color_note = match &desc1 {
+            Some(d) => format!("色彩空间 {}，{} 位，峰值 {:.0} 尼特", d.ColorSpace.0, d.BitsPerColor, d.MaxLuminance),
+            None => "色彩空间读不到".to_string(),
+        };
         let (dupl, hdr, hdr_lut) = Self::duplicate(&output, &device, is_hdr)?;
         if !hdr.is_empty() {
             log::info!("显示器处于 HDR 模式：{hdr}");
@@ -562,6 +566,7 @@ impl DdaCapture {
             gvalid: false,
             cpu_stale: false,
             fmt8: true,
+            color_note,
             cur_stage: None,
         })
     }
@@ -977,8 +982,9 @@ impl DdaCapture {
                 let lit = self.bgra.chunks_exact(4).step_by(997).filter(|p| p[0] as u32 + p[1] as u32 + p[2] as u32 > 24).count();
                 let total = self.bgra.len() / 4 / 997;
                 log::debug!(
-                    "桌面复制首帧：{w}x{h}，格式 {:?}，采样 {total} 个像素中 {lit} 个非黑，画面更新时间={} 累计帧={}",
-                    desc.Format, info.LastPresentTime, info.AccumulatedFrames
+                    "桌面复制首帧：{w}x{h}，格式 {:?}，采样 {total} 个像素中 {lit} 个非黑，画面更新时间={} 累计帧={}，{}{}",
+                    desc.Format, info.LastPresentTime, info.AccumulatedFrames, self.color_note,
+                    if self.hdr.is_empty() { "" } else { "，按 HDR 处理" }
                 );
             }
             Ok(())
