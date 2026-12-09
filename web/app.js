@@ -941,54 +941,22 @@ const remote = (() => {
   const c444Active = () => c444On() && !c444Why() && !(hostC444 && hostC444.on === false && sid);
   // ---------- AV1 ----------
   // 同画质下码率比 H.265 再省两三成，对方要新显卡才能硬件编（NVIDIA RTX 40 系、Intel Arc、AMD RX 7000 起）。
-  // 用户在“画质”里选“AV1”（sd_av1=1，本机记住）、本端的 WebRTC 能解、对方能编时才用，走标准的 AV1 视频轨。
-  // 和真彩不同时用（AV1 不编 4:4:4）；客户端自己解码的不用（它不解 AV1）；某台设备解不出来时本次打开期间对它不再用（sd_noav1_<设备>）
-  const av1On = () => { try { return localStorage.getItem('sd_av1') === '1'; } catch { return false; } };
+  // 不设开关，和 H.265 / H.264 一样自己挑：本机的 WebRTC 能硬件解 AV1 就告诉被控端，它能硬件编、这一场又没用真彩（AV1 不编 4:4:4）时就用，
+  // 走标准的 AV1 视频轨，由网页内核直接解（不走 H.265 外壳，客户端自带的解码器这一场也不接管画面，见 ontrack）。
+  // 只有软件解码的机器不要（高分辨率、高帧率吃 CPU）；localStorage sd_av1=0 可手动关掉；
+  // 某台设备的 AV1 解不出画面时本次打开期间对它不再用（sd_noav1_<设备>）
   const av1Dec = (() => { try { return RTCRtpReceiver.getCapabilities('video').codecs.some((c) => /^video\/av1$/i.test(c.mimeType)); } catch { return false; } })();
-  // 本机解 AV1 是不是硬件解（省电）：null = 还不知道
+  // 本机解 AV1 是不是硬件解：null = 还没问出来（当作不是）
   let av1Hw = null;
-  // 对方报的 { can, on }（连接前用上次记下的，带 pre）；old = 对方版本太旧不报
-  let hostAv1 = null;
-  const av1Before = (dev) => { try { const v = JSON.parse(localStorage.getItem('sd_av1host_' + dev.id) || 'null'); return v && v.ver === (dev.version || '') ? { can: !!v.can, pre: true } : null; } catch { return null; } };
-  const av1Bad = (id) => { try { return !!sessionStorage.getItem('sd_noav1_' + id); } catch { return false; } };
-  // 这次连接要不要 AV1（真彩要上的这一场不要）
-  const canAv1 = (id, c444) => av1On() && av1Dec && !ndecAll && !PREVIEW && !EXTEND && !c444 && !av1Bad(id) && !(hostAv1 && hostAv1.can === false);
-  function av1Why() {
-    if (PREVIEW || EXTEND) return '这种窗口不用 AV1';
-    if (ndecAll) return '客户端自带的解码器不解 AV1';
-    if (!av1Dec) return '本机浏览器不能解 AV1';
-    if (lastDev && av1Bad(lastDev.id)) return 'AV1 画面在这台设备上解不出来，这次已停用；关掉远控窗口重新打开可以再试';
-    if (hostAv1 && hostAv1.old) return '对方的被控端版本太旧，升级后才能用 AV1';
-    if (hostAv1 && hostAv1.can === false) return '对方电脑不能硬件编 AV1（要 NVIDIA RTX 40 系、Intel Arc、AMD RX 7000 以上的显卡和较新的驱动）';
-    if (c444Active()) return '真彩开着时不用 AV1（AV1 不编 4:4:4）；把色彩改回“标准”才生效';
-    return '';
-  }
-  // AV1 正在用（或者正在请求、对方还没回话）：自动码率的上限按它算
-  const av1Active = () => av1On() && !av1Why() && !(hostAv1 && hostAv1.on === false && sid);
-  function setAv1(on) {
-    if (on === av1On()) return;
-    try { localStorage.setItem('sd_av1', on ? '1' : '0'); } catch {}
-    tele('log', 'av1.toggle', { on });
-    av1UI();
-    if (pc && sid && lastDev && !av1Why()) reconnect(on ? '正在切换到 AV1…' : '正在切换编码格式…', undefined, 'manual');
-  }
-  function av1UI() {
-    const a = $('#r-av1'), std = $('#r-av1-std'), lab = $('#r-av1-lab'), tip = $('#r-av1-tip'), why = $('#r-av1-why');
-    if (!a) return;
-    const no = av1Why();
-    const note = no || (av1On() && av1Hw === false ? '本机没有 AV1 硬件解码，由浏览器软件解：高分辨率、高帧率时占 CPU 较多，卡的话改回“自动”' : '');
-    a.disabled = !!no;
-    a.checked = !no && av1On();
-    std.checked = !a.checked;
-    lab.classList.toggle('off', !!no);
-    tip.hidden = !note;
-    why.textContent = note;
-    if (!note) tip.classList.remove('show');
-  }
   try {
     navigator.mediaCapabilities.decodingInfo({ type: 'webrtc', video: { contentType: 'video/AV1', width: 1920, height: 1080, bitrate: 8e6, framerate: 60 } })
-      .then((r) => { av1Hw = !!(r && r.supported && r.powerEfficient); av1UI(); }).catch(() => {});
+      .then((r) => { av1Hw = !!(r && r.supported && r.powerEfficient); tele('log', 'av1.probe', { dec: av1Dec, hw: av1Hw }); }).catch(() => {});
   } catch {}
+  const canAv1 = (id) => {
+    try { return av1Dec && av1Hw === true && !PREVIEW && !EXTEND && localStorage.getItem('sd_av1') !== '0' && !sessionStorage.getItem('sd_noav1_' + id); } catch { return false; }
+  };
+  // 这一场是不是 AV1（被控端发来的提议里写着）
+  let av1Live = false;
 
   // 开 / 关真彩（要换编码方式，连着的话重连一次）。user：是人点的（会把模式带到“自定义”），预设切换时不算
   function setC444(on, user) {
@@ -1019,7 +987,6 @@ const remote = (() => {
     if (!note) tip.classList.remove('show');
     const btn = $('#r-set');
     if (btn) btn.classList.toggle('c444', c444Active());
-    av1UI();   // 真彩开没开决定 AV1 能不能选
   }
   // 客户端自带的解码器能解 4:4:4：不用让网页内核再测（Mac 客户端的 WKWebView 测出来一定是不行；画面由客户端用 VideoToolbox 硬解）
   if (ndec && ndec.c444) c444Ok = { h265: true, h264: ndec.c444h264 !== false };
@@ -1113,22 +1080,22 @@ const remote = (() => {
     syncModeSeg();
     if (window.__sdGkSync) window.__sdGkSync();
     // 客户端自己解码时不说“能直接收 H.265”：否则被控端直接发普通 H.265、不装外壳，帧就被网页内核自己解掉，不经过客户端
-    wcWant = canWc(device.id);
     const c444Pre = c444Before(device);
     c444Want = canC444(device.id);
+    av1Live = false;
+    wcWant = canWc(device.id);
     c444Told = false;
     // 连接前已经知道的先填上（开关马上置灰并说明原因）；连上后被控端报来的会盖掉它
     hostC444 = c444Pre ? { ...c444Pre, pre: true } : null;
     if (c444Pre && c444On() && !c444Want) tele('log', 'c444.skip', { can: c444Pre.can, h264: c444Pre.h264, h265: c444Pre.h265 });
     hostInfo = null;
     decSeen = '';
-    hostAv1 = av1Before(device);
     c444UI();
     // 真彩由软件解码器解：分辨率、帧率压到它解得过来的范围（见 cfg）
     softFps = c444Want && c444Soft(device.id) ? softCap().fps : 0;
     softSlow = softFast = 0;
     if (softFps) tele('log', 'c444.soft', { fps: softFps, res: softCap().res });
-    const connectOpts = { ...cfg(), clip2: true, h265: !ndecAll && canH265(device.id), h265wc: wcWant, c444: c444Want ? c444Ok : undefined, av1: canAv1(device.id, c444Want) || undefined, view: !!(PREVIEW || VIEW), extend: EXTEND };
+    const connectOpts = { ...cfg(), clip2: true, h265: !ndecAll && canH265(device.id), h265wc: wcWant, c444: c444Want ? c444Ok : undefined, av1: canAv1(device.id) || undefined, view: !!(PREVIEW || VIEW), extend: EXTEND };
     const pass = device.pass || (EMBED && EMBED.device === device.id && EMBED.pass) || (LAUNCH && LAUNCH.device === device.id && LAUNCH.pass) || '';
     // 谁的设备都要先和对方直接核对验证码 / 固定密码（guestProve），密码不经过服务器；核对通过后 connect 里只带个标记。
     // 没有密码、或者密码不对：在这一页里问（客户端的远控窗口可以顺手勾“记住密码”报回程序）
@@ -1269,7 +1236,12 @@ const remote = (() => {
       try { e.receiver.jitterBufferTarget = 0; } catch {}
       try { e.receiver.playoutDelayHint = 0; } catch {}
       audio.track(e);
-      if ((wcWant || c444Want) && e.track.kind === 'video' && !wcRx) {
+      // 被控端这一场给的是 AV1（它的提议里写着）：标准视频轨，网页内核直接解，不挂外壳拆包、也不交给客户端
+      if (e.track.kind === 'video') {
+        // 自动码率的上限按 AV1 算（见 autoKbps）：数据通道通了再告诉被控端
+        if (av1Live) { tele('log', 'av1.on', {}); setTimeout(() => { if (av1Live && sid) pushCfg(); }, 3000); }
+      }
+      if ((wcWant || c444Want) && !av1Live && e.track.kind === 'video' && !wcRx) {
         const dev = lastDev, c444 = c444Want;
         try {
           wcRx = SDWC.attach(e.receiver, {
@@ -1293,7 +1265,7 @@ const remote = (() => {
         } catch (err) {
           diag('wc-attach-error', String(err));
         }
-      } else if (wcLegacy && e.track.kind !== 'video') SDWC.passthrough(e.receiver);
+      } else if (wcLegacy && (e.track.kind !== 'video' || av1Live)) SDWC.passthrough(e.receiver);   // 老接口：声明了要变换就每一路都得接上，否则不出帧
       if (wcRx && wcRx.active) wcRx.adopt(e.streams[0]);
       else if (video.srcObject !== e.streams[0]) video.srcObject = e.streams[0];
       video.play().then(() => audio.playing(), () => {});
@@ -1378,6 +1350,7 @@ const remote = (() => {
           if (!idr.ok) return close(idr.msg || '设备身份校验没通过', undefined, 'ident');
         }
         // 无线副屏只走内网：对方描述里自带的非内网地址先剔掉（签名只管证书指纹，上面已经按原文验过）
+        if (d.sdp.type === 'offer') av1Live = /a=rtpmap:\d+ AV1\/90000/i.test(d.sdp.sdp || '');
         await pc.setRemoteDescription(LAN_ONLY ? { type: d.sdp.type, sdp: lanSdp(d.sdp.sdp) } : d.sdp);
         // 验签期间先到的候选现在补上（见下面 candidate 分支）
         if (pc && pc._early) { const q = pc._early; pc._early = null; diag('rcand-flush', q.length); q.forEach((c) => addCand(c)); }
@@ -1584,15 +1557,6 @@ const remote = (() => {
       delete hostInfo.t;
       if (m.t === 'host' && lastDev && !EXTEND) wallKeep.ask(lastDev.id, send);
       profHost();
-      // AV1：对方能不能编、这一场用上没有。0.12.104 以前的被控端不报
-      if (m.av1 && typeof m.av1 === 'object') {
-        const was = av1Active();
-        hostAv1 = { can: !!m.av1.can, on: !!m.av1.on };
-        if (lastDev) { try { localStorage.setItem('sd_av1host_' + lastDev.id, JSON.stringify({ ver: lastDev.version || '', can: !!m.av1.can })); } catch {} }
-        av1UI();
-        // 自动码率的上限按用没用上 AV1 算：和连接时猜的不一样就重发一次设置
-        if (was !== av1Active()) pushCfg();
-      } else if (m.t === 'host') { hostAv1 = { can: false, old: true }; av1UI(); }
       if (m.c444 && typeof m.c444 === 'object') {
         hostC444 = m.c444;
         if (lastDev && typeof m.c444.h265 === 'boolean') hostEnc444[lastDev.id] = { h264: !!m.c444.h264, h265: !!m.c444.h265 };
@@ -2481,7 +2445,7 @@ const remote = (() => {
     if (effFps() > 120) k *= 2; else if (effFps() > 60) k *= 1.5;
     if (c444On() && !c444Why()) k *= 1.3;
     // AV1 同样的画质要的码率少两三成：上限跟着降，省下的就是带宽
-    if (av1Active()) k *= 0.7;
+    if (av1Live) k *= 0.7;
     return Math.min(50000, Math.round(k / 500) * 500);
   }
   // 把当前模式的一组值写进下拉框（quiet：页面刚打开、还没连接，只改值不派发 change）
@@ -2714,8 +2678,9 @@ const remote = (() => {
     const max = Q_KEYS.every(atTop);
     const sum = $('#r-set-sum');
     const o = p ? profSet() : {};
+    // 没改过档位的模式（办公的默认）按钮上只剩图标，看不出是什么：这时写模式名
     const q = !p ? Q_KEYS.map(txt).filter(Boolean).join(' · ') || '画质'
-      : [('q' in o) && txt('#r-quality'), (p === 'game' || 'fps' in o) && `${effFps()} 帧`, ('res' in o) && txt('#r-res')].filter(Boolean).join(' · ');
+      : [('q' in o) && txt('#r-quality'), (p === 'game' || 'fps' in o) && `${effFps()} 帧`, ('res' in o) && txt('#r-res')].filter(Boolean).join(' · ') || (p === 'game' ? '游戏' : '办公');
     const ico = $('#r-set-ico');
     if (ico && ico.dataset.p !== p) { ico.dataset.p = p; ico.innerHTML = MODE_ICON[p] || ''; }
     if (p) {
@@ -2848,17 +2813,6 @@ const remote = (() => {
       c4tip.onclick = (e) => { e.preventDefault(); c4tip.classList.toggle('show'); };
       c4tip.onkeydown = (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); c4tip.classList.toggle('show'); } };
       new MutationObserver(() => { if ($('#r-set-pop').hidden) c4tip.classList.remove('show'); }).observe($('#r-set-pop'), { attributes: true, attributeFilter: ['hidden'] });
-    }
-    // 编码：自动 / AV1（#r-av1 是“AV1”那一段）
-    const a1 = $('#r-av1'), a1std = $('#r-av1-std'), a1tip = $('#r-av1-tip');
-    if (a1) {
-      av1UI();
-      const pick = () => { setAv1(a1.checked); setSummary(); };
-      a1.onchange = pick;
-      a1std.onchange = pick;
-      a1tip.onclick = (e) => { e.preventDefault(); a1tip.classList.toggle('show'); };
-      a1tip.onkeydown = (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); a1tip.classList.toggle('show'); } };
-      new MutationObserver(() => { if ($('#r-set-pop').hidden) a1tip.classList.remove('show'); }).observe($('#r-set-pop'), { attributes: true, attributeFilter: ['hidden'] });
     }
     if (sv) {
       const show = () => { if (sl) sl.textContent = lockSens.toFixed(2) + '×'; };
