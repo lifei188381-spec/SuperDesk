@@ -147,6 +147,12 @@ pub fn probe_encoders() -> Vec<String> {
     win_mf::probe_encoders()
 }
 
+/// `--capture-test [秒数]`：桌面复制几种取帧方式各跑几秒，打印实际帧率（见 win_captest.rs）
+#[cfg(all(windows, not(feature = "win7")))]
+pub fn capture_test(secs: u64) {
+    win_mf::capture_test(secs)
+}
+
 /// `--hdr-selftest`：在显卡上跑一遍 HDR 转换并核对数值（见 win_nv::hdr_selftest）
 #[cfg(all(windows, not(feature = "win7")))]
 pub fn hdr_selftest() -> Vec<String> {

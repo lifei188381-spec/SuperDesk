@@ -234,6 +234,13 @@ fn main() -> anyhow::Result<()> {
         }
         return Ok(());
     }
+    // 桌面复制取帧方式自检：--capture-test [每种方式跑几秒，默认 4]
+    #[cfg(all(windows, not(feature = "win7")))]
+    if has("--capture-test") {
+        let secs = args.iter().position(|a| a == "--capture-test").and_then(|i| args.get(i + 1)).and_then(|s| s.parse().ok()).unwrap_or(4);
+        video::capture_test(secs);
+        return Ok(());
+    }
     // HDR 转换自检：着色器能不能编译、显卡能不能往 P010 上画、换算数值对不对
     #[cfg(all(windows, not(feature = "win7")))]
     if has("--hdr-selftest") {

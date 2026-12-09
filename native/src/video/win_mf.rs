@@ -146,6 +146,14 @@ pub mod win_nv;
 #[cfg(not(feature = "win7"))]
 #[path = "win_mfgpu.rs"]
 mod win_mfgpu;
+/// `--capture-test`：桌面复制取帧方式自检，见 win_captest.rs
+#[cfg(not(feature = "win7"))]
+#[path = "win_captest.rs"]
+mod win_captest;
+#[cfg(not(feature = "win7"))]
+pub fn capture_test(secs: u64) {
+    win_captest::run(secs)
+}
 
 use mfdyn::{MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFShutdown, MFStartup, MFTEnumEx};
 
@@ -459,6 +467,12 @@ pub(super) struct HubCursor {
     pub w: u32,
     pub h: u32,
     pub bgra: Vec<u8>,
+}
+
+/// 显卡直编 / 直送时轮询取帧每次等多久（毫秒，0 = 不等、没有就睡 2 毫秒），见 next_frame
+fn poll_slice() -> u32 {
+    static V: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("SUPERDESK_DDA_WAIT_MS").ok().and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(0).min(50))
 }
 
 /// 采集用的 D3D 设备编号：每建一个加一
@@ -848,12 +862,20 @@ impl DdaCapture {
         let t2;
         // 显卡直编在用时不能长时间等：AcquireNextFrame 等待期间一直占着 D3D 设备的锁（同一设备开了多线程保护），
         // 编码线程的拷贝 / 缩放 / NVENC 提交全被挡住，实测帧率掉到个位数（OBS 也是传 0 不等）。改成不等、没有就睡 2 毫秒再问
+        // 环境变量 SUPERDESK_DDA_WAIT_MS=N（1~50）：轮询时每次改成等 N 毫秒（而不是 0 再睡 2 毫秒），对比测试用
         let wait = if regen { Duration::ZERO } else { timeout };
         let poll = (want.gpu || want.hdr) && self.gpu_ok && !wait.is_zero();
+        let slice = poll_slice();
         let deadline = Instant::now() + wait;
         let got = loop {
             let ta = Instant::now();
-            let r = unsafe { dupl.AcquireNextFrame(if poll { 0 } else { wait.as_millis() as u32 }, &mut info, &mut res) };
+            let r = unsafe {
+                dupl.AcquireNextFrame(
+                    if poll { slice.min(deadline.saturating_duration_since(ta).as_millis() as u32) } else { wait.as_millis() as u32 },
+                    &mut info,
+                    &mut res,
+                )
+            };
             // 不轮询时调用本身就在等桌面，不算“卡在调用里”
             if poll {
                 self.acq[0] += ta.elapsed().as_micros() as u64;
@@ -864,7 +886,9 @@ impl DdaCapture {
             }
             match &r {
                 Err(e) if poll && e.code() == DXGI_ERROR_WAIT_TIMEOUT && Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(2));
+                    if slice == 0 {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
                 }
                 _ => break r,
             }
