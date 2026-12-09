@@ -65,6 +65,12 @@ pub fn set_in_frame(on: bool, why: &str) {
 pub fn in_frame() -> bool {
     IN_FRAME.load(Ordering::Relaxed)
 }
+
+/// 被控端启动时调：上次把系统指针换成透明后没来得及换回，先恢复
+#[cfg(windows)]
+pub fn recover_hidden() {
+    imp::hide::recover();
+}
 /// macOS 取到的指针图的倍率 ×100（0 = 还没取过 / 其他系统）
 static IMG_SCALE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
@@ -371,6 +377,153 @@ mod imp {
     };
     use windows::Win32::UI::WindowsAndMessaging::{DrawIconEx, GetCursorInfo, GetIconInfo, CURSORINFO, CURSOR_SHOWING, DI_NORMAL, HCURSOR, ICONINFO};
 
+    /// 软件指针（系统把指针画进了画面，见 IN_FRAME）时，把系统的标准指针换成透明的：画面里就没有指针了，
+    /// 控制端照常用指针形状自己画，一动就跟。换之前把每种标准指针的样子画好存着（换掉以后句柄不变、内容变成透明，
+    /// 再画只能画出空白），盯指针的线程按句柄查这里。程序自己画的特殊指针不在这里，照样在画面里，那时让控制端别画。
+    /// 换掉的原样副本留着，恢复时一张张换回去；被控端中途崩溃来不及换回时，下次启动看到标记文件就按系统设置重新加载指针
+    pub mod hide {
+        use super::*;
+        use std::collections::HashMap;
+        use std::sync::Mutex;
+        use windows::core::PCWSTR;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CopyIcon, CreateCursor, LoadCursorW, SetSystemCursor, SystemParametersInfoW, HICON, IDC_APPSTARTING, IDC_ARROW, IDC_CROSS,
+            IDC_HAND, IDC_HELP, IDC_IBEAM, IDC_NO, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, IDC_UPARROW, IDC_WAIT,
+            OCR_APPSTARTING, OCR_CROSS, OCR_HAND, OCR_IBEAM, OCR_NO, OCR_NORMAL, OCR_SIZEALL, OCR_SIZENESW, OCR_SIZENS, OCR_SIZENWSE, OCR_SIZEWE,
+            OCR_UP, OCR_WAIT, SPI_SETCURSORS, SYSTEM_CURSOR_ID, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+        };
+
+        type Shape = (u32, u32, u32, u32, Vec<u8>);
+        struct Hidden {
+            /// 标准指针的句柄 → 换掉之前画好的样子
+            shapes: HashMap<isize, Shape>,
+            /// 换掉之前的原样副本，恢复时用
+            saved: Vec<(HCURSOR, SYSTEM_CURSOR_ID)>,
+        }
+        unsafe impl Send for Hidden {}
+        static STATE: Mutex<Option<Hidden>> = Mutex::new(None);
+        /// 失败过就不再试（比如权限不够），免得每 30 毫秒试一次、刷日志
+        static FAILED: AtomicBool = AtomicBool::new(false);
+
+        fn ids() -> [(PCWSTR, SYSTEM_CURSOR_ID); 14] {
+            [
+                (IDC_ARROW, OCR_NORMAL),
+                (IDC_IBEAM, OCR_IBEAM),
+                (IDC_WAIT, OCR_WAIT),
+                (IDC_CROSS, OCR_CROSS),
+                (IDC_UPARROW, OCR_UP),
+                (IDC_SIZENWSE, OCR_SIZENWSE),
+                (IDC_SIZENESW, OCR_SIZENESW),
+                (IDC_SIZEWE, OCR_SIZEWE),
+                (IDC_SIZENS, OCR_SIZENS),
+                (IDC_SIZEALL, OCR_SIZEALL),
+                (IDC_NO, OCR_NO),
+                (IDC_HAND, OCR_HAND),
+                (IDC_APPSTARTING, OCR_APPSTARTING),
+                // 帮助指针没有公开的 OCR_ 常量，值是 32651
+                (IDC_HELP, SYSTEM_CURSOR_ID(32651)),
+            ]
+        }
+
+        fn marker() -> std::path::PathBuf {
+            crate::config::path().with_file_name("cursor-hidden")
+        }
+
+        pub fn active() -> bool {
+            STATE.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+        }
+
+        /// 查标准指针换掉之前的样子；不是标准指针（程序自己的）返回 None
+        pub fn cached(h: HCURSOR) -> Option<Shape> {
+            STATE.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?.shapes.get(&(h.0 as isize)).cloned()
+        }
+
+        /// 换成透明指针。成功返回 true
+        pub fn on() -> bool {
+            let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
+            if st.is_some() {
+                return true;
+            }
+            if FAILED.load(Ordering::Relaxed) {
+                return false;
+            }
+            let _ = std::fs::write(marker(), b"1");
+            let mut h = Hidden { shapes: HashMap::new(), saved: Vec::new() };
+            let mut err = None;
+            // 32×32 的单色指针：与掩码全 1（保留屏幕）、异或掩码全 0（不改屏幕），就是完全透明
+            let and = [0xFFu8; 128];
+            let xor = [0u8; 128];
+            for (idc, ocr) in ids() {
+                unsafe {
+                    let Ok(cur) = LoadCursorW(None, idc) else { continue };
+                    if let Some(shape) = render(cur) {
+                        h.shapes.insert(cur.0 as isize, shape);
+                    }
+                    let Ok(copy) = CopyIcon(HICON(cur.0)) else { continue };
+                    let blank = match CreateCursor(None, 0, 0, 32, 32, and.as_ptr() as _, xor.as_ptr() as _) {
+                        Ok(b) => b,
+                        Err(e) => {
+                            err = Some(format!("建透明指针失败：{e}"));
+                            break;
+                        }
+                    };
+                    // SetSystemCursor 成功后系统接管 blank（会销毁它），不能再用
+                    match SetSystemCursor(blank, ocr) {
+                        Ok(()) => h.saved.push((HCURSOR(copy.0), ocr)),
+                        Err(e) => {
+                            err = Some(format!("换系统指针失败（{}）：{e}", ocr.0));
+                            break;
+                        }
+                    }
+                }
+            }
+            if let Some(e) = err {
+                log::warn!("软件指针：没能把系统指针换成透明的，控制端只能看画面里的指针（不跟手）：{e}");
+                FAILED.store(true, Ordering::Relaxed);
+                restore(&mut h);
+                return false;
+            }
+            log::info!("软件指针：系统的标准指针已换成透明的（{} 种），画面里不再有指针，由控制端画跟手的指针", h.saved.len());
+            *st = Some(h);
+            true
+        }
+
+        fn restore(h: &mut Hidden) {
+            let mut ok = true;
+            for (copy, ocr) in h.saved.drain(..) {
+                if unsafe { SetSystemCursor(copy, ocr) }.is_err() {
+                    ok = false;
+                }
+            }
+            if !ok {
+                // 逐个换回失败：按系统设置重新加载全部指针
+                let _ = unsafe { SystemParametersInfoW(SPI_SETCURSORS, 0, None, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0)) };
+            }
+            let _ = std::fs::remove_file(marker());
+        }
+
+        /// 换回原来的指针
+        pub fn off() {
+            let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(mut h) = st.take() {
+                restore(&mut h);
+                log::info!("软件指针：系统指针已换回原样");
+            }
+        }
+
+        /// 被控端启动时：上次换成透明后没来得及换回（崩溃、被杀），按系统设置重新加载指针
+        pub fn recover() {
+            if marker().exists() {
+                let r = unsafe { SystemParametersInfoW(SPI_SETCURSORS, 0, None, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0)) };
+                log::warn!("上次把系统指针换成透明后没换回（异常退出），已按系统设置重新加载指针：{}", if r.is_ok() { "成功" } else { "失败" });
+                let _ = std::fs::remove_file(marker());
+            }
+        }
+    }
+
+    /// 有几个盯指针的线程在跑（每个会话一个）：最后一个退出时把透明指针换回去
+    static WATCHERS: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
     /// 把一个指针画成带透明度的图。返回（宽, 高, 热点 x, 热点 y, RGBA 像素）
     unsafe fn render(cur: HCURSOR) -> Option<(u32, u32, u32, u32, Vec<u8>)> {
         let mut ii = ICONINFO::default();
@@ -466,6 +619,7 @@ mod imp {
     /// 起一个线程盯着指针：形状变了、显隐变了就告诉控制端
     pub fn watch(stop: Arc<AtomicBool>, send: Box<dyn Fn(String) + Send>, sel: crate::displays::Selection) {
         let _ = std::thread::Builder::new().name("cursor".into()).spawn(move || {
+            WATCHERS.fetch_add(1, Ordering::SeqCst);
             let mut sent: HashSet<u32> = HashSet::new();
             let mut last: Option<(isize, bool, bool)> = None;
             let mut last_id: Option<u32> = None;
@@ -491,8 +645,19 @@ mod imp {
                     // 打字时系统藏起指针，有时连句柄都给空的：那就沿用上一次的形状
                     let reuse = on && typed && ci.hCursor.is_invalid() && last_id.is_some();
                     let showing = reuse || (on && (ci.flags == CURSOR_SHOWING || typed) && !ci.hCursor.is_invalid());
-                    // 指针已经在画面里（软件指针）：对控制端说藏起来，并注明原因（它据此不当成“远端藏了指针”去自动锁鼠）
-                    let inframe = super::in_frame();
+                    // 软件指针：先把系统指针换成透明的（画面里就没有指针了），控制端照常自己画。
+                    // 换不了，或者当前是程序自己画的特殊指针（不在换掉的那批里，照样在画面里）：
+                    // 对控制端说藏起来，并注明原因（它据此不当成“远端藏了指针”去自动锁鼠）
+                    let soft = super::in_frame();
+                    if soft != hide::active() {
+                        if soft {
+                            hide::on();
+                        } else {
+                            hide::off();
+                        }
+                    }
+                    let known = if hide::active() && !ci.hCursor.is_invalid() { hide::cached(ci.hCursor) } else { None };
+                    let inframe = soft && known.is_none() && !(reuse && hide::active());
                     let showing = showing && !inframe;
                     let now = (ci.hCursor.0 as isize, showing, inframe);
                     if last != Some(now) {
@@ -503,7 +668,7 @@ mod imp {
                             send(json!({ "t": "cursor", "hide": true }).to_string());
                         } else if reuse {
                             send(json!({ "t": "cursor", "id": last_id }).to_string());
-                        } else if let Some((w, h, hx, hy, rgba)) = unsafe { render(ci.hCursor) } {
+                        } else if let Some((w, h, hx, hy, rgba)) = known.or_else(|| unsafe { render(ci.hCursor) }) {
                             // 用内容算编号：同一个形状（哪怕句柄不同）只发一次像素
                             let id = rgba.iter().fold(2166136261u32 ^ (w << 16 | h), |acc, b| (acc ^ *b as u32).wrapping_mul(16777619)) ^ (hx << 8 | hy);
                             last_id = Some(id);
@@ -522,6 +687,10 @@ mod imp {
                 }
                 crate::displays::check_landing();
                 std::thread::sleep(Duration::from_millis(30));
+            }
+            // 最后一个会话的线程退出：透明指针换回去（本机的人要看得见指针）
+            if WATCHERS.fetch_sub(1, Ordering::SeqCst) == 1 {
+                hide::off();
             }
         });
     }

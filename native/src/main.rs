@@ -131,6 +131,9 @@ fn run_agent() -> anyhow::Result<()> {
     // 上次是不是非正常退出的（崩溃、被杀）；写下这次的运行标记
     flight::agent_started();
     log::info!("SuperDesk {} 被控端启动：设备码 {}，名称 {}，配置 {}", update::VERSION, cfg.id, cfg.name, config::path().display());
+    // 上次把系统指针换成透明后异常退出、没换回：先恢复（见 cursor.rs 的 hide）
+    #[cfg(windows)]
+    cursor::recover_hidden();
     // 自动化测试时跳过授权检查，免得弹系统设置
     if std::env::var_os("SUPERDESK_NO_PERMS").is_none() {
         perms::check_and_request();
