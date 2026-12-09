@@ -946,12 +946,26 @@ const remote = (() => {
   // 只有软件解码的机器不要（高分辨率、高帧率吃 CPU）；localStorage sd_av1=0 可手动关掉；
   // 某台设备的 AV1 解不出画面时本次打开期间对它不再用（sd_noav1_<设备>）
   const av1Dec = (() => { try { return RTCRtpReceiver.getCapabilities('video').codecs.some((c) => /^video\/av1$/i.test(c.mimeType)); } catch { return false; } })();
-  // 本机解 AV1 是不是硬件解：null = 还没问出来（当作不是）
+  // 本机解 AV1 是不是硬件解：null = 还没问出来（当作不是）。
+  // 先按 WebRTC 问；内核不认这种问法（WebKit 会直接报错）就按普通视频问；都问不出来时，
+  // Safari 内核只在有硬件解码器的机器上才把 AV1 列进 WebRTC 能力里，列了就算硬件解。问的结果（包括问不出来）都记一笔
   let av1Hw = null;
-  try {
-    navigator.mediaCapabilities.decodingInfo({ type: 'webrtc', video: { contentType: 'video/AV1', width: 1920, height: 1080, bitrate: 8e6, framerate: 60 } })
-      .then((r) => { av1Hw = !!(r && r.supported && r.powerEfficient); tele('log', 'av1.probe', { dec: av1Dec, hw: av1Hw }); }).catch(() => {});
-  } catch {}
+  (async () => {
+    const how = [];
+    const ask = async (cfg) => { const r = await navigator.mediaCapabilities.decodingInfo(cfg); return !!(r && r.supported && r.powerEfficient); };
+    let hw = null;
+    if (av1Dec) {
+      try { hw = await ask({ type: 'webrtc', video: { contentType: 'video/AV1', width: 1920, height: 1080, bitrate: 8e6, framerate: 60 } }); how.push('webrtc'); }
+      catch (e) { how.push('webrtc:' + String((e && e.name) || e).slice(0, 40)); }
+      if (hw === null) {
+        try { hw = await ask({ type: 'media-source', video: { contentType: 'video/mp4; codecs="av01.0.08M.08"', width: 1920, height: 1080, bitrate: 8e6, framerate: 60 } }); how.push('mse'); }
+        catch (e) { how.push('mse:' + String((e && e.name) || e).slice(0, 40)); }
+      }
+      if (hw === null && /AppleWebKit/.test(navigator.userAgent) && !/Chrome|Chromium|Edg\//.test(navigator.userAgent)) { hw = true; how.push('webkit'); }
+    }
+    av1Hw = hw === true;
+    tele('log', 'av1.probe', { dec: av1Dec, hw: av1Hw, how: how.join(',') });
+  })();
   const canAv1 = (id) => {
     try { return av1Dec && av1Hw === true && !PREVIEW && !EXTEND && localStorage.getItem('sd_av1') !== '0' && !sessionStorage.getItem('sd_noav1_' + id); } catch { return false; }
   };
@@ -2678,9 +2692,15 @@ const remote = (() => {
     const max = Q_KEYS.every(atTop);
     const sum = $('#r-set-sum');
     const o = p ? profSet() : {};
-    // 没改过档位的模式（办公的默认）按钮上只剩图标，看不出是什么：这时写模式名
+    // 有模式时按钮上始终写“实际分辨率 · 帧率”（比如 4K · 60 帧），码率改过才加上；
+    // 分辨率按画面实际的高度说（上限选“原生”或对方屏幕比上限小时，说的是真的在看的那个），还没出画面时先写选的那一档
+    const resNow = () => {
+      const h = (video && video.videoHeight) || 0;
+      if (!h) { const e = $('#r-res'), op = e.options[e.selectedIndex]; return (op && op.dataset.s) || ''; }
+      return h >= 2100 ? '4K' : h >= 1400 ? '2K' : h + 'p';
+    };
     const q = !p ? Q_KEYS.map(txt).filter(Boolean).join(' · ') || '画质'
-      : [('q' in o) && txt('#r-quality'), (p === 'game' || 'fps' in o) && `${effFps()} 帧`, ('res' in o) && txt('#r-res')].filter(Boolean).join(' · ') || (p === 'game' ? '游戏' : '办公');
+      : [resNow(), `${effFps()} 帧`, ('q' in o) && txt('#r-quality')].filter(Boolean).join(' · ');
     const ico = $('#r-set-ico');
     if (ico && ico.dataset.p !== p) { ico.dataset.p = p; ico.innerHTML = MODE_ICON[p] || ''; }
     if (p) {
@@ -2773,6 +2793,7 @@ const remote = (() => {
     };
     video.addEventListener('resize', apply);
     addEventListener('resize', apply);
+    video.addEventListener('resize', () => setSummary());   // 按钮上写的是实际分辨率
     apply();
   }
   // 把远端电脑的屏幕切到另一个分辨率（被控端支持时才显示这一项）

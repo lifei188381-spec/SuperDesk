@@ -1,8 +1,9 @@
 <script setup>
 // 一台设备的卡片：对方的桌面壁纸做封面（没有壁纸时是按系统画的底图），下面是名字、设备码、状态和操作。
+// 双击卡片直接以办公模式连接。无线副屏、远程开机的设置不在网页端做（客户端里有）；已经设好远程开机的离线设备仍可以点“开机”。
 // 只负责显示和把点击报给上层；连接、开机、收藏这些动作都在 DevicesTab 里做。
 import { ref, computed, watch, onMounted, onBeforeUnmount } from 'vue';
-import { NButton, NDropdown } from 'naive-ui';
+import { NButton } from 'naive-ui';
 import { fmtCode, ago } from '@/common/fmt';
 import { st } from './sig';
 import { osKind, OS_LABEL } from './icons';
@@ -11,20 +12,12 @@ import SvgIcon from './SvgIcon.vue';
 import OsCover from '@/common/OsCover.vue';
 
 const props = defineProps({ d: { type: Object, required: true }, waking: Boolean, tick: { type: Number, default: 0 } });
-const emit = defineEmits(['connect', 'wake', 'wol', 'fav', 'copy', 'pass']);
+const emit = defineEmits(['connect', 'wake', 'fav', 'copy', 'pass']);
 
 const os = computed(() => osKind(props.d.platform));
 const wall = computed(() => wallOf(props.d));
-const canManage = computed(() => props.d.mine || props.d.admin);            // 自己的设备或管理员：能设置远程开机
 // 别人的设备：对方版本太旧就不支持凭密码访问
 const blocked = computed(() => (props.d.online && (props.d.guestOk === false || props.d.gp === false) ? '对方的客户端版本太旧，请让对方先升级' : ''));
-// 能当无线副屏的主电脑：Mac，或者 0.12.69 起的 Windows（老版本的 Windows 被控端会把副屏的尺寸套到自己的显示器上）
-const verGe = (v, min) => {
-  const a = String(v || '').split('.').map((x) => parseInt(x, 10) || 0), b = min.split('.').map(Number);
-  for (let i = 0; i < b.length; i++) if ((a[i] || 0) !== b[i]) return (a[i] || 0) > b[i];
-  return true;
-};
-const extOk = computed(() => os.value === 'macos' || (os.value === 'windows' && verGe(props.d.version, '0.12.69')));
 const stateText = computed(() => (props.d.self ? '本机' : props.d.online ? '在线' : '离线'));
 const owner = computed(() => (props.d.mine ? '' : props.d.admin ? '管理员可见' : props.d.tag || '别人的设备'));
 const net = computed(() => [props.d.lan, props.d.via ? '经 ' + props.d.via + ' 桥接' : ''].filter(Boolean).join(' · '));
@@ -35,13 +28,11 @@ const when = computed(() => {
   if (d.last) out.push('上次连接 ' + ago(d.last));
   return out.join(' · ');
 });
-const menu = computed(() => {
-  const m = [{ label: '复制设备码', key: 'copy' }, { label: props.d.fav ? '取消收藏' : '收藏（排到最前面）', key: 'fav' }];
-  // 别人的设备：客户端里记住的密码不对了，或者想换一个，从这里重新输入
-  if (canManage.value) m.push({ label: '远程开机设置' + (props.d.wolRelay ? '（经 ' + props.d.wolRelay + '）' : ''), key: 'wol' });
-  return m;
-});
-const onMenu = (k) => emit(k);
+// 双击卡片（按钮以外的地方）：直接以办公模式连接
+const quick = (e) => {
+  if (props.d.self || !props.d.online || blocked.value || (e.target.closest && e.target.closest('button, a, .sel-text'))) return;
+  emit('connect', 'office', false);
+};
 
 // 封面懒加载：卡片快滚到眼前了才去取壁纸
 const root = ref(null), seen = ref(false);
@@ -58,7 +49,7 @@ watch(seen, (v) => { if (!v) return; wantWall(props.d); wallT = setInterval(() =
 </script>
 
 <template>
-  <article ref="root" class="dc" :class="{ off: !d.online, self: d.self }">
+  <article ref="root" class="dc" :class="{ off: !d.online, self: d.self, quick: d.online && !d.self && !blocked }" @dblclick="quick">
     <div class="cover" :class="'os-' + os">
       <img v-if="wall" :src="wall" alt="" decoding="async" draggable="false">
       <os-cover v-else :os="os" />
@@ -70,30 +61,30 @@ watch(seen, (v) => { if (!v) return; wantWall(props.d); wallT = setInterval(() =
     <div class="body">
       <div class="t1">
         <b class="ell" :title="d.remark && d.name && d.remark !== d.name ? d.title + '（设备名：' + d.name + '）' : d.title">{{ d.title }}</b>
+        <span v-if="d.version" class="ver">v{{ d.version }}</span>
         <span v-if="owner" class="chip">{{ owner }}</span>
       </div>
-      <div class="t2"><span class="mono sel-text" :title="d.fp ? '身份指纹 ' + d.fp : ''">{{ fmtCode(d.id) }}</span><span v-if="d.version" class="ver">v{{ d.version }}</span></div>
-      <div class="meta">
-        <div v-if="net" :title="net"><svg-icon name="globe" :size="13" /><span class="ell">{{ net }}</span></div>
-        <div v-if="when" :title="when"><svg-icon name="clock" :size="13" /><span class="ell">{{ when }}</span></div>
+      <div class="t2">
+        <span class="mono sel-text" :title="d.fp ? '身份指纹 ' + d.fp : ''">{{ fmtCode(d.id) }}</span>
+        <button type="button" class="cp" title="复制设备码" aria-label="复制设备码" @click="emit('copy')"><svg-icon name="copy" :size="13" /></button>
+      </div>
+      <div class="meta" :title="[net, when].filter(Boolean).join(' · ')">
+        <span v-if="net" class="mi"><svg-icon name="globe" :size="13" /><span class="ell">{{ net }}</span></span>
+        <span v-if="when" class="mi"><svg-icon name="clock" :size="13" /><span class="ell">{{ when }}</span></span>
       </div>
       <div class="acts">
-        <template v-if="d.self"><span class="note">{{ extOk ? '本机 · 在其他设备点「副屏」可无线扩展此屏幕' : '这是你正在用的这台电脑，不能连接自己' }}</span></template>
+        <template v-if="d.self"><span class="note">这是你正在用的这台电脑，不能连接自己</span></template>
         <template v-else-if="d.online">
           <n-button class="go" type="primary" size="small" :disabled="!!blocked" :title="blocked || '办公：优先清晰度，文字锐利'" @click="emit('connect', 'office', false)"><template #icon><svg-icon name="office" :size="15" /></template>办公</n-button>
           <n-button size="small" :disabled="!!blocked" :title="blocked || '游戏：优先帧率'" @click="emit('connect', 'game', false)"><template #icon><svg-icon name="game" :size="15" /></template>游戏</n-button>
           <n-button size="small" :disabled="!!blocked" :title="blocked || '观看：只看画面，不发送键盘鼠标'" @click="emit('connect', 'office', true)"><template #icon><svg-icon name="eye" :size="15" /></template>观看</n-button>
-          <n-button v-if="extOk" size="small" :disabled="!!blocked" :title="blocked || '无线副屏：把当前设备作为这台电脑的无线扩展显示器'" @click="emit('connect', 'extend', false)"><template #icon><svg-icon name="vdisplay" :size="15" /></template>副屏</n-button>
         </template>
         <template v-else-if="d.wol">
           <n-button class="go" type="primary" ghost size="small" :loading="waking" :disabled="waking" :title="'让“' + d.wolRelay + '”代发开机信号（这台电脑要开启网络唤醒）'" @click="emit('wake')"><template #icon><svg-icon name="power" :size="15" /></template>远程开机</n-button>
         </template>
         <template v-else>
-          <span class="note">{{ canManage ? '设备离线。绑定一台同局域网的设备后可以远程开机' : '设备离线' }}</span>
+          <span class="note">设备离线</span>
         </template>
-        <n-dropdown v-if="!d.self" trigger="click" placement="bottom-end" :options="menu" @select="onMenu">
-          <n-button size="small" quaternary class="more" title="更多" aria-label="更多"><template #icon><svg-icon name="more" :size="17" /></template></n-button>
-        </n-dropdown>
       </div>
     </div>
   </article>
@@ -130,13 +121,16 @@ watch(seen, (v) => { if (!v) return; wantWall(props.d); wallT = setInterval(() =
 .t1 b{font-size:15px;font-weight:600;flex:0 1 auto}
 .t1 .chip{flex:none}
 .dc.off .t1 b{color:var(--muted)}
-.t2{display:flex;align-items:baseline;gap:10px;font-size:13px;color:var(--muted);letter-spacing:.3px}
-.ver{font-size:11.5px;color:var(--gold);letter-spacing:0}
-.meta{display:flex;flex-direction:column;gap:2px;min-height:38px;font-size:12px;color:var(--muted)}
-.meta > div{display:flex;align-items:center;gap:6px;min-width:0}
+.t2{display:flex;align-items:center;gap:4px;font-size:13px;color:var(--muted);letter-spacing:.3px}
+.cp{flex:none;display:inline-flex;align-items:center;justify-content:center;width:22px;height:22px;border:0;border-radius:6px;background:none;color:var(--faint);cursor:pointer;transition:background .15s,color .15s}
+.cp:hover,.cp:focus-visible{background:var(--line);color:var(--fg)}
+.ver{flex:none;font-size:11.5px;color:var(--gold);letter-spacing:0}
+.meta{display:flex;align-items:center;gap:12px;min-height:18px;min-width:0;font-size:12px;color:var(--muted)}
+.meta .mi{display:flex;align-items:center;gap:5px;min-width:0}
+.meta .mi:first-child{flex:0 1 auto}
+.meta .mi:last-child{flex:1 1 0}
 .meta .ic{color:var(--faint)}
 .acts{margin-top:auto;padding-top:8px;display:flex;flex-wrap:wrap;align-items:center;gap:7px;min-width:0}
 .acts .go{flex:1 0 auto}
-.acts .more{margin-left:auto;flex:none;padding:0 6px}
 .note{flex:1;min-width:0;font-size:12px;line-height:1.5;color:var(--faint)}
 </style>

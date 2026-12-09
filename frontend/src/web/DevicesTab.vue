@@ -7,7 +7,6 @@ import { NInput, NButton, NSpin } from 'naive-ui';
 import { st, devices, isAdmin, SELF_ID, openRemote, call, toggleFav, api } from './sig';
 import { message, dialog, errText, copyText } from './ui';
 import { fmtCode, digits, lsGet, lsSet } from '@/common/fmt';
-import WolSetup from '@/common/WolSetup.vue';
 import DeviceCard from './DeviceCard.vue';
 import SvgIcon from './SvgIcon.vue';
 
@@ -103,9 +102,8 @@ function askPass(d, mode, view) {
 }
 
 // ---------- 远程开机 ----------
-// 由手动绑定（测试通过）的代发设备发开机信号；在“远程开机设置”里选设备、测试、绑定
-const waking = ref({}), wolDev = ref(null), wolShow = ref(false);
-const setupWol = (d) => { wolDev.value = d; wolShow.value = true; };
+// 由手动绑定（测试通过）的代发设备发开机信号。绑定在客户端里做，网页端只管点“开机”
+const waking = ref({});
 async function wake(d) {
   if (waking.value[d.id]) return;
   waking.value = { ...waking.value, [d.id]: true };
@@ -178,11 +176,10 @@ async function wake(d) {
 
     <div v-else class="grid">
       <device-card v-for="d in list" :key="d.id" :d="d" :waking="!!waking[d.id]" :tick="tick"
-        @connect="(mode, view) => connect(d, mode, view)" @wake="wake(d)" @wol="setupWol(d)" @fav="toggleFav(d)"
+        @connect="(mode, view) => connect(d, mode, view)" @wake="wake(d)" @fav="toggleFav(d)"
         @copy="copyText(d.id, '设备码已复制')" @pass="askPass(d, 'office', false)" />
     </div>
 
-    <wol-setup v-model:show="wolShow" :device="wolDev" :call="call" />
   </div>
 </template>
 
