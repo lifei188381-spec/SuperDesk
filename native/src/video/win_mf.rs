@@ -1492,7 +1492,7 @@ struct MfEncoder {
     readback: String,
     /// 编的是 H.264 还是 H.265
     format: Codec,
-    /// 输出是 AV1（只有编码器自测用）
+    /// 输出是 AV1（没有 H.264 / H.265 那样的参数集要补，档次也不用设）
     av1: bool,
     /// 创建这个编码器的激活对象：用完要 ShutdownObject，显卡驱动里的编码会话才会真正释放
     /// （以前不释放，重建几次之后 Intel 核显的编码器就不再响应，画面卡住）
@@ -1689,7 +1689,7 @@ fn obu_list(d: &[u8]) -> String {
 /// AV1 实编自测：1080p60、8M，30 帧会动的画面，第 21 帧要一次关键帧
 fn av1_trial() -> String {
     let (w, h, n) = (1920usize, 1080usize, 30usize);
-    let mut enc = match MfEncoder::new_with(w as u32, h as u32, 60, 8000, Codec::H264, true) {
+    let mut enc = match MfEncoder::new(w as u32, h as u32, 60, 8000, Codec::Av1) {
         Ok(e) => e,
         Err(e) => return format!("AV1 实编：建不起来（{e:#}）"),
     };
@@ -1787,10 +1787,10 @@ fn set_codec_bool(codec: &ICodecAPI, api: &windows::core::GUID, v: bool) {
 
 impl MfEncoder {
     fn new(width: u32, height: u32, fps: u32, kbps: u32, format: Codec) -> Result<Self> {
-        Self::new_with(width, height, fps, kbps, format, false)
+        Self::new_with(width, height, fps, kbps, format, format == Codec::Av1)
     }
 
-    /// av1：输出改成 AV1（这时 format 不起作用）。现在只有编码器自测（probe_encoders）用，会话还不走这条路
+    /// av1：输出是 AV1（format 也是 Codec::Av1）
     fn new_with(width: u32, height: u32, fps: u32, kbps: u32, format: Codec, av1: bool) -> Result<Self> {
         let input = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: MFVideoFormat_NV12 };
         let subtype = if av1 { FORMAT_AV1 } else if format == Codec::H265 { MFVideoFormat_HEVC } else { MFVideoFormat_H264 };
@@ -2093,7 +2093,19 @@ fn has_param_sets(d: &[u8], format: Codec) -> bool {
     match format {
         Codec::H264 => has_sps(d),
         Codec::H265 => d.windows(4).any(|w| w[0] == 0 && w[1] == 0 && w[2] == 1 && matches!((w[3] >> 1) & 0x3f, 32 | 33)),
+        // AV1 的关键帧自带序列头（实测 NVIDIA 的编码器如此），没有要补的
+        Codec::Av1 => true,
     }
+}
+
+/// 这台机器能不能硬件编 AV1。走显卡直编的机器直接问显卡；其余的看编码器清单里的实编自测
+///（子进程里真编过 30 帧、出了帧、没出错才算；清单还没问完时先当不能，下一个会话再看）
+#[cfg(not(feature = "win7"))]
+pub fn av1_available() -> bool {
+    if let Some(ok) = win_nv::av1_direct() {
+        return ok;
+    }
+    encoder_inventory().iter().any(|l| l.starts_with("AV1 实编：") && !l.contains("建不起来") && !l.contains("出错") && !l.contains("出 0 帧"))
 }
 
 /// 这台机器的显卡能不能硬件编 H.265：真的建一个小编码器试试（结果缓存）
@@ -2279,7 +2291,7 @@ impl WinPipeline {
         log::info!(
             "Windows 流水线：{width}x{height} @{fps}fps {kbps}kbps，{}编码 {}",
             if enc.hardware { "硬件" } else { "软件" },
-            if format == Codec::H265 { "H.265" } else { "H.264" }
+            format.label()
         );
         let fixed_rate = FIXED_RATE.lock().unwrap().contains(&enc.name);
         Ok(Self {

@@ -217,6 +217,19 @@
             <span id="r-c444-why" class="c4-why" role="tooltip"></span>
           </span>
         </div>
+        <!-- 编码：自动 / AV1。AV1 同画质码率更低，对方要有能硬件编 AV1 的显卡、本机浏览器要能解；用不了时置灰，ⓘ 看原因。
+             和真彩不同时用（AV1 不编 4:4:4）。逻辑见 app.js 的 av1UI -->
+        <div id="r-av1-row" class="tb-line">
+          <span><svg class="mi" viewBox="0 0 24 24"><path d="M4 7h10M4 12h16M4 17h7"/><path d="M17.5 15.5 20 18l-2.5 2.5"/></svg>编码</span>
+          <span id="r-av1-seg" class="tb-seg c444-seg" role="radiogroup" aria-label="编码">
+            <label title="自动：优先 H.265，对方或本机不支持时用 H.264"><input type="radio" name="r-av1-seg" id="r-av1-std" value="std" checked><span>自动</span></label>
+            <label id="r-av1-lab" title="AV1：同样的画质码率低两三成，带宽紧时更清楚；对方要有新显卡。切换时会重连一次，本机记住"><input type="radio" name="r-av1-seg" id="r-av1" value="av1"><span>AV1 省带宽</span></label>
+          </span>
+          <span id="r-av1-tip" class="c4-tip" tabindex="0" role="button" aria-label="AV1 的说明" hidden>
+            <svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="6.5"/><path d="M8 7.2v4M8 4.9v.1"/></svg>
+            <span id="r-av1-why" class="c4-why" role="tooltip"></span>
+          </span>
+        </div>
         <!-- 画面在本机怎么摆：适应窗口（等比缩放铺满，对方分辨率低时放大）/ 原始大小（一个像素对一个像素，放不下才缩小）。只改本机显示，不动对方 -->
         <label id="r-scale-row"><span><svg class="mi" viewBox="0 0 24 24"><rect x="3" y="4.5" width="18" height="15" rx="2"/><path d="M13.5 8.5H17V12M10.5 15.5H7V12"/></svg>本机显示</span>
           <button id="r-scale" type="button" title="适应窗口"><svg class="i-fit" viewBox="0 0 16 16"><path d="M9.5 2.5h4v4M13.5 2.5l-4.5 4.5M6.5 13.5h-4v-4M2.5 13.5 7 9"/></svg><b class="i-one">1:1</b><span class="t-fit">适应窗口</span><span class="t-one">原始大小</span></button>

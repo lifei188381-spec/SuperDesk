@@ -456,6 +456,7 @@ html:not(.mobile) .bar:has(#r-tabs:not([hidden])) { border-bottom: 2px solid var
 .c444-seg #r-c444:checked + span .c4-i { stroke: #ffb347; -webkit-text-fill-color: initial; }
 /* 用不了：置灰、点不了 */
 .c444-seg label.off { cursor: not-allowed; }
+.c444-seg #r-av1:checked + span { color: #8fd3ff; }
 .c444-seg label.off span, .c444-seg label.off:hover input:not(:checked) + span { color: #5b6370; opacity: .55; }
 /* ⓘ：悬停 / 获得焦点 / 手机上点开（.show）时显示原因 */
 .bar .c4-tip { position: relative; flex: none; display: inline-grid; place-items: center; width: 22px; height: 22px; border-radius: 50%; color: var(--gold); cursor: help; outline: none; }

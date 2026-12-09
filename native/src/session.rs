@@ -13,7 +13,7 @@ use rtc::rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication
 use rtc::sansio::Protocol;
 use rtc::media::Sample;
 use rtc::media_stream::MediaStreamTrack;
-use rtc::peer_connection::configuration::media_engine::{MediaEngine, MIME_TYPE_H264, MIME_TYPE_HEVC};
+use rtc::peer_connection::configuration::media_engine::{MediaEngine, MIME_TYPE_AV1, MIME_TYPE_H264, MIME_TYPE_HEVC};
 use rtc::peer_connection::configuration::RTCConfigurationBuilder;
 use rtc::peer_connection::sdp::RTCSessionDescription;
 use rtc::peer_connection::transport::RTCIceCandidateInit;
@@ -329,7 +329,7 @@ async fn run_inner(
         "ice": ice.iter().flat_map(|s| s.urls.clone()).collect::<Vec<_>>(),
         "server": crate::signaling::effective_server(),
         "mode": opts["mode"], "fps": opts["fps"], "kbps": opts["kbps"], "res": opts["res"],
-        "h265": opts["h265"], "h265wc": opts["h265wc"], "c444": opts["c444"], "view": opts["view"], "guest": opts["_guest"],
+        "h265": opts["h265"], "h265wc": opts["h265wc"], "av1": opts["av1"], "c444": opts["c444"], "view": opts["view"], "guest": opts["_guest"],
     }));
     let fb = |typ: &str, parameter: &str| RTCPFeedback { typ: typ.into(), parameter: parameter.into() };
     // 编码格式：控制端声明能解 H.265（opts.h265）、本机又能硬件编时用 H.265，否则 H.264。
@@ -375,7 +375,7 @@ async fn run_inner(
     if c444_want {
         log::info!("控制端要真彩：{}", match c444_codec {
             Some(video::Codec::H265) => "用 H.265 4:4:4".to_string(),
-            Some(video::Codec::H264) => "用 H.264 4:4:4".to_string(),
+            Some(_) => "用 H.264 4:4:4".to_string(),
             None => format!("不启用（{c444_why}）"),
         });
         diag.always("c444", "sess.c444", "info", json!({
@@ -389,16 +389,28 @@ async fn run_inner(
     if let Some(c) = c444_codec {
         video_codec = c;
     }
+    // AV1：控制端要（opts.av1：它的 WebRTC 能解、用户也选了）、本机又能硬件编时用，走标准的 AV1 视频轨，不装外壳。
+    // 这一场用了真彩就不用它（AV1 不编 4:4:4）。本机能不能编每次都查（结果缓存）并告诉控制端，它的选项能提前置灰
+    let av1_can = opts["noVideo"] != true && tokio::task::spawn_blocking(video::av1_available).await.unwrap_or(false);
+    let av1 = av1_can && opts["av1"] == true && c444_codec.is_none();
+    let (hevc, wrap) = if av1 { (false, false) } else { (hevc, wrap) };
+    if av1 {
+        video_codec = video::Codec::Av1;
+        log::info!("控制端要 AV1：用 AV1");
+    } else if opts["av1"] == true {
+        log::info!("控制端要 AV1：不启用（{}）", if c444_codec.is_some() { "这一场用真彩" } else { "本机不能硬件编 AV1" });
+    }
     let codec = RTCRtpCodecParameters {
         rtp_codec: RTCRtpCodec {
-            mime_type: if hevc { MIME_TYPE_HEVC } else { MIME_TYPE_H264 }.to_owned(),
+            mime_type: if av1 { MIME_TYPE_AV1 } else if hevc { MIME_TYPE_HEVC } else { MIME_TYPE_H264 }.to_owned(),
             clock_rate: 90000,
             channels: 0,
             // H.265 不写 level-id：rtc 要求两边都写了的参数必须完全相同，各家浏览器报的 level 不一样
-            sdp_fmtp_line: if hevc { "profile-id=1;tier-flag=0;tx-mode=SRST" } else { "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f" }.to_owned(),
+            // AV1 只写档次：级别各家浏览器报的不一样（同上）
+            sdp_fmtp_line: if av1 { "profile=0" } else if hevc { "profile-id=1;tier-flag=0;tx-mode=SRST" } else { "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f" }.to_owned(),
             rtcp_feedback: vec![fb("nack", ""), fb("nack", "pli"), fb("ccm", "fir")],
         },
-        payload_type: if hevc { 126 } else { 102 },
+        payload_type: if av1 { 45 } else if hevc { 126 } else { 102 },
         ..Default::default()
     };
     // 前向纠错（FlexFEC）：控制端不支持时应答里不会有，等于没开；SUPERDESK_NO_FEC=1 可强制关掉（对比测试用）
@@ -513,6 +525,7 @@ async fn run_inner(
         c444_fmt: c444_caps.as_ref().ok().copied().unwrap_or_default(),
         c444_on: AtomicBool::new(c444_codec.is_some()),
         c444_why: std::sync::Mutex::new(c444_why),
+        av1_can,
         fec,
         ..Default::default()
     });
@@ -732,6 +745,8 @@ struct Live {
     c444_fmt: (bool, bool),
     c444_on: AtomicBool,
     c444_why: std::sync::Mutex<String>,
+    /// 本机能不能硬件编 AV1（发给控制端，选项上显示）
+    av1_can: bool,
     /// 前向纠错的保护比例（自动码率按丢包率调）
     fec: Arc<crate::netq::FecCtl>,
     /// 最近的往返时间（毫秒）、平滑后的丢包率（千分比），视频线程据此限制关键帧频率、决定帧率
@@ -768,6 +783,7 @@ impl Default for Live {
             c444_fmt: (false, false),
             c444_on: AtomicBool::new(false),
             c444_why: Default::default(),
+            av1_can: false,
             fec: Default::default(),
             rtt_ms: AtomicU32::new(0),
             loss_permille: AtomicU32::new(0),
@@ -919,7 +935,7 @@ async fn rate_control(
             log::debug!("线路：{msg}");
             // 采集 / 编码的报错、流水线说明：只在变了的时候常开报一条（每 2 秒一条的 hstat 仍只在开着诊断时发）
             let (err, pipe) = (msg["err"].as_str().unwrap_or_default(), msg["pipe"].as_str().unwrap_or_default());
-            let codec_name = if live.codec == video::Codec::H265 { "H.265" } else { "H.264" };
+            let codec_name = live.codec.label();
             if err != seen_err {
                 seen_err = err.to_string();
                 if !err.is_empty() {
@@ -1044,7 +1060,8 @@ async fn input_loop(
                 let mut hello = host_state(&live);
                 hello["t"] = json!("host");
                 hello["ver"] = json!(crate::update::VERSION);
-                hello["codec"] = json!(if live.codec == video::Codec::H265 { "H.265" } else { "H.264" });
+                hello["codec"] = json!(live.codec.label());
+                hello["av1"] = json!({ "can": live.av1_can, "on": live.codec == video::Codec::Av1 });
                 hello["wrap"] = json!(live.wrap);
                 let _ = dc.send_text(&hello.to_string()).await;
                 let _ = dc.send_text(&display_info(&sel, &sid, None).to_string()).await;

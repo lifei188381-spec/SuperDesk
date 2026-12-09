@@ -24,6 +24,29 @@ mod nvenc;
 pub enum Codec {
     H264,
     H265,
+    /// 同画质下码率比 H.265 再省两三成，要新显卡才能硬件编（NVIDIA RTX 40 系、Intel Arc、AMD RX 7000 起）。
+    /// 控制端要了、本机又能硬件编时才用；不做 4:4:4
+    Av1,
+}
+impl Codec {
+    pub fn label(self) -> &'static str {
+        match self {
+            Codec::H264 => "H.264",
+            Codec::H265 => "H.265",
+            Codec::Av1 => "AV1",
+        }
+    }
+}
+
+/// 本机能不能硬件编 AV1（结果缓存；可用环境变量 SUPERDESK_NO_AV1=1 关掉）
+pub fn av1_available() -> bool {
+    if std::env::var_os("SUPERDESK_NO_AV1").is_some() {
+        return false;
+    }
+    #[cfg(all(windows, not(feature = "win7")))]
+    return win_mf::av1_available();
+    #[allow(unreachable_code)]
+    false
 }
 
 /// 本机能不能硬件编 H.265（结果缓存；可用环境变量 SUPERDESK_NO_HEVC=1 关掉）
@@ -151,6 +174,22 @@ pub fn open(max_height: u32, fps: u32, kbps: u32, codec: Codec, c444: bool) -> a
         }
     }
     let _ = c444;
+    // AV1 只走硬件编码，建不起来就报错（格式已经和控制端谈定）。走显卡直编的机器上面已经试过了：
+    // 不退到 Media Foundation 的 AV1（那会把 NVIDIA 的编码组件加载进进程，之后显卡直编的会话都开不了）
+    if codec == Codec::Av1 {
+        #[cfg(all(windows, not(feature = "win7")))]
+        {
+            if win_mf::win_nv::av1_direct().is_some() {
+                anyhow::bail!("显卡直编的 AV1 编码器建不起来");
+            }
+            let (w, h) = capture::target_size(native, max_height);
+            return Ok(Box::new(win_mf::WinPipeline::new(w, h, fps, kbps, codec)?));
+        }
+        #[allow(unreachable_code)]
+        {
+            anyhow::bail!("本机不支持 AV1 编码");
+        }
+    }
     // H.265 只走硬件编码；建不起来就报错（码流格式已经和控制端谈定，不能悄悄换成 H.264）
     if codec == Codec::H265 {
         #[cfg(target_os = "macos")]

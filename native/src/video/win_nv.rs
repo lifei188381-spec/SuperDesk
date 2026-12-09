@@ -72,6 +72,27 @@ pub fn hevc_direct() -> Option<bool> {
     })
 }
 
+/// 走显卡直编的机器能不能编 AV1：直接问 NVENC（驱动要支持接口 12.0、显卡要能编）。None = 这台机器不走显卡直编
+pub fn av1_direct() -> Option<bool> {
+    static C: OnceLock<Option<bool>> = OnceLock::new();
+    *C.get_or_init(|| {
+        if disabled() || caps().is_err() {
+            return None;
+        }
+        match new_device().and_then(|(d, _)| nvenc::av1_ok(&d)) {
+            Ok(ok) => {
+                log::info!("显卡直编：AV1 {}", if ok { "能编" } else { "不能编" });
+                Some(ok)
+            }
+            Err(e) => {
+                // 问不出来也不去建 Media Foundation 的那个（原因同上），当作不能编
+                log::warn!("显卡直编：查询 AV1 能力出错（{e:#}），这台机器不用 AV1");
+                Some(false)
+            }
+        }
+    })
+}
+
 /// 默认显卡上建一个 D3D 设备（查询能力用；采集给不出显卡设备时编码也用它）
 fn new_device() -> Result<(ID3D11Device, ID3D11DeviceContext)> {
     let (mut dev, mut ctx) = (None, None);
@@ -355,7 +376,11 @@ struct NvState {
 impl NvState {
     fn new(w: u32, h: u32, fps: u32, kbps: u32, codec: Codec, c444: bool) -> Result<Self> {
         let sub = GpuSub::new(w, h, fps)?;
-        let nc = if codec == Codec::H265 { NvCodec::H265 } else { NvCodec::H264 };
+        let nc = match codec {
+            Codec::H264 => NvCodec::H264,
+            Codec::H265 => NvCodec::H265,
+            Codec::Av1 => NvCodec::Av1,
+        };
         let enc = match NvEncoder::new(&sub.device, w, h, fps, kbps, nc, c444) {
             Ok(e) => e,
             // 不是“不支持”的失败：带上这个设备是哪块显卡、什么驱动，事后才查得出原因
