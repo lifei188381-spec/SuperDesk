@@ -21,8 +21,20 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_SAMPLE_DESC,
 };
 
-/// 编码器的输入纹理轮着用几张：异步编码器喂进去之后可能还没读完，不能马上覆盖同一张
+/// 编码器的输入纹理先建几张、最多几张。异步编码器开头会连要好几帧，手里可能同时压着好几张没读的样本，
+/// 所以挑纹理时看引用计数：样本还在编码器手里的那张不覆盖，都被占着就再建一张（见 pick_slot）
 const RING: usize = 4;
+const RING_MAX: usize = 12;
+
+/// COM 对象当前的引用计数（AddRef 再 Release，Release 的返回值就是现在的计数）
+fn refcount(t: &ID3D11Texture2D) -> u32 {
+    unsafe {
+        let raw = t.as_raw();
+        let vt = *(raw as *const *const windows::core::IUnknown_Vtbl);
+        ((*vt).AddRef)(raw);
+        ((*vt).Release)(raw)
+    }
+}
 
 /// 这条路“硬性”失败（编码器不认显卡纹理、喂纹理报错）之后多久内不再试：之后的会话直接走读回，过一阵自动再试
 const OFF_RETRY: Duration = Duration::from_secs(600);
@@ -67,6 +79,8 @@ pub(super) struct D3dSub {
     vp: Option<(ID3D11VideoProcessorEnumerator, ID3D11VideoProcessor, (u32, u32), Vec<ID3D11VideoProcessorOutputView>)>,
     views: Vec<(usize, ID3D11Texture2D, ID3D11VideoProcessorInputView)>,
     ring: Vec<ID3D11Texture2D>,
+    /// 每张纹理“没被编码器占着”时的引用计数（池子和输出视图各持一个，建好输出视图后量出来）
+    ring_base: Vec<u32>,
     slot: usize,
     out: (u32, u32),
     /// 内存画面先传到这张来源尺寸的 BGRA 纹理上
@@ -133,6 +147,7 @@ impl D3dSub {
                 vp: None,
                 views: Vec::new(),
                 ring,
+                ring_base: Vec::new(),
                 slot: 0,
                 out: (out_w, out_h),
                 upload: None,
@@ -208,6 +223,10 @@ impl D3dSub {
         crate::video::note_wait(t2 - t0);
         let r = match (tex, bgra) {
             (Some(tex), _) => {
+                // 比自己的设备还旧的帧（新设备上还没出过帧，Hub 里留的是旧设备的）：当作没新画面，别反复重建
+                if gen < self.dev_gen {
+                    return Got::Timeout;
+                }
                 if gen != self.dev_gen {
                     return Got::NewDevice;
                 }
@@ -247,6 +266,42 @@ impl D3dSub {
     }
 
     /// 视频处理器：BGRA（全范围 RGB）→ NV12（BT.601 有限范围，和读回流水线的 CPU 转换一致），需要时顺带缩放。
+    /// 挑一张编码器手里没有的 NV12 纹理（引用计数回到基准值）。都被占着就再建一张（最多 RING_MAX 张），
+    /// 到上限了只能覆盖轮到的那张并记一次（画面可能跳一帧，不会出错）
+    fn pick_slot(&mut self) -> Result<usize> {
+        let n = self.ring.len();
+        let free = (0..n).map(|i| (self.slot + i) % n).find(|&k| self.ring_base.get(k).is_some_and(|&b| refcount(&self.ring[k]) <= b));
+        let slot = match free {
+            Some(k) => k,
+            None if n < RING_MAX => unsafe {
+                let mut d = D3D11_TEXTURE2D_DESC::default();
+                self.ring[0].GetDesc(&mut d);
+                let t = make_tex(&self.device, self.out.0, self.out.1, DXGI_FORMAT_NV12, d.BindFlags as u32).context("加建 NV12 纹理")?;
+                let (e, _, _, ovs) = self.vp.as_mut().ok_or_else(|| anyhow!("视频处理器还没建"))?;
+                let od = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+                    ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
+                    Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 { Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 } },
+                };
+                let mut ov = None;
+                self.vdev.CreateVideoProcessorOutputView(&t, &*e, &od, Some(&mut ov)).context("建 NV12 输出视图")?;
+                ovs.push(ov.ok_or_else(|| anyhow!("建 NV12 输出视图失败"))?);
+                self.ring_base.push(refcount(&t));
+                self.ring.push(t);
+                log::debug!("显卡直送：编码器手里压着 {n} 张纹理，加建到 {} 张", n + 1);
+                n
+            },
+            None => {
+                static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                if !WARNED.swap(true, Ordering::Relaxed) {
+                    log::warn!("显卡直送：编码器手里压着全部 {n} 张纹理，只能覆盖其中一张（画面可能跳一帧）");
+                }
+                self.slot % n
+            }
+        };
+        self.slot = (slot + 1) % self.ring.len();
+        Ok(slot)
+    }
+
     /// 写到轮换的下一张 NV12 纹理上并返回它
     fn convert(&mut self, src: &ID3D11Texture2D, sw: u32, sh: u32) -> Result<ID3D11Texture2D> {
         let (vdev, vctx) = (self.vdev.clone(), self.vctx.clone());
@@ -291,9 +346,10 @@ impl D3dSub {
                     vdev.CreateVideoProcessorOutputView(t, &e, &od, Some(&mut ov)).context("建 NV12 输出视图")?;
                     ovs.push(ov.ok_or_else(|| anyhow!("建 NV12 输出视图失败"))?);
                 }
+                self.ring_base = self.ring.iter().map(refcount).collect();
                 self.vp = Some((e, p, (sw, sh), ovs));
             }
-            let (e, p, _, ovs) = self.vp.clone().unwrap();
+            let (e, p, _, _) = self.vp.clone().unwrap();
             // 来源在“不带指针”和“画上指针”两张纹理之间换：输入视图按纹理缓存
             let k = src.as_raw() as usize;
             let iv = match self.views.iter().find(|v| v.0 == k) {
@@ -314,10 +370,10 @@ impl D3dSub {
                     iv
                 }
             };
-            let slot = self.slot;
-            self.slot = (self.slot + 1) % self.ring.len();
+            let slot = self.pick_slot()?;
+            let ovs = &self.vp.as_ref().unwrap().3;
             let mut stream = D3D11_VIDEO_PROCESSOR_STREAM { Enable: true.into(), pInputSurface: ManuallyDrop::new(Some(iv)), ..Default::default() };
-            let r = vctx.VideoProcessorBlt(&p, &ovs[slot], 0, std::slice::from_ref(&stream));
+            let r = vctx.VideoProcessorBlt(&p, &ovs[slot].clone(), 0, std::slice::from_ref(&stream));
             drop(ManuallyDrop::take(&mut stream.pInputSurface));
             r.context("视频处理器转 NV12")?;
             Ok(self.ring[slot].clone())

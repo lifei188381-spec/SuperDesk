@@ -2161,7 +2161,7 @@ impl MfEncoder {
             if let Some((_, luid, vendor)) = dev {
                 let same: Vec<bool> = acts.iter().map(|a| mft_luid(a) == Some(luid)).collect();
                 let any = same.iter().any(|&b| b);
-                let keep: Vec<bool> = acts.iter().zip(&same).map(|(a, &s)| if any { s } else { mft_vendor(a).is_none_or(|v| v == vendor) }).collect();
+                let keep: Vec<bool> = acts.iter().zip(&same).map(|(a, &s)| if any { s } else { mft_vendor(a) == Some(vendor) }).collect();
                 if !any {
                     log::info!(
                         "显卡直送：没有编码器的 LUID 和采集显卡（{luid:x}）对得上（编码器：{}），改试同厂商的",
@@ -2626,6 +2626,8 @@ pub struct WinPipeline {
     errs: u32,
     /// 没走 / 退出显卡直送的原因（监测卡片上显示；空 = 没试过或正在走显卡直送）
     gpu_note: String,
+    /// 上次退回读回流水线的时间：退回本身失败（采集建不起来）时 1 秒内不反复重试
+    readback_at: Option<Instant>,
     /// 输出格式（重建采集和编码器时用）
     format: Codec,
 }
@@ -2720,6 +2722,10 @@ impl WinPipeline {
 
     /// 从显卡直送退回读回流水线（会话不能没画面）。hard：这台机器上这条路不行，之后的会话一段时间内也不再试
     fn to_readback(&mut self, why: &str, hard: bool) {
+        if self.readback_at.is_some_and(|t| t.elapsed() < Duration::from_secs(1)) {
+            return;
+        }
+        self.readback_at = Some(Instant::now());
         log::warn!("Media Foundation 显卡直送停用，退回读回流水线：{why}");
         #[cfg(not(feature = "win7"))]
         if hard {
@@ -2734,10 +2740,13 @@ impl WinPipeline {
         self.cap = match Source::open(w as usize, h as usize, self.fps) {
             Ok(c) => c,
             Err(e) => {
+                // 编码器已经关了、采集还是显卡直送那份：保持“显卡直送”的标记，下一次编码报错时（1 秒后）再试一次退回
                 log::error!("退回读回流水线时采集建不起来：{e:#}");
                 return;
             }
         };
+        // 从这里起已经是读回流水线：哪怕下面编码器建不起来，之后的重建、报错也不能再当成显卡直送去“退回”
+        self.enc.d3d = false;
         self.last = None;
         self.pending.clear();
         self.force_key = true;
@@ -2860,6 +2869,7 @@ impl WinPipeline {
             stalls: 0,
             errs: 0,
             gpu_note,
+            readback_at: None,
             format,
         })
     }
@@ -2959,6 +2969,8 @@ impl Pipeline for WinPipeline {
                 // 喂显卡纹理时卡住两次：换回读回流水线（这台机器以后的会话照样先试显卡直送）
                 if self.enc.d3d && self.stalls >= 2 {
                     self.to_readback(&format!("喂显卡纹理时硬件编码器卡住 {} 次（{}）", self.stalls, self.enc.name), false);
+                    // 这一帧是显卡纹理，读回编码器用不了：不能存成 last（之后补帧、保活会拿它去喂）
+                    return self.pending.pop_front();
                 }
             }
             Err(e) => {
