@@ -497,7 +497,7 @@ float4 ps(V i) : SV_Target {
         a = c.a;
         c.rgb = a > 0.001 ? c.rgb / a : float3(0, 0, 0);
     }
-    float3 lin = c.rgb;
+    float3 lin = c.rgb * white;
     if (mode > 0.5) lin = srgb2lin(saturate(c.rgb)) * white;
     float3 w = float3(dot(lin, float3(0.627404, 0.329283, 0.043313)), dot(lin, float3(0.069097, 0.919540, 0.011362)), dot(lin, float3(0.016391, 0.088013, 0.895595)));
     float3 e = pq(max(w, 0) * 0.008);
@@ -547,7 +547,7 @@ struct HdrParams {
     mode: f32,
     /// 0 = 亮度面，1 = 色度面
     plane: f32,
-    /// 普通内容的亮度（scRGB 单位：尼特 / 80）
+    /// 输入是 sRGB 时：普通内容的白放在多亮（scRGB 单位：尼特 / 80）；输入是 scRGB 时：整体亮度的倍数（见 run）
     white: f32,
     /// 1 = 在画指针（输入预乘过透明度，要混合）
     cursor: f32,
@@ -677,7 +677,11 @@ impl HdrConv {
             let (sw, sh) = (size.0 as f32, size.1 as f32);
             cur_srv = Some((t.1.clone(), [c.x as f32 / sw * 2.0 - 1.0, 1.0 - c.y as f32 / sh * 2.0, c.w as f32 / sw * 2.0, -(c.h as f32 / sh * 2.0)]));
         }
-        let white = white_nits / 80.0;
+        // 亮度按“桌面白 = 参考白（203 尼特）”发，不按被控端屏幕上的绝对亮度发：
+        // 被控端把“SDR 内容亮度”调得高（实测 480 尼特）时，照绝对亮度发过去，对端整个桌面比它自己的白亮两倍多、一片发白。
+        // 所以 HDR 画面整体乘上 203 / 被控端的 SDR 亮度（高光比桌面白亮多少倍原样保留）；普通画面的白直接放在 203
+        let white = SDR_WHITE_DEFAULT / 80.0;
+        let gain = if scrgb { SDR_WHITE_DEFAULT / white_nits.max(40.0) } else { white };
         // 这个设备的上下文和采集线程、别的会话共用：设状态到画完这一串不能被别的线程插进来
         let mt = ctx.cast::<ID3D11Multithread>().ok();
         unsafe {
@@ -697,7 +701,7 @@ impl HdrConv {
                 ctx.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
                 ctx.RSSetViewports(Some(&[D3D11_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: vw as f32, Height: vh as f32, MinDepth: 0.0, MaxDepth: 1.0 }]));
                 // 画面：铺满，不混合
-                let p = HdrParams { rect: [-1.0, 1.0, 2.0, -2.0], mode: if scrgb { 0.0 } else { 1.0 }, plane: plane as f32, white, cursor: 0.0 };
+                let p = HdrParams { rect: [-1.0, 1.0, 2.0, -2.0], mode: if scrgb { 0.0 } else { 1.0 }, plane: plane as f32, white: gain, cursor: 0.0 };
                 ctx.UpdateSubresource(&self.params, 0, None, &p as *const _ as *const c_void, 0, 0);
                 ctx.OMSetBlendState(None, None, 0xffff_ffff);
                 ctx.PSSetShaderResources(0, Some(&[Some(srv.clone())]));
@@ -762,18 +766,20 @@ pub fn hdr_selftest() -> Vec<String> {
         // 半精度浮点：0、1.0（80 尼特）、12.5（1000 尼特）
         let (h0, h1, h125) = (0u16, 0x3c00u16, 0x4a40u16);
         let srgb = |v: f64| if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
-        let cases: Vec<(&str, Option<[u16; 3]>, [u8; 3], [f64; 3])> = vec![
-            ("HDR 白 80 尼特", Some([h1, h1, h1]), [0; 3], expect([80.0; 3])),
-            ("HDR 白 1000 尼特", Some([h125, h125, h125]), [0; 3], expect([1000.0; 3])),
-            ("HDR 纯红 80 尼特", Some([h1, h0, h0]), [0; 3], expect([80.0, 0.0, 0.0])),
-            ("HDR 黑", Some([h0, h0, h0]), [0; 3], expect([0.0; 3])),
-            ("普通白（按 203 尼特放）", None, [255, 255, 255], expect([203.0; 3])),
-            ("普通中灰 128", None, [128, 128, 128], expect([203.0 * srgb(128.0 / 255.0); 3])),
-            ("普通纯蓝", None, [0, 0, 255], expect([0.0, 0.0, 203.0])),
+        let (h6, w203, w480) = (0x4600u16, 203.0f32, 480.0f32); // 6.0 = 480 尼特
+        let cases: Vec<(&str, Option<[u16; 3]>, [u8; 3], [f64; 3], f32)> = vec![
+            ("HDR 桌面白 480 尼特（SDR 亮度设的 480）→ 应落在 203", Some([h6, h6, h6]), [0; 3], expect([203.0; 3]), w480),
+            ("HDR 白 80 尼特", Some([h1, h1, h1]), [0; 3], expect([80.0; 3]), w203),
+            ("HDR 白 1000 尼特", Some([h125, h125, h125]), [0; 3], expect([1000.0; 3]), w203),
+            ("HDR 纯红 80 尼特", Some([h1, h0, h0]), [0; 3], expect([80.0, 0.0, 0.0]), w203),
+            ("HDR 黑", Some([h0, h0, h0]), [0; 3], expect([0.0; 3]), w203),
+            ("普通白（按 203 尼特放）", None, [255, 255, 255], expect([203.0; 3]), w203),
+            ("普通中灰 128", None, [128, 128, 128], expect([203.0 * srgb(128.0 / 255.0); 3]), w203),
+            ("普通纯蓝", None, [0, 0, 255], expect([0.0, 0.0, 203.0]), w203),
         ];
         let mut lines = Vec::new();
         let mut bad = 0;
-        for (name, f, b, want) in cases {
+        for (name, f, b, want, white_set) in cases {
             let src = if let Some(f) = f {
                 let px: Vec<u16> = (0..w * h).flat_map(|_| [f[0], f[1], f[2], 0x3c00]).collect();
                 unsafe { ctx.UpdateSubresource(&f16, 0, None, px.as_ptr() as *const _, w * 8, 0) };
@@ -784,7 +790,7 @@ pub fn hdr_selftest() -> Vec<String> {
                 unsafe { ctx.UpdateSubresource(&bgra, 0, None, px.as_ptr() as *const _, w * 4, 0) };
                 &bgra
             };
-            conv.run(&ctx, src, (w, h), f.is_some(), 203.0, None)?;
+            conv.run(&ctx, src, (w, h), f.is_some(), white_set, None)?;
             let got = unsafe {
                 ctx.CopyResource(&staging, &p010);
                 let mut m = D3D11_MAPPED_SUBRESOURCE::default();
@@ -847,8 +853,12 @@ impl NvState {
     fn build(w: u32, h: u32, fps: u32, kbps: u32, codec: Codec, c444: bool, hdr: bool) -> Result<Self> {
         let sub = GpuSub::new(w, h, fps, hdr)?;
         // 显示器参数随码流发给对端（读不到就用通用值）
+        // 亮度按“桌面白 = 203 尼特”发（见 HdrConv::run），最高亮度跟着同一个倍数折算
         let meta = hdr.then(|| match display_hdr(&crate::displays::capture_target().id).1 {
-            Some((prim, max_nits, min_nits, max_fall)) => HdrMeta { prim, max_nits, min_nits, max_fall },
+            Some((prim, max_nits, min_nits, max_fall)) => {
+                let k = SDR_WHITE_DEFAULT / sdr_white_nits().unwrap_or(SDR_WHITE_DEFAULT).max(40.0);
+                HdrMeta { prim, max_nits: (max_nits * k).max(SDR_WHITE_DEFAULT), min_nits, max_fall: (max_fall * k).max(SDR_WHITE_DEFAULT) }
+            }
             None => HdrMeta::fallback(),
         });
         let nc = match codec {
