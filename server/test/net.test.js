@@ -189,20 +189,35 @@ test('开放网段（子网路由）：只下发合格的网段，跟着开关�
     // 运行中改：net-on 带新的网段
     a.put({ type: 'net-on', on: true, subnets: ['192.168.50.0/24'] });
     assert.deepStrictEqual((await entry((x) => x.subnets[0] === '192.168.50.0/24')).subnets, ['192.168.50.0/24']);
-    // 控制端的设备列表里也带着
+    // 最多 8 个
+    a.put({ type: 'net-on', on: true, subnets: Array.from({ length: 12 }, (_, i) => `192.168.${100 + i}.0/24`) });
+    assert.strictEqual((await entry((x) => x.subnets.length > 1)).subnets.length, 8);
+    a.put({ type: 'net-on', on: true, subnets: ['192.168.50.0/24'] });
+    await entry((x) => x.subnets.length === 1);
+    // 控制端的设备列表里也带着，和公网出口（pub）一样只给主人看：管理员看没分配归属的设备时没有
     const login = await (await fetch(`${s.base}/api/login`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username: 'admin', password: s.pw }) })).json();
     const cl = await sock(s.ws);
     socks.push(cl);
     cl.put({ type: 'auth', token: login.token });
     await cl.next((m) => m.type === 'ok');
-    assert.deepStrictEqual((await cl.next((m) => m.type === 'devices')).list.find((x) => x.id === A).subnets, ['192.168.50.0/24']);
+    const da = (await cl.next((m) => m.type === 'devices')).list.find((x) => x.id === A);
+    assert.deepStrictEqual([da.subnets, da.pub], [[], '']);
+    // 分给管理员账号（B 一起分过去，两台照旧互通）：主人看得到
+    const uid = s.read().users[0].id;
+    cl.put({ rid: 'own', type: 'device-assign', device: B, owners: [uid] });
+    await cl.next((m) => m.rid === 'own');
+    cl.put({ rid: 'own2', type: 'device-assign', device: A, owners: [uid] });
+    await cl.next((m) => m.rid === 'own2');
+    const da2 = (await cl.next((m) => m.type === 'devices' && ((m.list.find((x) => x.id === A) || {}).subnets || []).length > 0)).list.find((x) => x.id === A);
+    assert.deepStrictEqual(da2.subnets, ['192.168.50.0/24']);
     // 关组网：网段跟着撤掉（就算消息里还带着）
     a.put({ type: 'net-on', on: false, subnets: ['192.168.50.0/24'] });
     const off = await entry((x) => !x.on);
     assert.deepStrictEqual(off.subnets, []);
     // 再打开、不带 subnets（老设备的写法）：等于没开放
     a.put({ type: 'net-on', on: true });
-    assert.deepStrictEqual((await entry((x) => x.on)).subnets, []);
+    // （排在前面的旧名单里 on 也是 true，按“on 且没有网段”等）
+    assert.deepStrictEqual((await entry((x) => x.on && !x.subnets.length)).subnets, []);
     // 下线：on = false，网段没了
     a.put({ type: 'net-on', on: true, subnets: ['192.168.3.0/24'] });
     await entry((x) => x.subnets.length === 1);

@@ -1049,25 +1049,24 @@ async fn set_net_subnets(subnets: String) -> R<String> {
     .map_err(es)?
 }
 
-/// 别的设备开放的某个网段：本机用不用（on = 用）
+/// 别的设备（via）开放的某个网段：本机接不接受（on = 接受）。默认都不接受
 #[tauri::command]
-async fn set_net_route(net: String, on: bool) -> R<()> {
-    let n = crate::mesh::check_subnet(&net, None, false)?;
+async fn set_net_route(net: String, via: String, on: bool) -> R<()> {
+    let item = crate::mesh::parse_accept(&format!("{net}@{via}")).pop().ok_or("参数不对")?;
     tauri::async_runtime::spawn_blocking(move || {
-        let cur = config::read().net_routes_off;
-        let mut off: Vec<_> = cur.split(',').filter_map(|x| crate::mesh::check_subnet(x, None, true).ok()).filter(|x| *x != n).collect();
-        if !on {
-            off.push(n);
+        let mut list: Vec<_> = crate::mesh::parse_accept(&config::read().net_routes).into_iter().filter(|x| *x != item).collect();
+        if on {
+            list.push(item);
         }
-        let off = crate::mesh::join_subnets(&off);
+        let off = crate::mesh::join_accept(&list);
         #[cfg(windows)]
         if crate::setup_win::is_installed() {
-            let args = vec!["--apply".to_string(), "--net-routes-off".into(), off];
+            let args = vec!["--apply".to_string(), "--net-routes".into(), off];
             let code = crate::setup_win::run_elevated(&crate::setup_win::installed_exe(), &crate::setup_win::quote(&args)).map_err(es)?;
             return if code == 0 { Ok(()) } else { Err("保存失败".into()) };
         }
         let mut cfg = config::load().map_err(es)?;
-        cfg.net_routes_off = off;
+        cfg.net_routes = off;
         cfg.save().map_err(es)
     })
     .await

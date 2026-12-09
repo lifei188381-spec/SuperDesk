@@ -430,9 +430,8 @@ fn apply(d: &Value) -> Result<bool, String> {
     if let Some(v) = d["netSubnets"].as_str() {
         cfg.net_subnets = crate::mesh::join_subnets(&crate::mesh::parse_subnets(v, None)?);
     }
-    if let Some(v) = d["netRoutesOff"].as_str() {
-        let v: Vec<_> = v.split(',').filter_map(|x| crate::mesh::check_subnet(x, None, true).ok()).collect();
-        cfg.net_routes_off = crate::mesh::join_subnets(&v);
+    if let Some(v) = d["netRoutes"].as_str() {
+        cfg.net_routes = crate::mesh::join_accept(&crate::mesh::parse_accept(v));
     }
     if let Some(v) = d["iceExtra"].as_str() {
         cfg.ice_extra = crate::signaling::normalize_ice_extra(v)?;
@@ -456,7 +455,7 @@ fn apply(d: &Value) -> Result<bool, String> {
     // 组网的设置、摘物理屏、管理密码是随用随读的，不用重启；其余的要重新上线才生效
     let mut a = serde_json::to_value(&old).unwrap_or_default();
     let mut b = serde_json::to_value(&cfg).unwrap_or_default();
-    for k in ["net", "net_subnets", "net_routes_off", "blank_physical", "admin_hash", "admin_salt"] {
+    for k in ["net", "net_subnets", "net_routes", "blank_physical", "admin_hash", "admin_salt"] {
         a[k] = Value::Null;
         b[k] = Value::Null;
     }
