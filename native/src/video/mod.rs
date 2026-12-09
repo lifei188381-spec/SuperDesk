@@ -98,6 +98,23 @@ pub trait Pipeline {
     fn out_codec(&self) -> Option<Codec> {
         None
     }
+    /// 这一路是不是在发 HDR（10 位、BT.2020、PQ）。谈定了 HDR 而这一路建不起来时是 false（发的是换算后的普通画面）
+    fn hdr(&self) -> bool {
+        false
+    }
+}
+
+/// 本机发 HDR 的条件：(采集的那块显示器现在开着 HDR, 能编 10 位 H.265, 能编 10 位 AV1)。
+/// 目前只有 Windows 上的 NVIDIA 显卡直编这条路；别的机器三项都是 false，HDR 画面照旧换算成普通画面发
+pub fn hdr_caps() -> (bool, bool, bool) {
+    if std::env::var_os("SUPERDESK_NO_HDR").is_some() {
+        return (false, false, false);
+    }
+    #[cfg(all(windows, not(feature = "win7")))]
+    if let Some((h265, av1)) = win_mf::win_nv::hdr10_direct() {
+        return (win_mf::win_nv::display_hdr_on(), h265, av1);
+    }
+    (false, false, false)
 }
 
 /// 本机能编哪几种 4:4:4 真彩：(H.264, H.265)，至少一种能；不能时是原因（给控制端显示）。
@@ -128,6 +145,12 @@ pub fn encoder_inventory() -> Vec<String> {
 #[cfg(windows)]
 pub fn probe_encoders() -> Vec<String> {
     win_mf::probe_encoders()
+}
+
+/// `--hdr-selftest`：在显卡上跑一遍 HDR 转换并核对数值（见 win_nv::hdr_selftest）
+#[cfg(all(windows, not(feature = "win7")))]
+pub fn hdr_selftest() -> Vec<String> {
+    win_mf::win_nv::hdr_selftest()
 }
 
 thread_local! {
@@ -162,18 +185,19 @@ pub const SOFTWARE_MAX_HEIGHT: u32 = 1440;
 
 /// 打开主显示器的视频流水线；`max_height` 为 0 表示原生分辨率
 /// c444：真彩会话（码流装在外壳里，要 4:4:4）
-pub fn open(max_height: u32, fps: u32, kbps: u32, codec: Codec, c444: bool) -> anyhow::Result<Box<dyn Pipeline>> {
+/// hdr：这一场谈定了发 HDR（只有显卡直编能发；别的流水线照旧发换算后的普通画面，Pipeline::hdr 如实报）
+pub fn open(max_height: u32, fps: u32, kbps: u32, codec: Codec, c444: bool, hdr: bool) -> anyhow::Result<Box<dyn Pipeline>> {
     let native = capture::native_size();
     // NVIDIA 显卡：画面不离开显卡直接编码（能编 4:4:4）；不行再走下面的 Media Foundation
     #[cfg(all(windows, not(feature = "win7")))]
     {
         let (w, h) = capture::target_size(native, max_height);
         // 支持显卡直编的机器优先走这条路；建不起来会记 error 上报，这一路退回下面的 Media Foundation，不让会话没画面
-        if let Some(p) = win_mf::win_nv::open(w, h, fps, kbps, codec, c444) {
+        if let Some(p) = win_mf::win_nv::open(w, h, fps, kbps, codec, c444, hdr) {
             return Ok(Box::new(p?));
         }
     }
-    let _ = c444;
+    let _ = (c444, hdr);
     // AV1 只走硬件编码，建不起来就报错（格式已经和控制端谈定）。走显卡直编的机器上面已经试过了：
     // 不退到 Media Foundation 的 AV1（那会把 NVIDIA 的编码组件加载进进程，之后显卡直编的会话都开不了）
     if codec == Codec::Av1 {

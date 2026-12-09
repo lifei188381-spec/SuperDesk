@@ -86,10 +86,13 @@ const NV_ENC_ERR_NEED_MORE_INPUT: i32 = 17;
 const CAPS_WIDTH_MAX: u32 = 16;
 const CAPS_HEIGHT_MAX: u32 = 17;
 const CAPS_SUPPORT_YUV444_ENCODE: u32 = 33;
+const CAPS_SUPPORT_10BIT_ENCODE: u32 = 39;
 const TUNING_ULTRA_LOW_LATENCY: u32 = 3;
 const RC_CBR: u32 = 2;
 const PIC_STRUCT_FRAME: u32 = 1;
 const BUFFER_FORMAT_ARGB: u32 = 0x0100_0000; // 内存里是 B G R A，对应 DXGI_FORMAT_B8G8R8A8_UNORM
+/// 10 位 4:2:0（P010：每个分量 16 位，有效的 10 位在高位），对应 DXGI_FORMAT_P010
+const BUFFER_FORMAT_YUV420_10BIT: u32 = 0x0001_0000;
 const PIC_FLAG_FORCEIDR: u32 = 0x2;
 const PIC_FLAG_OUTPUT_SPSPPS: u32 = 0x4;
 const PIC_TYPE_I: u32 = 2;
@@ -104,6 +107,7 @@ const CODEC_HEVC: GUID = guid(0x790cdc88, 0x4522, 0x4d7b, [0x94, 0x25, 0xbd, 0xa
 const H264_PROFILE_HIGH: GUID = guid(0xe7cbc309, 0x4f7a, 0x4b89, [0xaf, 0x2a, 0xd5, 0x37, 0xc9, 0x2b, 0xe3, 0x10]);
 const H264_PROFILE_HIGH_444: GUID = guid(0x7ac663cb, 0xa598, 0x4960, [0xb8, 0x44, 0x33, 0x9b, 0x26, 0x1a, 0x7d, 0x52]);
 const HEVC_PROFILE_MAIN: GUID = guid(0xb514c39a, 0xb55b, 0x40fa, [0x87, 0x8f, 0xf1, 0x25, 0x3b, 0x4d, 0xfd, 0xec]);
+const HEVC_PROFILE_MAIN10: GUID = guid(0xfa4d2b6c, 0x3a5b, 0x411a, [0x80, 0x18, 0x0a, 0x3f, 0x5e, 0x3c, 0x9b, 0xe5]);
 const HEVC_PROFILE_FREXT: GUID = guid(0x51ec32b5, 0x1b4c, 0x453c, [0x9c, 0xbd, 0xb6, 0x16, 0xbd, 0x62, 0x13, 0x41]);
 const CODEC_AV1: GUID = guid(0x0a352289, 0x0aa7, 0x4759, [0x86, 0x2d, 0x5d, 0x15, 0xcd, 0x16, 0xd2, 0x54]);
 const AV1_PROFILE_MAIN: GUID = guid(0x5f2a39f5, 0xf14e, 0x4f95, [0x9a, 0x9e, 0xb7, 0x6d, 0x56, 0x8f, 0xcf, 0x97]);
@@ -170,6 +174,7 @@ mod off {
     pub const HEVC_FLAGS: usize = 16; // 位域：repeatSPSPPS 第 7 位；chromaFormatIDC 第 9～10 位；pixelBitDepthMinus8 第 11～13 位
     pub const HEVC_REPEAT_SPSPPS_BIT: u32 = 7;
     pub const HEVC_CHROMA_BIT: u32 = 9;
+    pub const HEVC_DEPTH_BIT: u32 = 11; // pixelBitDepthMinus8，3 位（11.1 和 12.0 位置一样，用头文件核对过）
     pub const HEVC_IDR_PERIOD: usize = 20;
     pub const HEVC_VUI: usize = 64;
 
@@ -178,6 +183,8 @@ mod off {
     pub const AV1_ANNEXB_BIT: u32 = 0;
     pub const AV1_REPEAT_SEQ_HDR_BIT: u32 = 5;
     pub const AV1_CHROMA_BIT: u32 = 7;
+    pub const AV1_IN_DEPTH_BIT: u32 = 12; // inputPixelBitDepthMinus8，3 位
+    pub const AV1_DEPTH_BIT: u32 = 15; // pixelBitDepthMinus8，3 位
     pub const AV1_IDR_PERIOD: usize = 20;
     pub const AV1_PRIMARIES: usize = 68;
     pub const AV1_TRANSFER: usize = 72;
@@ -247,6 +254,11 @@ mod off {
     pub const PP_OUTPUT: usize = 48;
     pub const PP_FORMAT: usize = 64;
     pub const PP_STRUCT: usize = 68;
+    // 编码格式专属的每帧参数（联合体，从 80 开始）里“随这一帧插入的附加信息”：个数、数组指针
+    pub const PP_HEVC_SEI_CNT: usize = 80 + 56;
+    pub const PP_HEVC_SEI_ARR: usize = 80 + 64;
+    pub const PP_AV1_OBU_CNT: usize = 80 + 48;
+    pub const PP_AV1_OBU_ARR: usize = 80 + 56;
 
     // NV_ENC_LOCK_BITSTREAM（1544）
     pub const LB_SIZE: usize = 1544;
@@ -465,6 +477,68 @@ pub fn hevc_ok(device: &ID3D11Device) -> Result<bool> {
     Ok(r)
 }
 
+/// HDR10 画面的显示器参数（写进码流的 HDR 元数据）：三原色和白点的色度坐标（红、绿、蓝、白，各 x、y）、最高 / 最低亮度、整屏最高平均亮度（尼特）
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HdrMeta {
+    pub prim: [[f32; 2]; 4],
+    pub max_nits: f32,
+    pub min_nits: f32,
+    pub max_fall: f32,
+}
+
+impl HdrMeta {
+    /// 读不到显示器参数时用的：BT.2020 三原色、D65 白点、1000 尼特
+    pub fn fallback() -> Self {
+        Self { prim: [[0.708, 0.292], [0.170, 0.797], [0.131, 0.046], [0.3127, 0.3290]], max_nits: 1000.0, min_nits: 0.01, max_fall: 400.0 }
+    }
+
+    /// H.265 的两条附加信息：137 = 母版显示器色域亮度（24 字节，原色顺序绿、蓝、红），144 = 内容亮度（4 字节）
+    fn hevc_sei(&self) -> [(u32, Vec<u8>); 2] {
+        let mut m = Vec::with_capacity(24);
+        for i in [1usize, 2, 0, 3] {
+            for v in self.prim[i] {
+                m.extend_from_slice(&((v.clamp(0.0, 1.0) * 50000.0).round() as u16).to_be_bytes());
+            }
+        }
+        m.extend_from_slice(&((self.max_nits.max(1.0) * 10000.0).round() as u32).to_be_bytes());
+        m.extend_from_slice(&((self.min_nits.max(0.0) * 10000.0).round() as u32).to_be_bytes());
+        let mut c = Vec::with_capacity(4);
+        c.extend_from_slice(&(self.max_nits.clamp(1.0, 65535.0).round() as u16).to_be_bytes());
+        c.extend_from_slice(&(self.max_fall.clamp(1.0, 65535.0).round() as u16).to_be_bytes());
+        [(137, m), (144, c)]
+    }
+
+    /// AV1 的两条元数据：2 = 母版显示器色域亮度（原色顺序红、绿、蓝，0.16 定点；亮度 24.8 / 18.14 定点），1 = 内容亮度
+    fn av1_obu(&self) -> [(u32, Vec<u8>); 2] {
+        let mut m = Vec::with_capacity(24);
+        for i in [0usize, 1, 2, 3] {
+            for v in self.prim[i] {
+                m.extend_from_slice(&((v.clamp(0.0, 0.99998) * 65536.0).round() as u16).to_be_bytes());
+            }
+        }
+        m.extend_from_slice(&((self.max_nits.max(1.0) * 256.0).round() as u32).to_be_bytes());
+        m.extend_from_slice(&((self.min_nits.max(0.0) * 16384.0).round() as u32).to_be_bytes());
+        let mut c = Vec::with_capacity(4);
+        c.extend_from_slice(&(self.max_nits.clamp(1.0, 65535.0).round() as u16).to_be_bytes());
+        c.extend_from_slice(&(self.max_fall.clamp(1.0, 65535.0).round() as u16).to_be_bytes());
+        [(2, m), (1, c)]
+    }
+}
+
+/// 这块显卡能不能编 10 位（HDR 要）：(H.265, AV1)。开一个会话问一下就关
+pub fn hdr10_ok(device: &ID3D11Device) -> Result<(bool, bool)> {
+    let api = api()?;
+    let enc = open_session(api, device)?;
+    let r = unsafe {
+        (
+            query_cap(api, enc, CODEC_HEVC, CAPS_SUPPORT_10BIT_ENCODE) > 0,
+            api.ver == V12 && query_cap(api, enc, CODEC_AV1, CAPS_WIDTH_MAX) > 0 && query_cap(api, enc, CODEC_AV1, CAPS_SUPPORT_10BIT_ENCODE) > 0,
+        )
+    };
+    unsafe { (api.destroy_encoder)(enc) };
+    Ok(r)
+}
+
 /// 这块显卡能不能编 AV1（驱动要支持接口 12.0、显卡要 RTX 40 系以上；开一个会话问一下就关）
 pub fn av1_ok(device: &ID3D11Device) -> Result<bool> {
     let api = api()?;
@@ -545,13 +619,15 @@ pub struct NvEncoder {
     frame: u64,
     pub codec: NvCodec,
     pub chroma444: bool,
+    /// HDR10：10 位、BT.2020、PQ，输入是 P010 纹理；带着显示器参数（关键帧上随码流发）
+    pub hdr: Option<HdrMeta>,
 }
 
 // 编码会话只在流水线线程里用；指针是驱动给的句柄
 unsafe impl Send for NvEncoder {}
 
 impl NvEncoder {
-    pub fn new(device: &ID3D11Device, width: u32, height: u32, fps: u32, kbps: u32, codec: NvCodec, chroma444: bool) -> Result<Self> {
+    pub fn new(device: &ID3D11Device, width: u32, height: u32, fps: u32, kbps: u32, codec: NvCodec, chroma444: bool, hdr: Option<HdrMeta>) -> Result<Self> {
         let api = api()?;
         let enc = open_session(api, device)?;
         // 建到一半出错也要关掉会话：先装进结构体，让 Drop 收尾
@@ -568,6 +644,7 @@ impl NvEncoder {
             frame: 0,
             codec,
             chroma444,
+            hdr,
         };
         me.setup(kbps)?;
         Ok(me)
@@ -605,6 +682,12 @@ impl NvEncoder {
             if self.chroma444 && query_cap(api, self.enc, codec_guid, CAPS_SUPPORT_YUV444_ENCODE) <= 0 {
                 unsupported!("这块 NVIDIA 显卡不能编 4:4:4");
             }
+            if self.hdr.is_some() && (self.codec == NvCodec::H264 || self.chroma444) {
+                unsupported!("HDR 只编 H.265 / AV1 的 10 位 4:2:0");
+            }
+            if self.hdr.is_some() && query_cap(api, self.enc, codec_guid, CAPS_SUPPORT_10BIT_ENCODE) <= 0 {
+                unsupported!("这块 NVIDIA 显卡不能编 10 位的 {}", self.codec.label());
+            }
             // 从“低延迟”预设拿一份默认设置，再改我们关心的几项
             let mut preset = Blob::<{ off::PC_SIZE }>::new(api.ver.preset_config());
             preset.set_u32(off::PC_CONFIG, api.ver.config());
@@ -616,7 +699,9 @@ impl NvEncoder {
         }
         let c = &mut self.config;
         c.set_u32(0, api.ver.config());
+        let hdr = self.hdr.is_some();
         let profile = match (self.codec, self.chroma444) {
+            (NvCodec::H265, false) if hdr => HEVC_PROFILE_MAIN10,
             (NvCodec::H264, false) => H264_PROFILE_HIGH,
             (NvCodec::H264, true) => H264_PROFILE_HIGH_444,
             (NvCodec::H265, false) => HEVC_PROFILE_MAIN,
@@ -641,6 +726,9 @@ impl NvEncoder {
                 c.set_bits(base + off::HEVC_FLAGS, off::HEVC_REPEAT_SPSPPS_BIT, 1, 1);
                 c.set_bits(base + off::HEVC_FLAGS, off::HEVC_CHROMA_BIT, 2, if self.chroma444 { 3 } else { 1 });
                 c.set_u32(base + off::HEVC_IDR_PERIOD, INFINITE_GOP);
+                if hdr {
+                    c.set_bits(base + off::HEVC_FLAGS, off::HEVC_DEPTH_BIT, 3, 2);
+                }
                 Some(base + off::HEVC_VUI)
             }
             NvCodec::Av1 => {
@@ -650,9 +738,14 @@ impl NvEncoder {
                 c.set_bits(base + off::AV1_FLAGS, off::AV1_CHROMA_BIT, 2, 1);
                 c.set_u32(base + off::AV1_IDR_PERIOD, INFINITE_GOP);
                 // 颜色参数和下面 H.264 / H.265 的一个意思，AV1 写在序列头里
-                c.set_u32(base + off::AV1_PRIMARIES, 1);
-                c.set_u32(base + off::AV1_TRANSFER, 1);
-                c.set_u32(base + off::AV1_MATRIX, 6);
+                // HDR：输入输出都是 10 位；BT.2020 原色（9）、PQ 曲线（16）、BT.2020 非恒定亮度矩阵（9），有限范围
+                if hdr {
+                    c.set_bits(base + off::AV1_FLAGS, off::AV1_IN_DEPTH_BIT, 3, 2);
+                    c.set_bits(base + off::AV1_FLAGS, off::AV1_DEPTH_BIT, 3, 2);
+                }
+                c.set_u32(base + off::AV1_PRIMARIES, if hdr { 9 } else { 1 });
+                c.set_u32(base + off::AV1_TRANSFER, if hdr { 16 } else { 1 });
+                c.set_u32(base + off::AV1_MATRIX, if hdr { 9 } else { 6 });
                 c.set_u32(base + off::AV1_COLOR_RANGE, 0);
                 None
             }
@@ -664,9 +757,10 @@ impl NvEncoder {
             c.set_u32(vui + off::VUI_VIDEO_FORMAT, 5); // 未指定
             c.set_u32(vui + off::VUI_FULL_RANGE, 0);
             c.set_u32(vui + off::VUI_COLOUR_DESC_PRESENT, 1);
-            c.set_u32(vui + off::VUI_PRIMARIES, 1); // BT.709
-            c.set_u32(vui + off::VUI_TRANSFER, 1); // BT.709
-            c.set_u32(vui + off::VUI_MATRIX, 6); // BT.601（SMPTE 170M）
+            // HDR 的画面是我们自己在显卡上转好的 P010（见 win_nv.rs 的着色器），不经 NVENC 转颜色：BT.2020 / PQ / BT.2020 矩阵
+            c.set_u32(vui + off::VUI_PRIMARIES, if hdr { 9 } else { 1 }); // BT.709
+            c.set_u32(vui + off::VUI_TRANSFER, if hdr { 16 } else { 1 }); // BT.709
+            c.set_u32(vui + off::VUI_MATRIX, if hdr { 9 } else { 6 }); // BT.601（SMPTE 170M）
         }
 
         let codec_guid = self.codec.guid();
@@ -711,9 +805,10 @@ impl NvEncoder {
 
     pub fn name(&self) -> String {
         format!(
-            "NVIDIA NVENC 直连（{}{}）",
+            "NVIDIA NVENC 直连（{}{}{}）",
             self.codec.label(),
-            if self.chroma444 { " 4:4:4 真彩" } else { "" }
+            if self.chroma444 { " 4:4:4 真彩" } else { "" },
+            if self.hdr.is_some() { " 10 位 HDR" } else { "" }
         )
     }
 
@@ -730,7 +825,7 @@ impl NvEncoder {
         Ok(())
     }
 
-    /// 编一帧。tex：本编码器尺寸的 BGRA 纹理（和建编码会话的是同一个 D3D 设备）
+    /// 编一帧。tex：本编码器尺寸的 BGRA 纹理（HDR 时是 P010 纹理；和建编码会话的是同一个 D3D 设备）
     pub fn encode(&mut self, tex: &ID3D11Texture2D, force_key: bool) -> Result<Option<Encoded>> {
         let reg = self.register(tex)?;
         let api = self.api;
@@ -758,7 +853,25 @@ impl NvEncoder {
         pp.set_u64(off::PP_TIMESTAMP, self.frame);
         pp.set_ptr(off::PP_INPUT, mapped);
         pp.set_ptr(off::PP_OUTPUT, self.bitstream);
-        pp.set_u32(off::PP_FORMAT, if fmt != 0 { fmt } else { BUFFER_FORMAT_ARGB });
+        pp.set_u32(off::PP_FORMAT, if fmt != 0 { fmt } else { self.in_format() });
+        // HDR：关键帧上带显示器参数（母版显示器色域亮度、内容亮度）。数组要活到 encode_picture 返回
+        let meta: Vec<(u32, Vec<u8>)> = match (&self.hdr, force_key, self.codec) {
+            (Some(m), true, NvCodec::H265) => m.hevc_sei().into(),
+            (Some(m), true, NvCodec::Av1) => m.av1_obu().into(),
+            _ => Vec::new(),
+        };
+        // NV_ENC_SEI_PAYLOAD：长度（4）、类型（4）、数据指针（8）
+        let mut arr = vec![0u8; meta.len() * 16];
+        for (i, (ty, data)) in meta.iter().enumerate() {
+            arr[i * 16..i * 16 + 4].copy_from_slice(&(data.len() as u32).to_ne_bytes());
+            arr[i * 16 + 4..i * 16 + 8].copy_from_slice(&ty.to_ne_bytes());
+            arr[i * 16 + 8..i * 16 + 16].copy_from_slice(&(data.as_ptr() as usize as u64).to_ne_bytes());
+        }
+        if !meta.is_empty() {
+            let (cnt, at) = if self.codec == NvCodec::Av1 { (off::PP_AV1_OBU_CNT, off::PP_AV1_OBU_ARR) } else { (off::PP_HEVC_SEI_CNT, off::PP_HEVC_SEI_ARR) };
+            pp.set_u32(cnt, meta.len() as u32);
+            pp.set_ptr(at, arr.as_mut_ptr() as *mut c_void);
+        }
         pp.set_u32(off::PP_STRUCT, PIC_STRUCT_FRAME);
         self.frame += 1;
         let st = unsafe { (api.encode_picture)(self.enc, pp.as_mut_ptr()) };
@@ -785,6 +898,10 @@ impl NvEncoder {
         Ok(Some(Encoded { data, key: pic == PIC_TYPE_IDR || pic == PIC_TYPE_I }))
     }
 
+    fn in_format(&self) -> u32 {
+        if self.hdr.is_some() { BUFFER_FORMAT_YUV420_10BIT } else { BUFFER_FORMAT_ARGB }
+    }
+
     fn register(&mut self, tex: &ID3D11Texture2D) -> Result<*mut c_void> {
         let k = tex.as_raw() as usize;
         if let Some((r, _)) = self.registered.get(&k) {
@@ -800,7 +917,7 @@ impl NvEncoder {
         rr.set_u32(off::RR_HEIGHT, self.height);
         rr.set_u32(off::RR_PITCH, 0);
         rr.set_ptr(off::RR_RESOURCE, tex.as_raw());
-        rr.set_u32(off::RR_FORMAT, BUFFER_FORMAT_ARGB);
+        rr.set_u32(off::RR_FORMAT, self.in_format());
         rr.set_u32(off::RR_USAGE, 0); // 输入画面
         let st = unsafe { (self.api.register_resource)(self.enc, rr.as_mut_ptr()) };
         if st != NV_ENC_SUCCESS {

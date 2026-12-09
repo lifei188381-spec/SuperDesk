@@ -6,7 +6,8 @@
 //! 支持就一直用它，不因为出错悄悄换回 Media Foundation——出错时重建编码器、记 error（整包上报），找原因修。
 //! 采集暂时给不出显卡画面时（兼容截屏、HDR 浮点画面）把内存里的画面传上显卡，照样用 NVENC 编。
 use super::*;
-use crate::video::nvenc::{self, NvCodec, NvEncoder};
+use crate::video::nvenc::{self, HdrMeta, NvCodec, NvEncoder};
+use std::ffi::c_void;
 use std::sync::OnceLock;
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D11::{
@@ -16,7 +17,15 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0,
     D3D11_VIDEO_PROCESSOR_STREAM, D3D11_VIDEO_USAGE_OPTIMAL_QUALITY, D3D11_VPIV_DIMENSION_TEXTURE2D, D3D11_VPOV_DIMENSION_TEXTURE2D,
 };
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_RATIONAL, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Direct3D::{ID3DBlob, D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP};
+use windows::Win32::Graphics::Direct3D11::{
+    ID3D11BlendState, ID3D11Buffer, ID3D11PixelShader, ID3D11RasterizerState, ID3D11RenderTargetView, ID3D11SamplerState,
+    ID3D11ShaderResourceView, ID3D11VertexShader, D3D11_BIND_CONSTANT_BUFFER, D3D11_BLEND_DESC, D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_ONE,
+    D3D11_BLEND_OP_ADD, D3D11_BLEND_SRC_ALPHA, D3D11_BUFFER_DESC, D3D11_COLOR_WRITE_ENABLE_ALL, D3D11_COMPARISON_NEVER, D3D11_CULL_NONE,
+    D3D11_FILL_SOLID, D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_RASTERIZER_DESC, D3D11_RENDER_TARGET_VIEW_DESC, D3D11_RENDER_TARGET_VIEW_DESC_0,
+    D3D11_RTV_DIMENSION_TEXTURE2D, D3D11_SAMPLER_DESC, D3D11_TEX2D_RTV, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_VIEWPORT,
+};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_P010, DXGI_FORMAT_R16G16_UNORM, DXGI_FORMAT_R16_UNORM, DXGI_RATIONAL, DXGI_SAMPLE_DESC};
 
 /// 手动关掉显卡直编（对比测试用）：SUPERDESK_GPU=0
 fn disabled() -> bool {
@@ -93,6 +102,31 @@ pub fn av1_direct() -> Option<bool> {
     })
 }
 
+/// 走显卡直编的机器能不能编 10 位（HDR 要）：(H.265, AV1)。None = 这台机器不走显卡直编（目前 HDR 只有这条路）
+pub fn hdr10_direct() -> Option<(bool, bool)> {
+    static C: OnceLock<Option<(bool, bool)>> = OnceLock::new();
+    *C.get_or_init(|| {
+        if disabled() || caps().is_err() {
+            return None;
+        }
+        match new_device().and_then(|(d, _)| nvenc::hdr10_ok(&d)) {
+            Ok(v) => {
+                log::info!("显卡直编：10 位（HDR）H.265 {} / AV1 {}", if v.0 { "能编" } else { "不能编" }, if v.1 { "能编" } else { "不能编" });
+                Some(v)
+            }
+            Err(e) => {
+                log::warn!("显卡直编：查询 10 位编码能力出错（{e:#}），这台机器不发 HDR");
+                Some((false, false))
+            }
+        }
+    })
+}
+
+/// 本线程的采集目标（那块显示器）现在是不是开着 HDR
+pub fn display_hdr_on() -> bool {
+    display_hdr(&crate::displays::capture_target().id).0
+}
+
 /// 默认显卡上建一个 D3D 设备（查询能力用；采集给不出显卡设备时编码也用它）
 fn new_device() -> Result<(ID3D11Device, ID3D11DeviceContext)> {
     let (mut dev, mut ctx) = (None, None);
@@ -149,15 +183,23 @@ struct GpuSub {
     timed_frames: u32,
     /// 最近一帧是怎么到编码纹理上的：拷贝 / 显卡缩放 / 内存上传
     how: &'static str,
+    /// HDR 直编：编码纹理是 P010，画面由着色器转成 10 位 BT.2020 PQ 写上去
+    conv: Option<HdrConv>,
+    /// 普通内容在 HDR 里的亮度（系统设置的“SDR 内容亮度”，尼特），以及上次读它的时刻
+    white: (f32, Instant),
 }
 
 fn make_tex(device: &ID3D11Device, w: u32, h: u32) -> Result<ID3D11Texture2D> {
+    make_tex_fmt(device, w, h, DXGI_FORMAT_B8G8R8A8_UNORM)
+}
+
+fn make_tex_fmt(device: &ID3D11Device, w: u32, h: u32, format: DXGI_FORMAT) -> Result<ID3D11Texture2D> {
     let d = D3D11_TEXTURE2D_DESC {
         Width: w,
         Height: h,
         MipLevels: 1,
         ArraySize: 1,
-        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        Format: format,
         SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
         Usage: D3D11_USAGE_DEFAULT,
         BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
@@ -170,10 +212,14 @@ fn make_tex(device: &ID3D11Device, w: u32, h: u32) -> Result<ID3D11Texture2D> {
 }
 
 impl GpuSub {
-    fn new(out_w: u32, out_h: u32, fps: u32) -> Result<Self> {
+    fn subs(hub: &Hub, hdr: bool) -> &AtomicU32 {
+        if hdr { &hub.hdr_subs } else { &hub.gpu_subs }
+    }
+
+    fn new(out_w: u32, out_h: u32, fps: u32, hdr: bool) -> Result<Self> {
         let hub = hub_open(fps, crate::displays::capture_target().id)?;
-        // 登记成显卡直编，并让采集线程马上补一帧
-        hub.gpu_subs.fetch_add(1, Ordering::Relaxed);
+        // 登记成显卡直编（HDR 的另记），并让采集线程马上补一帧
+        Self::subs(&hub, hdr).fetch_add(1, Ordering::Relaxed);
         hub.regen.store(true, Ordering::Relaxed);
         // 采集线程每轮开头登记设备：刚建好的采集要等它转一圈。一直没有（兼容截屏、HDR）就自己建一个，传内存画面上来编
         let t0 = Instant::now();
@@ -185,7 +231,7 @@ impl GpuSub {
                 let (d, c) = match new_device() {
                     Ok(v) => v,
                     Err(e) => {
-                        hub.gpu_subs.fetch_sub(1, Ordering::Relaxed);
+                        Self::subs(&hub, hdr).fetch_sub(1, Ordering::Relaxed);
                         return Err(e);
                     }
                 };
@@ -194,10 +240,22 @@ impl GpuSub {
             }
             std::thread::sleep(Duration::from_millis(20));
         };
-        let own = match make_tex(&device, out_w, out_h) {
-            Ok(t) => t,
+        // HDR：编码纹理是 P010（10 位 4:2:0），再建好往上面写画面的着色器
+        let made = if hdr {
+            if out_w % 2 != 0 || out_h % 2 != 0 {
+                Err(anyhow!("HDR 要偶数尺寸的画面（{out_w}x{out_h}）"))
+            } else {
+                make_tex_fmt(&device, out_w, out_h, DXGI_FORMAT_P010)
+                    .context("建 P010 纹理")
+                    .and_then(|t| HdrConv::new(&device, &t, out_w, out_h).map(|c| (t, Some(c))))
+            }
+        } else {
+            make_tex(&device, out_w, out_h).map(|t| (t, None))
+        };
+        let (own, conv) = match made {
+            Ok(v) => v,
             Err(e) => {
-                hub.gpu_subs.fetch_sub(1, Ordering::Relaxed);
+                Self::subs(&hub, hdr).fetch_sub(1, Ordering::Relaxed);
                 return Err(e);
             }
         };
@@ -219,6 +277,8 @@ impl GpuSub {
             timing: [0; 3],
             timed_frames: 0,
             how: "拷贝",
+            conv,
+            white: (sdr_white_nits().unwrap_or(SDR_WHITE_DEFAULT), Instant::now()),
         })
     }
 
@@ -229,7 +289,7 @@ impl GpuSub {
             std::thread::sleep(self.min_interval - since);
         }
         let t1 = Instant::now();
-        let (tex, bgra, w, h, gen) = {
+        let (tex, bgra, w, h, gen, tex16, cur) = {
             let guard = self.hub.frame.lock().unwrap();
             let last = self.last_seq;
             let (guard, _) = self.hub.cv.wait_timeout_while(guard, timeout, |f| f.as_ref().is_none_or(|f| f.seq <= last)).unwrap();
@@ -240,11 +300,44 @@ impl GpuSub {
                 return Got::Timeout;
             };
             self.last_seq = f.seq;
-            (f.tex.clone(), f.bgra.clone(), f.w as u32, f.h as u32, f.dev_gen)
+            (f.tex.clone(), f.bgra.clone(), f.w as u32, f.h as u32, f.dev_gen, f.tex16.clone(), f.cur.clone())
         };
         let t2 = Instant::now();
         crate::video::note_wait(t2 - t0);
+        if self.conv.is_some() && self.white.1.elapsed() > Duration::from_secs(2) {
+            self.white = (sdr_white_nits().unwrap_or(SDR_WHITE_DEFAULT), Instant::now());
+        }
+        let white = self.white.0;
         let r = match (tex, bgra) {
+            // HDR 直编：有 HDR 浮点画面就原样转成 10 位；显示器这会儿没开 HDR（来的是普通画面）就按“SDR 内容亮度”放进 HDR 码流
+            _ if self.conv.is_some() && tex16.is_some() => {
+                if gen != self.dev_gen {
+                    return Got::NewDevice;
+                }
+                self.how = "HDR 转 10 位";
+                self.conv.as_mut().unwrap().run(&self.context, tex16.as_ref().unwrap(), (w, h), true, white, cur.as_deref())
+            }
+            (Some(tex), _) if self.conv.is_some() => {
+                if gen != self.dev_gen {
+                    return Got::NewDevice;
+                }
+                self.how = "普通画面转 10 位";
+                self.conv.as_mut().unwrap().run(&self.context, &tex, (w, h), false, white, None)
+            }
+            (None, Some(bgra)) if self.conv.is_some() => {
+                self.how = "内存上传转 10 位";
+                (|| {
+                    if bgra.len() < (w * h * 4) as usize {
+                        bail!("内存画面尺寸不对");
+                    }
+                    if self.upload.as_ref().is_none_or(|u| (u.1, u.2) != (w, h)) {
+                        self.upload = Some((make_tex(&self.device, w, h)?, w, h));
+                    }
+                    let src = self.upload.as_ref().unwrap().0.clone();
+                    unsafe { self.context.UpdateSubresource(&src, 0, None, bgra.as_ptr() as *const _, w * 4, 0) };
+                    self.conv.as_mut().unwrap().run(&self.context, &src, (w, h), false, white, None)
+                })()
+            }
             (Some(tex), _) => {
                 if gen != self.dev_gen {
                     return Got::NewDevice;
@@ -362,8 +455,372 @@ impl GpuSub {
 
 impl Drop for GpuSub {
     fn drop(&mut self) {
-        self.hub.gpu_subs.fetch_sub(1, Ordering::Relaxed);
+        Self::subs(&self.hub, self.conv.is_some()).fetch_sub(1, Ordering::Relaxed);
     }
+}
+
+// ---------------- HDR：scRGB / sRGB 画面 → 10 位 BT.2020 PQ 的 P010 ----------------
+
+/// 读不到系统的“SDR 内容亮度”时，普通内容在 HDR 里按这个亮度放（BT.2408 的参考白，尼特）
+const SDR_WHITE_DEFAULT: f32 = 203.0;
+
+/// 转换用的着色器。输入是桌面画面：HDR 浮点画面（scRGB：BT.709 原色、线性、1.0 = 80 尼特，可以超过 1 也可以是负的）
+/// 或普通 8 位画面（sRGB，按 white 给的亮度放进去）。输出 BT.2020 原色、PQ 曲线、BT.2020 非恒定亮度矩阵、有限范围的 10 位 YUV，
+/// 亮度面和色度面各画一遍（P010 的两个面各有一个渲染目标）。缩放也在这里做（双线性）；色度面是半尺寸，采样点落在 2×2 的正中。
+/// 指针另画一个小方块叠上去（预乘过透明度的 sRGB 图）。
+/// 这一步自己做而不交给驱动：结果只由这段代码决定，换哪家的编码器都一样
+const HDR_HLSL: &str = r#"
+cbuffer C : register(b0) { float4 rect; float mode; float plane; float white; float cursor; };
+struct V { float4 p : SV_Position; float2 uv : TEXCOORD0; };
+V vs(uint id : SV_VertexID) {
+    float2 c = float2(id & 1, id >> 1);
+    V o;
+    o.p = float4(rect.xy + c * rect.zw, 0, 1);
+    o.uv = c;
+    return o;
+}
+Texture2D t : register(t0);
+SamplerState s : register(s0);
+float3 pq(float3 l) {
+    float3 p = pow(max(l, 0), 0.1593017578125);
+    return pow((0.8359375 + 18.8515625 * p) / (1 + 18.6875 * p), 78.84375);
+}
+float3 srgb2lin(float3 c) {
+    float3 lo = c / 12.92;
+    float3 hi = pow((c + 0.055) / 1.055, 2.4);
+    return lerp(hi, lo, step(c, 0.04045));
+}
+float4 ps(V i) : SV_Target {
+    float4 c = t.Sample(s, i.uv);
+    float a = 1;
+    if (cursor > 0.5) {
+        a = c.a;
+        c.rgb = a > 0.001 ? c.rgb / a : float3(0, 0, 0);
+    }
+    float3 lin = c.rgb;
+    if (mode > 0.5) lin = srgb2lin(saturate(c.rgb)) * white;
+    float3 w = float3(dot(lin, float3(0.627404, 0.329283, 0.043313)), dot(lin, float3(0.069097, 0.919540, 0.011362)), dot(lin, float3(0.016391, 0.088013, 0.895595)));
+    float3 e = pq(max(w, 0) * 0.008);
+    float y = dot(e, float3(0.2627, 0.6780, 0.0593));
+    float k = 64.0 / 65535.0;
+    if (plane < 0.5) return float4((64 + 876 * y) * k, 0, 0, a);
+    return float4((512 + 896 * (e.b - y) / 1.8814) * k, (512 + 896 * (e.r - y) / 1.4746) * k, 0, a);
+}
+"#;
+
+/// 用系统自带的着色器编译器（d3dcompiler_47.dll，Windows 8.1 起自带）编一个入口。运行时再加载：没有它的系统只是发不了 HDR
+fn compile_hlsl(entry: &str, target: &str) -> Result<Vec<u8>> {
+    use windows::core::{s, w};
+    use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    type Compile = unsafe extern "system" fn(
+        *const c_void, usize, *const u8, *const c_void, *const c_void, *const u8, *const u8, u32, u32, *mut *mut c_void, *mut *mut c_void,
+    ) -> i32;
+    unsafe {
+        let lib = LoadLibraryW(w!("d3dcompiler_47.dll")).context("加载 d3dcompiler_47.dll")?;
+        let f = GetProcAddress(lib, s!("D3DCompile")).ok_or_else(|| anyhow!("d3dcompiler_47.dll 里没有 D3DCompile"))?;
+        let f: Compile = std::mem::transmute(f);
+        let (entry, target) = (format!("{entry}\0"), format!("{target}\0"));
+        let (mut code, mut errs) = (std::ptr::null_mut(), std::ptr::null_mut());
+        let hr = f(HDR_HLSL.as_ptr() as *const c_void, HDR_HLSL.len(), std::ptr::null(), std::ptr::null(), std::ptr::null(), entry.as_ptr(), target.as_ptr(), 0, 0, &mut code, &mut errs);
+        let bytes = |p: *mut c_void| -> Vec<u8> {
+            if p.is_null() {
+                return Vec::new();
+            }
+            let b = ID3DBlob::from_raw(p);
+            std::slice::from_raw_parts(b.GetBufferPointer() as *const u8, b.GetBufferSize()).to_vec()
+        };
+        let (code, errs) = (bytes(code), bytes(errs));
+        if hr < 0 || code.is_empty() {
+            bail!("编译着色器 {} 失败（0x{:08x}）：{}", entry.trim_end_matches('\0'), hr as u32, String::from_utf8_lossy(&errs).trim());
+        }
+        Ok(code)
+    }
+}
+
+/// 着色器的参数块（和 HLSL 里的 cbuffer C 一一对应，32 字节）
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct HdrParams {
+    /// 画在哪：左上角和宽高（裁剪空间，-1～1，y 向上）
+    rect: [f32; 4],
+    /// 1 = 输入是 sRGB（普通画面、指针），0 = scRGB
+    mode: f32,
+    /// 0 = 亮度面，1 = 色度面
+    plane: f32,
+    /// 普通内容的亮度（scRGB 单位：尼特 / 80）
+    white: f32,
+    /// 1 = 在画指针（输入预乘过透明度，要混合）
+    cursor: f32,
+}
+
+struct HdrConv {
+    device: ID3D11Device,
+    vs: ID3D11VertexShader,
+    ps: ID3D11PixelShader,
+    rtv_y: ID3D11RenderTargetView,
+    rtv_uv: ID3D11RenderTargetView,
+    sampler: ID3D11SamplerState,
+    blend: ID3D11BlendState,
+    raster: ID3D11RasterizerState,
+    params: ID3D11Buffer,
+    out: (u32, u32),
+    /// 来源纹理的着色器视图（来源就那么两三张，按纹理缓存）
+    srvs: Vec<(usize, ID3D11Texture2D, ID3D11ShaderResourceView)>,
+    /// 指针图传到显卡上的那张小纹理
+    cur_tex: Option<(ID3D11Texture2D, ID3D11ShaderResourceView, u32, u32)>,
+}
+
+impl HdrConv {
+    fn new(device: &ID3D11Device, p010: &ID3D11Texture2D, w: u32, h: u32) -> Result<Self> {
+        static CODE: OnceLock<std::result::Result<(Vec<u8>, Vec<u8>), String>> = OnceLock::new();
+        let (vsb, psb) = CODE
+            .get_or_init(|| Ok((compile_hlsl("vs", "vs_4_0").map_err(|e| format!("{e:#}"))?, compile_hlsl("ps", "ps_4_0").map_err(|e| format!("{e:#}"))?)))
+            .as_ref()
+            .map_err(|e| anyhow!("{e}"))?;
+        unsafe {
+            let (mut vs, mut ps) = (None, None);
+            device.CreateVertexShader(vsb, None, Some(&mut vs)).context("建顶点着色器")?;
+            device.CreatePixelShader(psb, None, Some(&mut ps)).context("建像素着色器")?;
+            // P010 的两个面各一个渲染目标：亮度面按 16 位单通道，色度面按 16 位双通道（半尺寸）
+            let rtv = |format: DXGI_FORMAT| -> Result<ID3D11RenderTargetView> {
+                let d = D3D11_RENDER_TARGET_VIEW_DESC {
+                    Format: format,
+                    ViewDimension: D3D11_RTV_DIMENSION_TEXTURE2D,
+                    Anonymous: D3D11_RENDER_TARGET_VIEW_DESC_0 { Texture2D: D3D11_TEX2D_RTV { MipSlice: 0 } },
+                };
+                let mut v = None;
+                device.CreateRenderTargetView(p010, Some(&d), Some(&mut v)).context("这块显卡不能直接往 P010 纹理上画")?;
+                v.ok_or_else(|| anyhow!("建渲染目标失败"))
+            };
+            let (rtv_y, rtv_uv) = (rtv(DXGI_FORMAT_R16_UNORM)?, rtv(DXGI_FORMAT_R16G16_UNORM)?);
+            let sd = D3D11_SAMPLER_DESC {
+                Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+                AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
+                AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
+                AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
+                ComparisonFunc: D3D11_COMPARISON_NEVER,
+                MaxLOD: f32::MAX,
+                ..Default::default()
+            };
+            let mut sampler = None;
+            device.CreateSamplerState(&sd, Some(&mut sampler))?;
+            // 指针用的混合：按透明度盖上去；画面本身不混合（每次画之前按需切换）
+            let mut bd = D3D11_BLEND_DESC::default();
+            bd.RenderTarget[0].BlendEnable = true.into();
+            bd.RenderTarget[0].SrcBlend = D3D11_BLEND_SRC_ALPHA;
+            bd.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
+            bd.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
+            bd.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
+            bd.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
+            bd.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+            bd.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8;
+            let mut blend = None;
+            device.CreateBlendState(&bd, Some(&mut blend))?;
+            let rd = D3D11_RASTERIZER_DESC { FillMode: D3D11_FILL_SOLID, CullMode: D3D11_CULL_NONE, DepthClipEnable: true.into(), ..Default::default() };
+            let mut raster = None;
+            device.CreateRasterizerState(&rd, Some(&mut raster))?;
+            let cd = D3D11_BUFFER_DESC {
+                ByteWidth: std::mem::size_of::<HdrParams>() as u32,
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+                ..Default::default()
+            };
+            let mut params = None;
+            device.CreateBuffer(&cd, None, Some(&mut params))?;
+            let missing = || anyhow!("建着色器资源失败");
+            Ok(Self {
+                device: device.clone(),
+                vs: vs.ok_or_else(missing)?,
+                ps: ps.ok_or_else(missing)?,
+                rtv_y,
+                rtv_uv,
+                sampler: sampler.ok_or_else(missing)?,
+                blend: blend.ok_or_else(missing)?,
+                raster: raster.ok_or_else(missing)?,
+                params: params.ok_or_else(missing)?,
+                out: (w, h),
+                srvs: Vec::new(),
+                cur_tex: None,
+            })
+        }
+    }
+
+    fn srv(&mut self, tex: &ID3D11Texture2D) -> Result<ID3D11ShaderResourceView> {
+        let k = tex.as_raw() as usize;
+        if let Some(v) = self.srvs.iter().find(|v| v.0 == k) {
+            return Ok(v.2.clone());
+        }
+        let mut v = None;
+        unsafe { self.device.CreateShaderResourceView(tex, None, Some(&mut v)).context("建着色器输入视图")? };
+        let v = v.ok_or_else(|| anyhow!("建着色器输入视图失败"))?;
+        if self.srvs.len() >= 4 {
+            self.srvs.clear();
+        }
+        self.srvs.push((k, tex.clone(), v.clone()));
+        Ok(v)
+    }
+
+    /// 把 src（size 大小；scrgb = 是不是 HDR 浮点画面）转成 10 位写到 P010 纹理上，cur 是要叠上去的指针
+    fn run(&mut self, ctx: &ID3D11DeviceContext, src: &ID3D11Texture2D, size: (u32, u32), scrgb: bool, white_nits: f32, cur: Option<&HubCursor>) -> Result<()> {
+        let srv = self.srv(src)?;
+        // 指针图先传上显卡
+        let mut cur_srv = None;
+        if let Some(c) = cur.filter(|c| c.w > 0 && c.h > 0 && c.bgra.len() >= (c.w * c.h * 4) as usize && size.0 > 0 && size.1 > 0) {
+            if self.cur_tex.as_ref().is_none_or(|t| (t.2, t.3) != (c.w, c.h)) {
+                let t = make_tex(&self.device, c.w, c.h)?;
+                let mut v = None;
+                unsafe { self.device.CreateShaderResourceView(&t, None, Some(&mut v))? };
+                self.cur_tex = Some((t, v.ok_or_else(|| anyhow!("建指针视图失败"))?, c.w, c.h));
+            }
+            let t = self.cur_tex.as_ref().unwrap();
+            unsafe { ctx.UpdateSubresource(&t.0, 0, None, c.bgra.as_ptr() as *const _, c.w * 4, 0) };
+            let (sw, sh) = (size.0 as f32, size.1 as f32);
+            cur_srv = Some((t.1.clone(), [c.x as f32 / sw * 2.0 - 1.0, 1.0 - c.y as f32 / sh * 2.0, c.w as f32 / sw * 2.0, -(c.h as f32 / sh * 2.0)]));
+        }
+        let white = white_nits / 80.0;
+        // 这个设备的上下文和采集线程、别的会话共用：设状态到画完这一串不能被别的线程插进来
+        let mt = ctx.cast::<ID3D11Multithread>().ok();
+        unsafe {
+            if let Some(mt) = &mt {
+                mt.Enter();
+            }
+            ctx.IASetInputLayout(None);
+            ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+            ctx.VSSetShader(&self.vs, None);
+            ctx.PSSetShader(&self.ps, None);
+            ctx.VSSetConstantBuffers(0, Some(&[Some(self.params.clone())]));
+            ctx.PSSetConstantBuffers(0, Some(&[Some(self.params.clone())]));
+            ctx.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
+            ctx.RSSetState(&self.raster);
+            for plane in 0..2u32 {
+                let (rtv, vw, vh) = if plane == 0 { (&self.rtv_y, self.out.0, self.out.1) } else { (&self.rtv_uv, self.out.0 / 2, self.out.1 / 2) };
+                ctx.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
+                ctx.RSSetViewports(Some(&[D3D11_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: vw as f32, Height: vh as f32, MinDepth: 0.0, MaxDepth: 1.0 }]));
+                // 画面：铺满，不混合
+                let p = HdrParams { rect: [-1.0, 1.0, 2.0, -2.0], mode: if scrgb { 0.0 } else { 1.0 }, plane: plane as f32, white, cursor: 0.0 };
+                ctx.UpdateSubresource(&self.params, 0, None, &p as *const _ as *const c_void, 0, 0);
+                ctx.OMSetBlendState(None, None, 0xffff_ffff);
+                ctx.PSSetShaderResources(0, Some(&[Some(srv.clone())]));
+                ctx.Draw(4, 0);
+                // 指针：小方块，按透明度盖上去
+                if let Some((cs, rect)) = &cur_srv {
+                    let p = HdrParams { rect: *rect, mode: 1.0, plane: plane as f32, white, cursor: 1.0 };
+                    ctx.UpdateSubresource(&self.params, 0, None, &p as *const _ as *const c_void, 0, 0);
+                    ctx.OMSetBlendState(&self.blend, None, 0xffff_ffff);
+                    ctx.PSSetShaderResources(0, Some(&[Some(cs.clone())]));
+                    ctx.Draw(4, 0);
+                }
+            }
+            // 画完把目标和输入都解绑：P010 纹理接着要交给编码器读，来源纹理采集线程接着要往里拷
+            ctx.OMSetRenderTargets(None, None);
+            ctx.PSSetShaderResources(0, Some(&[None]));
+            ctx.OMSetBlendState(None, None, 0xffff_ffff);
+            if let Some(mt) = &mt {
+                mt.Leave();
+            }
+        }
+        Ok(())
+    }
+}
+
+/// 自检（命令行 --hdr-selftest）：在显卡上把几块已知颜色的画面转成 P010，读回来和按公式算的 10 位数值对比。
+/// 验证着色器能编译、这块显卡能往 P010 上画、换算公式没写错；顺带报本机的 HDR 状态和 10 位编码能力
+pub fn hdr_selftest() -> Vec<String> {
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16G16B16A16_FLOAT;
+    let mut out = Vec::new();
+    let (on, meta) = display_hdr("");
+    out.push(format!("主显示器 HDR：{}，系统报的参数：{meta:?}，SDR 内容亮度：{:?} 尼特", if on { "开" } else { "关" }, sdr_white_nits()));
+    out.push(format!("显卡直编 10 位编码（H.265, AV1）：{:?}", if caps().is_ok() { hdr10_direct() } else { None }));
+    let r = (|| -> Result<Vec<String>> {
+        let (device, ctx) = new_device()?;
+        out_push_device(&device, &mut out);
+        let (w, h) = (64u32, 64u32);
+        let p010 = make_tex_fmt(&device, w, h, DXGI_FORMAT_P010).context("建 P010 纹理")?;
+        let mut conv = HdrConv::new(&device, &p010, w, h)?;
+        let f16 = make_tex_fmt(&device, w, h, DXGI_FORMAT_R16G16B16A16_FLOAT)?;
+        let bgra = make_tex(&device, w, h)?;
+        // 读回用的暂存纹理
+        let mut sd = D3D11_TEXTURE2D_DESC::default();
+        unsafe { p010.GetDesc(&mut sd) };
+        sd.Usage = D3D11_USAGE_STAGING;
+        sd.BindFlags = 0;
+        sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+        let mut staging = None;
+        unsafe { device.CreateTexture2D(&sd, None, Some(&mut staging))? };
+        let staging = staging.ok_or_else(|| anyhow!("建暂存纹理失败"))?;
+        let pq = |nits: f64| -> f64 {
+            let p = (nits.max(0.0) / 10000.0).powf(0.1593017578125);
+            ((0.8359375 + 18.8515625 * p) / (1.0 + 18.6875 * p)).powf(78.84375)
+        };
+        // 按公式算：线性的 BT.709 三色（尼特）→ 10 位的 Y、Cb、Cr
+        let expect = |rgb: [f64; 3]| -> [f64; 3] {
+            let m = [[0.627404, 0.329283, 0.043313], [0.069097, 0.919540, 0.011362], [0.016391, 0.088013, 0.895595]];
+            let e: Vec<f64> = m.iter().map(|r| pq(r[0] * rgb[0] + r[1] * rgb[1] + r[2] * rgb[2])).collect();
+            let y = 0.2627 * e[0] + 0.6780 * e[1] + 0.0593 * e[2];
+            [64.0 + 876.0 * y, 512.0 + 896.0 * (e[2] - y) / 1.8814, 512.0 + 896.0 * (e[0] - y) / 1.4746]
+        };
+        // 半精度浮点：0、1.0（80 尼特）、12.5（1000 尼特）
+        let (h0, h1, h125) = (0u16, 0x3c00u16, 0x4a40u16);
+        let srgb = |v: f64| if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
+        let cases: Vec<(&str, Option<[u16; 3]>, [u8; 3], [f64; 3])> = vec![
+            ("HDR 白 80 尼特", Some([h1, h1, h1]), [0; 3], expect([80.0; 3])),
+            ("HDR 白 1000 尼特", Some([h125, h125, h125]), [0; 3], expect([1000.0; 3])),
+            ("HDR 纯红 80 尼特", Some([h1, h0, h0]), [0; 3], expect([80.0, 0.0, 0.0])),
+            ("HDR 黑", Some([h0, h0, h0]), [0; 3], expect([0.0; 3])),
+            ("普通白（按 203 尼特放）", None, [255, 255, 255], expect([203.0; 3])),
+            ("普通中灰 128", None, [128, 128, 128], expect([203.0 * srgb(128.0 / 255.0); 3])),
+            ("普通纯蓝", None, [0, 0, 255], expect([0.0, 0.0, 203.0])),
+        ];
+        let mut lines = Vec::new();
+        let mut bad = 0;
+        for (name, f, b, want) in cases {
+            let src = if let Some(f) = f {
+                let px: Vec<u16> = (0..w * h).flat_map(|_| [f[0], f[1], f[2], 0x3c00]).collect();
+                unsafe { ctx.UpdateSubresource(&f16, 0, None, px.as_ptr() as *const _, w * 8, 0) };
+                &f16
+            } else {
+                // 内存里是 B G R A
+                let px: Vec<u8> = (0..w * h).flat_map(|_| [b[2], b[1], b[0], 255]).collect();
+                unsafe { ctx.UpdateSubresource(&bgra, 0, None, px.as_ptr() as *const _, w * 4, 0) };
+                &bgra
+            };
+            conv.run(&ctx, src, (w, h), f.is_some(), 203.0, None)?;
+            let got = unsafe {
+                ctx.CopyResource(&staging, &p010);
+                let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+                ctx.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut m))?;
+                let pitch = m.RowPitch as usize;
+                let base = m.pData as *const u8;
+                let rd = |off: usize| (u16::from_le_bytes([*base.add(off), *base.add(off + 1)]) >> 6) as f64;
+                // 亮度面正中一个点；色度面紧跟在亮度面后面（半高，每个点两个 16 位）
+                let y = rd(pitch * (h as usize / 2) + (w as usize / 2) * 2);
+                let uv = pitch * h as usize + pitch * (h as usize / 4) + (w as usize / 4) * 4;
+                let v = [y, rd(uv), rd(uv + 2)];
+                ctx.Unmap(&staging, 0);
+                v
+            };
+            let ok = (0..3).all(|i| (got[i] - want[i]).abs() <= 2.0);
+            if !ok {
+                bad += 1;
+            }
+            lines.push(format!(
+                "{} {name}：得到 Y {:.0} Cb {:.0} Cr {:.0}，应为 Y {:.1} Cb {:.1} Cr {:.1}",
+                if ok { "通过" } else { "不对" },
+                got[0], got[1], got[2], want[0], want[1], want[2]
+            ));
+        }
+        lines.push(if bad == 0 { "HDR 转换自检全部通过".into() } else { format!("HDR 转换自检有 {bad} 项不对") });
+        Ok(lines)
+    })();
+    match r {
+        Ok(l) => out.extend(l),
+        Err(e) => out.push(format!("HDR 转换自检失败：{e:#}")),
+    }
+    out
+}
+
+fn out_push_device(device: &ID3D11Device, out: &mut Vec<String>) {
+    out.push(format!("显卡：{}", describe(device)));
 }
 
 // ---------------- 流水线 ----------------
@@ -374,14 +831,32 @@ struct NvState {
 }
 
 impl NvState {
-    fn new(w: u32, h: u32, fps: u32, kbps: u32, codec: Codec, c444: bool) -> Result<Self> {
-        let sub = GpuSub::new(w, h, fps)?;
+    /// hdr：这一场谈定了发 HDR。HDR 这条路建不起来（显卡不能往 P010 上画、编不了 10 位等）就照普通画面建，由调用方看 enc.hdr 得知
+    fn new(w: u32, h: u32, fps: u32, kbps: u32, codec: Codec, c444: bool, hdr: bool) -> Result<Self> {
+        if hdr && !c444 && codec != Codec::H264 {
+            match Self::build(w, h, fps, kbps, codec, false, true) {
+                Ok(s) => return Ok(s),
+                Err(e) if nvenc::is_unsupported(&e) => log::warn!("这一路发不了 HDR，换算成普通画面发：{e:#}"),
+                // 不是“不支持”的失败是要修的问题：记 error 上报，这一路先按普通画面发
+                Err(e) => log::error!("HDR 直编建不起来，这一路换算成普通画面发：{e:#}"),
+            }
+        }
+        Self::build(w, h, fps, kbps, codec, c444, false)
+    }
+
+    fn build(w: u32, h: u32, fps: u32, kbps: u32, codec: Codec, c444: bool, hdr: bool) -> Result<Self> {
+        let sub = GpuSub::new(w, h, fps, hdr)?;
+        // 显示器参数随码流发给对端（读不到就用通用值）
+        let meta = hdr.then(|| match display_hdr(&crate::displays::capture_target().id).1 {
+            Some((prim, max_nits, min_nits, max_fall)) => HdrMeta { prim, max_nits, min_nits, max_fall },
+            None => HdrMeta::fallback(),
+        });
         let nc = match codec {
             Codec::H264 => NvCodec::H264,
             Codec::H265 => NvCodec::H265,
             Codec::Av1 => NvCodec::Av1,
         };
-        let enc = match NvEncoder::new(&sub.device, w, h, fps, kbps, nc, c444) {
+        let enc = match NvEncoder::new(&sub.device, w, h, fps, kbps, nc, c444, meta) {
             Ok(e) => e,
             // 不是“不支持”的失败：带上这个设备是哪块显卡、什么驱动，事后才查得出原因
             Err(e) if !nvenc::is_unsupported(&e) => return Err(e.context(format!("显卡 {}", describe(&sub.device)))),
@@ -389,7 +864,7 @@ impl NvState {
             Err(e) if c444 && nvenc::is_unsupported(&e) => {
                 log::warn!("NVENC 编不了这路 4:4:4（{e:#}），这一路用 4:2:0");
                 *WHY_NO444.lock().unwrap() = format!("对方显卡编不了这一路的 4:4:4（{e:#}），用普通画质");
-                NvEncoder::new(&sub.device, w, h, fps, kbps, nc, false)?
+                NvEncoder::new(&sub.device, w, h, fps, kbps, nc, false, meta)?
             }
             Err(e) => return Err(e),
         };
@@ -408,6 +883,7 @@ pub struct NvPipeline {
     kbps: u32,
     codec: Codec,
     want444: bool,
+    want_hdr: bool,
     pending: VecDeque<Encoded>,
     force_key: bool,
     have_frame: bool,
@@ -451,7 +927,7 @@ const BROKEN_RETRY: Duration = Duration::from_secs(300);
 /// 这台机器支持显卡直编就建显卡直编流水线：None = 这一路不走显卡直编（调用方建 Media Foundation 流水线）。
 /// 支持却建不起来是要修的问题：记 error（会带整包日志上报），但不让会话没有画面——这一路退回 Media Foundation，
 /// 过一阵再建流水线时重试
-pub fn open(w: u32, h: u32, fps: u32, kbps: u32, codec: Codec, c444: bool) -> Option<Result<NvPipeline>> {
+pub fn open(w: u32, h: u32, fps: u32, kbps: u32, codec: Codec, c444: bool, hdr: bool) -> Option<Result<NvPipeline>> {
     if disabled() {
         log::info!("不走显卡直编：已用环境变量 SUPERDESK_GPU=0 关闭");
         return None;
@@ -466,7 +942,7 @@ pub fn open(w: u32, h: u32, fps: u32, kbps: u32, codec: Codec, c444: bool) -> Op
         return None;
     }
     prepare_thread();
-    match NvState::new(w, h, fps, kbps, codec, c444) {
+    match NvState::new(w, h, fps, kbps, codec, c444, hdr) {
         Ok(nv) => {
             *BROKEN_AT.lock().unwrap() = None;
             if nv.enc.chroma444 || !c444 {
@@ -483,6 +959,7 @@ pub fn open(w: u32, h: u32, fps: u32, kbps: u32, codec: Codec, c444: bool) -> Op
                 kbps,
                 codec,
                 want444: c444,
+                want_hdr: hdr,
                 pending: VecDeque::new(),
                 force_key: true,
                 have_frame: false,
@@ -514,7 +991,7 @@ impl NvPipeline {
     fn rebuild(&mut self, why: &str) {
         self.rebuilds += 1;
         self.nv = None;
-        match NvState::new(self.w, self.h, self.fps, self.kbps, self.codec, self.want444) {
+        match NvState::new(self.w, self.h, self.fps, self.kbps, self.codec, self.want444, self.want_hdr) {
             Ok(nv) => {
                 log::info!("重建显卡编码器（{why}，本会话第 {} 次）：{}", self.rebuilds, nv.enc.name());
                 self.nv = Some(nv);
@@ -531,6 +1008,15 @@ impl NvPipeline {
                 self.broken = format!("{why}；重建失败：{e:#}");
                 self.retry_at = Instant::now() + Duration::from_secs(1);
             }
+        }
+    }
+
+    /// HDR 这条路出了错：这一场剩下的时间换算成普通画面发（会话不能没画面），原因已经记了 error 上报。
+    /// 控制端从状态里看到这一路不再是 HDR，标识随之去掉
+    fn drop_hdr(&mut self, why: &str) {
+        if self.want_hdr && self.nv.as_ref().is_some_and(|n| n.enc.hdr.is_some()) {
+            log::error!("HDR 直编出错（{why}），这一场改成换算后的普通画面");
+            self.want_hdr = false;
         }
     }
 
@@ -587,6 +1073,7 @@ impl Pipeline for NvPipeline {
             }
             Got::Failed(why) => {
                 log::error!("{why}");
+                self.drop_hdr("画面转 10 位失败");
                 self.rebuild(&why);
                 return None;
             }
@@ -613,6 +1100,7 @@ impl Pipeline for NvPipeline {
                     log::error!("显卡编码失败：{e:#}");
                 }
                 if self.errs >= 3 {
+                    self.drop_hdr("10 位编码连续报错");
                     self.rebuild(&format!("NVENC 连续 3 次报错：{e:#}"));
                 }
             }
@@ -683,5 +1171,9 @@ impl Pipeline for NvPipeline {
 
     fn chroma444(&self) -> bool {
         self.nv.as_ref().is_some_and(|n| n.enc.chroma444)
+    }
+
+    fn hdr(&self) -> bool {
+        self.nv.as_ref().is_some_and(|n| n.enc.hdr.is_some())
     }
 }

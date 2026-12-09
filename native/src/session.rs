@@ -329,7 +329,7 @@ async fn run_inner(
         "ice": ice.iter().flat_map(|s| s.urls.clone()).collect::<Vec<_>>(),
         "server": crate::signaling::effective_server(),
         "mode": opts["mode"], "fps": opts["fps"], "kbps": opts["kbps"], "res": opts["res"],
-        "h265": opts["h265"], "h265wc": opts["h265wc"], "av1": opts["av1"], "c444": opts["c444"], "view": opts["view"], "guest": opts["_guest"],
+        "h265": opts["h265"], "h265wc": opts["h265wc"], "av1": opts["av1"], "hdr": opts["hdr"], "c444": opts["c444"], "view": opts["view"], "guest": opts["_guest"],
     }));
     let fb = |typ: &str, parameter: &str| RTCPFeedback { typ: typ.into(), parameter: parameter.into() };
     // 编码格式：控制端声明能解 H.265（opts.h265）、本机又能硬件编时用 H.265，否则 H.264。
@@ -399,6 +399,34 @@ async fn run_inner(
         log::info!("控制端要 AV1：用 AV1");
     } else if opts["av1"] == true {
         log::info!("控制端要 AV1：不启用（{}）", if c444_codec.is_some() { "这一场用真彩" } else { "本机不能硬件编 AV1" });
+    }
+    // HDR：控制端的屏幕是 HDR、又能解 10 位（opts.hdr = {av1, h265w}：标准 AV1 视频轨 / 装在外壳里的 H.265 各能不能），
+    // 本机的显示器开着 HDR、显卡能编 10 位时，画面原样按 HDR10（10 位、BT.2020、PQ）发，不再换算成普通画面。
+    // 条件不满足就和以前一样换算成普通画面发。这一场用了真彩就不发 HDR（不编 10 位 4:4:4）
+    let hdr_caps = if opts["noVideo"] != true { tokio::task::spawn_blocking(video::hdr_caps).await.unwrap_or_default() } else { (false, false, false) };
+    let hdr_want = opts["hdr"].is_object();
+    let hdr = hdr_want
+        && hdr_caps.0
+        && c444_codec.is_none()
+        && ((av1 && opts["hdr"]["av1"] == true && hdr_caps.2) || (!av1 && wrap && video_codec == video::Codec::H265 && opts["hdr"]["h265w"] == true && hdr_caps.1));
+    if hdr_want || hdr_caps.0 {
+        let why = if hdr {
+            ""
+        } else if !hdr_want {
+            "控制端的屏幕不是 HDR 或解不了 10 位"
+        } else if !hdr_caps.0 {
+            "本机显示器没开 HDR"
+        } else if c444_codec.is_some() {
+            "这一场用真彩"
+        } else if !hdr_caps.1 && !hdr_caps.2 {
+            "本机没有能编 10 位的显卡直编"
+        } else {
+            "这一场的编码格式控制端解不了 10 位"
+        };
+        log::info!("HDR：{}", if hdr { format!("原样发（{} 10 位）", video_codec.label()) } else { format!("换算成普通画面发（{why}）") });
+        diag.always("hdr", "sess.hdr", "info", json!({
+            "ctrl": opts["hdr"], "disp": hdr_caps.0, "h265": hdr_caps.1, "av1": hdr_caps.2, "use": hdr, "codec": video_codec.label(), "why": why,
+        }));
     }
     let codec = RTCRtpCodecParameters {
         rtp_codec: RTCRtpCodec {
@@ -526,6 +554,9 @@ async fn run_inner(
         c444_on: AtomicBool::new(c444_codec.is_some()),
         c444_why: std::sync::Mutex::new(c444_why),
         av1_can,
+        hdr,
+        hdr_can: hdr_caps.0 && (hdr_caps.1 || hdr_caps.2),
+        hdr_on: AtomicBool::new(hdr),
         fec,
         ..Default::default()
     });
@@ -747,6 +778,10 @@ struct Live {
     c444_why: std::sync::Mutex<String>,
     /// 本机能不能硬件编 AV1（发给控制端，选项上显示）
     av1_can: bool,
+    /// HDR：这一场谈定了原样发 HDR；本机具备发 HDR 的条件（显示器开着 HDR、显卡能编 10 位）；这一路实际在发 HDR
+    hdr: bool,
+    hdr_can: bool,
+    hdr_on: AtomicBool,
     /// 前向纠错的保护比例（自动码率按丢包率调）
     fec: Arc<crate::netq::FecCtl>,
     /// 最近的往返时间（毫秒）、平滑后的丢包率（千分比），视频线程据此限制关键帧频率、决定帧率
@@ -784,6 +819,9 @@ impl Default for Live {
             c444_on: AtomicBool::new(false),
             c444_why: Default::default(),
             av1_can: false,
+            hdr: false,
+            hdr_can: false,
+            hdr_on: AtomicBool::new(false),
             fec: Default::default(),
             rtt_ms: AtomicU32::new(0),
             loss_permille: AtomicU32::new(0),
@@ -964,6 +1002,8 @@ fn host_state(live: &Live) -> Value {
             "can": live.c444_can, "on": live.c444_on.load(Ordering::Relaxed), "why": *live.c444_why.lock().unwrap(),
             "h264": live.c444_fmt.0, "h265": live.c444_fmt.1,
         },
+        // can：本机具备发 HDR 的条件；on：这一路正在按 HDR10 发
+        "hdr": { "can": live.hdr_can, "on": live.hdr_on.load(Ordering::Relaxed) },
     })
 }
 
@@ -1480,7 +1520,7 @@ fn video_thread(
         crate::displays::set_capture_target(&sel.id());
         let mut cfg = cfg_rx.borrow_and_update().clone();
         let mut applied = live.target.load(Ordering::Relaxed).clamp(1, cfg.kbps);
-        let mut pipe = match video::open(cfg.res, cfg.fps, applied, live.codec, live.c444) {
+        let mut pipe = match video::open(cfg.res, cfg.fps, applied, live.codec, live.c444, live.hdr) {
             Ok(p) => p,
             Err(e) => {
                 log::error!("无法启动视频：{e:#}");
@@ -1514,6 +1554,7 @@ fn video_thread(
         key_req.store(true, Ordering::Relaxed);
         live.hardware.store(pipe.hardware(), Ordering::Relaxed);
         live.c444_on.store(live.c444 && pipe.chroma444(), Ordering::Relaxed);
+        live.hdr_on.store(live.hdr && pipe.hdr(), Ordering::Relaxed);
         if live.c444 && !pipe.chroma444() {
             // 照实说原因：以前这里一律说成“画面太大”，显卡直编根本没起来时也这么说，把人往调分辨率上引
             let why = video::why_no444();
@@ -1638,6 +1679,10 @@ fn video_thread(
             if let Some(f) = dump_file() {
                 use std::io::Write;
                 let _ = f.lock().unwrap().write_all(&enc.data);
+            }
+            // HDR 这条路中途出错会退回普通画面（见 win_nv 的 drop_hdr）：状态跟着变，控制端的 HDR 标识随之去掉
+            if live.hdr {
+                live.hdr_on.store(pipe.hdr(), Ordering::Relaxed);
             }
             // H.265 装进 H.264 外壳（序号每帧加一，对端据此发现丢帧）
             let data = if live.wrap {

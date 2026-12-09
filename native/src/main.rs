@@ -230,6 +230,14 @@ fn main() -> anyhow::Result<()> {
         }
         return Ok(());
     }
+    // HDR 转换自检：着色器能不能编译、显卡能不能往 P010 上画、换算数值对不对
+    #[cfg(all(windows, not(feature = "win7")))]
+    if has("--hdr-selftest") {
+        for l in video::hdr_selftest() {
+            println!("{l}");
+        }
+        return Ok(());
+    }
     if has("--netdiag") {
         let ice: Vec<String> =
             status::read()["ice"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect()).unwrap_or_default();
@@ -397,7 +405,7 @@ fn main() -> anyhow::Result<()> {
                 return Ok(());
             }
         }
-        let mut pipe = match video::open(max_h, 60, 20000, video::Codec::H265, true) {
+        let mut pipe = match video::open(max_h, 60, 20000, video::Codec::H265, true, false) {
             Ok(p) => p,
             Err(e) => {
                 println!("建真彩流水线失败：{e:#}");

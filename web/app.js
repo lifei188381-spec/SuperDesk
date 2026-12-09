@@ -969,6 +969,29 @@ const remote = (() => {
   };
   // 这一场是不是 AV1（被控端发来的提议里写着）
   let av1Live = false;
+  // HDR：本机这块屏幕现在是 HDR（窗口挪到别的屏会变，所以每次连接时问）、又能解 10 位时告诉被控端（opts.hdr），
+  // 它的显示器开着 HDR、显卡能编 10 位就原样按 HDR10（10 位、BT.2020、PQ）发；否则和以前一样由它换算成普通画面。
+  // 目前能解的只有标准的 AV1 视频轨（网页内核直接解并按 HDR 显示）。localStorage sd_hdr=0 可手动关掉
+  const hdrScreen = () => { try { return matchMedia('(dynamic-range: high)').matches; } catch { return false; } };
+  const hdrWant = (id) => {
+    try { return canAv1(id) && hdrScreen() && localStorage.getItem('sd_hdr') !== '0' ? { av1: true } : undefined; } catch { return undefined; }
+  };
+  // 被控端说这一路正在按 HDR 发（host / state 里的 hdr.on）；本机解出来的画面是不是真的 HDR（PQ 曲线）：null = 还没看 / 这个内核看不了
+  let hostHdr = false, hdrSeen = null;
+  // 两头都通了才算：被控端在按 HDR 发、本机屏幕是 HDR、解出来的画面没有被认成普通画面
+  const hdrLive = () => hostHdr && !!sid && hdrScreen() && hdrSeen !== false;
+  // 从正在播的画面取一帧看它的色彩参数（能取的内核才有结论）
+  const hdrProbe = () => {
+    if (!hostHdr || !video || !video.videoWidth || typeof VideoFrame !== 'function') return;
+    try {
+      const f = new VideoFrame(video);
+      const cs = f.colorSpace || {};
+      f.close();
+      if (!cs.transfer) return;
+      const ok = cs.transfer === 'pq' || cs.transfer === 'hlg';
+      if (ok !== hdrSeen) { hdrSeen = ok; tele('log', 'hdr.frame', { ok, transfer: cs.transfer, primaries: cs.primaries, matrix: cs.matrix, full: cs.fullRange }); setSummary(); }
+    } catch {}
+  };
 
   // 开 / 关真彩（要换编码方式，连着的话重连一次）。user：是人点的（会把模式带到“自定义”），预设切换时不算
   function setC444(on, user) {
@@ -1095,6 +1118,7 @@ const remote = (() => {
     const c444Pre = c444Before(device);
     c444Want = canC444(device.id);
     av1Live = false;
+    hostHdr = false; hdrSeen = null;
     wcWant = canWc(device.id);
     c444Told = false;
     // 连接前已经知道的先填上（开关马上置灰并说明原因）；连上后被控端报来的会盖掉它
@@ -1107,7 +1131,8 @@ const remote = (() => {
     softFps = c444Want && c444Soft(device.id) ? softCap().fps : 0;
     softSlow = softFast = 0;
     if (softFps) tele('log', 'c444.soft', { fps: softFps, res: softCap().res });
-    const connectOpts = { ...cfg(), clip2: true, h265: !ndecAll && canH265(device.id), h265wc: wcWant, c444: c444Want ? c444Ok : undefined, av1: canAv1(device.id) || undefined, view: !!(PREVIEW || VIEW), extend: EXTEND };
+    const connectOpts = { ...cfg(), clip2: true, h265: !ndecAll && canH265(device.id), h265wc: wcWant, c444: c444Want ? c444Ok : undefined, av1: canAv1(device.id) || undefined, hdr: hdrWant(device.id), view: !!(PREVIEW || VIEW), extend: EXTEND };
+    if (canAv1(device.id) || hdrScreen()) tele('log', 'hdr.cap', { screen: hdrScreen(), av1: canAv1(device.id), want: !!connectOpts.hdr });
     const pass = device.pass || (EMBED && EMBED.device === device.id && EMBED.pass) || (LAUNCH && LAUNCH.device === device.id && LAUNCH.pass) || '';
     // 谁的设备都要先和对方直接核对验证码 / 固定密码（guestProve），密码不经过服务器；核对通过后 connect 里只带个标记。
     // 没有密码、或者密码不对：在这一页里问（客户端的远控窗口可以顺手勾“记住密码”报回程序）
@@ -1569,6 +1594,12 @@ const remote = (() => {
       delete hostInfo.t;
       if (m.t === 'host' && lastDev && !EXTEND) wallKeep.ask(lastDev.id, send);
       profHost();
+      if (m.hdr && typeof m.hdr === 'object') {
+        const on = !!m.hdr.on;
+        if (on !== hostHdr) { hostHdr = on; hdrSeen = null; tele('log', 'hdr.host', { on, can: !!m.hdr.can }); }
+        setSummary();
+        if (on) [500, 2000, 5000].forEach((ms) => setTimeout(hdrProbe, ms));
+      }
       if (m.c444 && typeof m.c444 === 'object') {
         hostC444 = m.c444;
         if (lastDev && typeof m.c444.h265 === 'boolean') hostEnc444[lastDev.id] = { h264: !!m.c444.h264, h265: !!m.c444.h265 };
@@ -2697,8 +2728,10 @@ const remote = (() => {
       if (!h) { const e = $('#r-res'), op = e.options[e.selectedIndex]; return (op && op.dataset.s) || ''; }
       return h >= 2100 ? '4K' : h >= 1400 ? '2K' : h + 'p';
     };
-    const q = !p ? Q_KEYS.map(txt).filter(Boolean).join(' · ') || '画质'
-      : [resNow(), `${effFps()} 帧`, ('q' in o) && txt('#r-quality')].filter(Boolean).join(' · ');
+    // 两头的 HDR 都通了（被控端按 HDR 发、本机按 HDR 解出来显示）就标上 HDR
+    const hdr = hdrLive() && 'HDR';
+    const q = !p ? [Q_KEYS.map(txt).filter(Boolean).join(' · ') || '画质', hdr].filter(Boolean).join(' · ')
+      : [resNow(), `${effFps()} 帧`, hdr, ('q' in o) && txt('#r-quality')].filter(Boolean).join(' · ');
     const ico = $('#r-set-ico');
     if (ico && ico.dataset.p !== p) { ico.dataset.p = p; ico.innerHTML = MODE_ICON[p] || ''; }
     if (p) {
@@ -2791,7 +2824,9 @@ const remote = (() => {
     };
     video.addEventListener('resize', apply);
     addEventListener('resize', apply);
-    video.addEventListener('resize', () => setSummary());   // 按钮上写的是实际分辨率
+    video.addEventListener('resize', () => { setSummary(); hdrProbe(); });   // 按钮上写的是实际分辨率
+    // 窗口挪到另一块屏（HDR ↔ 普通）时更新 HDR 标识
+    try { matchMedia('(dynamic-range: high)').addEventListener('change', () => setSummary()); } catch {}
     apply();
   }
   // 把远端电脑的屏幕切到另一个分辨率（被控端支持时才显示这一项）

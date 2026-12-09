@@ -376,6 +376,9 @@ struct DdaCapture {
     hdr: String,
     /// HDR 时用来把浮点画面换算回普通画面的查找表
     hdr_lut: Option<Vec<u8>>,
+    /// 建这次桌面复制时判定的 HDR 开关，以及上次复查的时刻（开关变了就重建，见 recheck_hdr）
+    want_hdr: bool,
+    hdr_checked: Instant,
     /// “中断→重建”连发时的日志限流
     burst: ReopenBurst,
     /// 显卡直编（见 win_nv.rs）：设备开了多线程保护、能让编码线程共用；设备代号（采集重建换了设备，旧纹理就不能再用）
@@ -384,6 +387,11 @@ struct DdaCapture {
     /// 最新桌面画面在显卡上的拷贝（不带指针），以及画上指针的那一份
     gclean: Option<ID3D11Texture2D>,
     gbaked: Option<ID3D11Texture2D>,
+    /// HDR 浮点画面在显卡上的拷贝（给 HDR 直编），以及里面是不是最新画面
+    g16: Option<ID3D11Texture2D>,
+    g16valid: bool,
+    /// 下一帧即使“只是指针动了”也照样读（刚为 HDR 直编重建过桌面复制，等的就是那张完整画面）
+    force_read: bool,
     /// gclean 里是不是最新画面；self.bgra 是不是比 gclean 旧（只有显卡直编在用时不读回内存）
     gvalid: bool,
     cpu_stale: bool,
@@ -400,6 +408,8 @@ struct DdaCapture {
 struct Want {
     cpu: bool,
     gpu: bool,
+    /// 有 HDR 直编在用：HDR 浮点画面原样留一份在显卡上（不读回、不换算）
+    hdr: bool,
     regen: bool,
 }
 
@@ -407,6 +417,18 @@ struct Want {
 struct CapOut {
     bgra: Option<Vec<u8>>,
     tex: Option<ID3D11Texture2D>,
+    /// HDR 浮点画面（scRGB）在显卡上的那份，以及要画上去的指针
+    tex16: Option<ID3D11Texture2D>,
+    cur: Option<Arc<HubCursor>>,
+}
+
+/// 要画进 HDR 画面的指针：屏幕坐标、尺寸、预乘过透明度的 BGRA 像素（HDR 直编在着色器里叠上去）
+pub(super) struct HubCursor {
+    pub x: i32,
+    pub y: i32,
+    pub w: u32,
+    pub h: u32,
+    pub bgra: Vec<u8>,
 }
 
 /// 采集用的 D3D 设备编号：每建一个加一
@@ -452,6 +474,88 @@ fn sdr_white_nits() -> Option<f32> {
 /// 按节拍算，晚到的那几毫秒下一帧补回来，长期平均就是要的帧率。停了一阵再出帧时不追赶（最多提前半个间隔）
 pub(super) fn paced(last: Instant, interval: Duration, now: Instant) -> Instant {
     (last + interval).max(now.checked_sub(interval / 2).unwrap_or(now)).min(now)
+}
+
+/// 这块显示器现在是不是开着 HDR。两处任一处说是就算：
+/// - 显示输出的色彩空间是 HDR10（G2084 / P2020）；
+/// - 系统显示配置里这块屏的“高级颜色”开着。
+/// 只问前一处不够：实测嗨皮杨-PC 上 HDR 开着，被控端进程连着几个小时、每场会话新建采集都读到“没开”，画面发白，
+/// 进程重启后才读对。两处问的是系统里不同的地方；而且每次重建采集、每隔几秒都重新问（见 recheck_hdr），不再只在开头问一次。
+/// 问错了也不要紧：开着就向系统要“浮点或 8 位”的画面，系统给什么格式由它定，我们按实际拿到的格式处理
+fn hdr_on(output: &IDXGIOutput1) -> bool {
+    let by_space = output
+        .cast::<IDXGIOutput6>()
+        .ok()
+        .and_then(|o| unsafe { o.GetDesc1() }.ok())
+        .is_some_and(|d| d.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020);
+    if by_space {
+        return true;
+    }
+    let name = unsafe { output.GetDesc() }
+        .map(|d| String::from_utf16_lossy(&d.DeviceName[..d.DeviceName.iter().position(|&c| c == 0).unwrap_or(32)]))
+        .unwrap_or_default();
+    advanced_color_on(&name)
+}
+
+/// 系统显示配置里，这个设备名（\\.\DISPLAYn）的屏“高级颜色”是不是开着
+fn advanced_color_on(gdi_name: &str) -> bool {
+    use windows::Win32::Devices::Display::{
+        DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QueryDisplayConfig, DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO,
+        DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO, DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO,
+        DISPLAYCONFIG_SOURCE_DEVICE_NAME, QDC_ONLY_ACTIVE_PATHS,
+    };
+    if gdi_name.is_empty() {
+        return false;
+    }
+    unsafe {
+        let (mut np, mut nm) = (0u32, 0u32);
+        if GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut np, &mut nm).0 != 0 {
+            return false;
+        }
+        let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); np as usize];
+        let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); nm as usize];
+        if QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &mut np, paths.as_mut_ptr(), &mut nm, modes.as_mut_ptr(), None).0 != 0 {
+            return false;
+        }
+        for p in &paths[..np as usize] {
+            let mut sn = DISPLAYCONFIG_SOURCE_DEVICE_NAME::default();
+            sn.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+            sn.header.size = std::mem::size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32;
+            sn.header.adapterId = p.sourceInfo.adapterId;
+            sn.header.id = p.sourceInfo.id;
+            if DisplayConfigGetDeviceInfo(&mut sn.header) != 0 {
+                continue;
+            }
+            let n = String::from_utf16_lossy(&sn.viewGdiDeviceName[..sn.viewGdiDeviceName.iter().position(|&c| c == 0).unwrap_or(32)]);
+            if !n.eq_ignore_ascii_case(gdi_name) {
+                continue;
+            }
+            let mut info = DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO::default();
+            info.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO;
+            info.header.size = std::mem::size_of::<DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO>() as u32;
+            info.header.adapterId = p.targetInfo.adapterId;
+            info.header.id = p.targetInfo.id;
+            // 位域：第 0 位支持，第 1 位开着，第 3 位被强制关掉
+            if DisplayConfigGetDeviceInfo(&mut info.header) == 0 {
+                let v = info.Anonymous.value;
+                return v & 0b10 != 0 && v & 0b1000 == 0;
+            }
+        }
+    }
+    false
+}
+
+/// 这块显示器（空 = 主显示器）现在是不是开着 HDR，以及系统报的显示器参数：
+/// 三原色和白点的色度坐标（红、绿、蓝、白）、最高 / 最低亮度、整屏最高亮度（尼特）。读不到参数时后一项是 None
+#[cfg(not(feature = "win7"))]
+#[allow(clippy::type_complexity)]
+pub(super) fn display_hdr(device: &str) -> (bool, Option<([[f32; 2]; 4], f32, f32, f32)>) {
+    let Ok((_, output)) = find_output(device) else { return (false, None) };
+    let on = hdr_on(&output);
+    let meta = output.cast::<IDXGIOutput6>().ok().and_then(|o| unsafe { o.GetDesc1() }.ok()).filter(|d| d.MaxLuminance > 1.0 && d.RedPrimary[0] > 0.0).map(|d| {
+        ([d.RedPrimary, d.GreenPrimary, d.BluePrimary, d.WhitePoint], d.MaxLuminance, d.MinLuminance, d.MaxFullFrameLuminance)
+    });
+    (on, meta)
 }
 
 /// 找到要采的显示器（按设备名，如 `\\.\DISPLAY2`；空 = 主屏）所在的显卡和输出，
@@ -528,10 +632,10 @@ impl DdaCapture {
         let gpu_ok = context.cast::<ID3D11Multithread>().map(|mt| unsafe { mt.SetMultithreadProtected(true) }).is_ok();
         // 色彩空间为 “G2084 / P2020” 即 HDR10
         let desc1 = output.cast::<IDXGIOutput6>().ok().and_then(|o| unsafe { o.GetDesc1() }.ok());
-        let is_hdr = desc1.as_ref().is_some_and(|d| d.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020);
+        let is_hdr = hdr_on(&output);
         // 系统报的色彩空间、位深、峰值亮度：画面发白 / 发灰时靠它判断是不是 HDR 没认出来（随首帧那条记录上报）
         let color_note = match &desc1 {
-            Some(d) => format!("色彩空间 {}，{} 位，峰值 {:.0} 尼特", d.ColorSpace.0, d.BitsPerColor, d.MaxLuminance),
+            Some(d) => format!("色彩空间 {}，{} 位，峰值 {:.0} 尼特，判定 HDR {}", d.ColorSpace.0, d.BitsPerColor, d.MaxLuminance, if is_hdr { "开" } else { "关" }),
             None => "色彩空间读不到".to_string(),
         };
         let (dupl, hdr, hdr_lut) = Self::duplicate(&output, &device, is_hdr)?;
@@ -558,10 +662,15 @@ impl DdaCapture {
             retry_at: None,
             hdr,
             hdr_lut,
+            want_hdr: is_hdr,
+            hdr_checked: Instant::now(),
             burst: ReopenBurst::default(),
             gpu_ok,
             dev_gen: DEV_GEN.fetch_add(1, Ordering::Relaxed),
             gclean: None,
+            g16: None,
+            g16valid: false,
+            force_read: false,
             gbaked: None,
             gvalid: false,
             cpu_stale: false,
@@ -596,18 +705,33 @@ impl DdaCapture {
         Ok((unsafe { output.DuplicateOutput(device) }.context("桌面复制不可用")?, String::new(), None))
     }
 
+    /// 每 3 秒问一次显示器的 HDR 开关，和建这次桌面复制时不一样就重建（系统多数时候会自己让复制句柄失效，这里兜底）
+    fn recheck_hdr(&mut self) {
+        if self.hdr_checked.elapsed() < Duration::from_secs(3) {
+            return;
+        }
+        self.hdr_checked = Instant::now();
+        if self.dupl.is_some() && hdr_on(&self.output) != self.want_hdr {
+            self.reopen();
+        }
+    }
+
     /// 桌面切换（UAC、锁屏、登录界面）后复制句柄会失效：跟到新的输入桌面上重新建立
     fn reopen(&mut self) {
         self.dupl = None;
         self.staging = None; // 画面格式可能变了，暂存纹理重建
         self.gvalid = false;
         let attached = crate::winutil::attach_input_desktop();
-        match Self::duplicate(&self.output, &self.device, !self.hdr.is_empty()) {
+        // HDR 开关每次重建都重新问：以前沿用建采集时的结论，会话中途开 / 关 HDR 就一直按老的来
+        let is_hdr = hdr_on(&self.output);
+        if is_hdr != self.want_hdr {
+            log::info!("显示器的 HDR 状态变了：现在{}", if is_hdr { "开着" } else { "关着" });
+        }
+        (self.want_hdr, self.hdr_checked) = (is_hdr, Instant::now());
+        match Self::duplicate(&self.output, &self.device, is_hdr) {
             Ok((d, note, lut)) => {
                 self.dupl = Some(d);
-                if !note.is_empty() {
-                    (self.hdr, self.hdr_lut) = (note, lut);
-                }
+                (self.hdr, self.hdr_lut) = (note, lut);
                 // 新桌面的第一帧要整张重新读
                 self.bgra.clear();
                 if self.burst.should_log_follow(&self.desktop) {
@@ -647,10 +771,17 @@ impl DdaCapture {
         let t1 = Instant::now();
         self.burst.expire();
         self.follow_desktop();
+        self.recheck_hdr();
         // 上一次拿到的是全黑首帧：到点了就重建采集再要一次
         if self.bgra.is_empty() && self.retry_at.is_some_and(|t| Instant::now() >= t) {
             self.retry_at = None;
             self.reopen();
+        }
+        // 有 HDR 直编刚加入、显示器是 HDR、手里却没有 HDR 画面在显卡上（之前没人要，没留）：桌面静止时系统不会再给新画面，
+        // 重建桌面复制——新建的复制第一帧总是完整的桌面
+        if want.regen && want.hdr && self.gpu_ok && !self.fmt8 && !self.g16valid && !self.bgra.is_empty() && self.dupl.is_some() {
+            self.reopen();
+            self.force_read = true;
         }
         let Some(dupl) = self.dupl.clone() else {
             self.reopen();
@@ -666,7 +797,7 @@ impl DdaCapture {
         // 显卡直编在用时不能长时间等：AcquireNextFrame 等待期间一直占着 D3D 设备的锁（同一设备开了多线程保护），
         // 编码线程的拷贝 / 缩放 / NVENC 提交全被挡住，实测帧率掉到个位数（OBS 也是传 0 不等）。改成不等、没有就睡 2 毫秒再问
         let wait = if regen { Duration::ZERO } else { timeout };
-        let poll = want.gpu && self.gpu_ok && !wait.is_zero();
+        let poll = (want.gpu || want.hdr) && self.gpu_ok && !wait.is_zero();
         let deadline = Instant::now() + wait;
         let got = loop {
             let r = unsafe { dupl.AcquireNextFrame(if poll { 0 } else { wait.as_millis() as u32 }, &mut info, &mut res) };
@@ -715,9 +846,13 @@ impl DdaCapture {
         self.last_out = paced(self.last_out, self.min_interval, Instant::now());
         let t3 = Instant::now();
         // 显卡上的一份（显卡直编在用、画面是普通 8 位时）
-        let tex = if want.gpu && self.gpu_ok && self.fmt8 { self.gpu_frame() } else { None };
-        // 内存里的一份：有读回流水线在用，或者显卡那份给不出来
-        let bgra = if want.cpu || tex.is_none() {
+        // （HDR 直编遇到普通画面——会话中途关了 HDR——也拿这一份，由它自己放进 HDR 码流）
+        let tex = if (want.gpu || want.hdr) && self.gpu_ok && self.fmt8 { self.gpu_frame() } else { None };
+        // HDR 浮点画面的一份（HDR 直编在用时），指针另给、由着色器叠上去
+        let tex16 = if want.hdr && self.g16valid { self.g16.clone() } else { None };
+        let cur = if tex16.is_some() && crate::cursor::need_baked() { self.hub_cursor() } else { None };
+        // 内存里的一份：有读回流水线在用，或者显卡那份给不出来（普通直编遇到 HDR 画面也要它：换算成普通画面的那份）
+        let bgra = if want.cpu || (want.gpu && tex.is_none()) || (tex.is_none() && tex16.is_none()) {
             if self.cpu_stale && self.readback_clean().is_err() {
                 return None;
             }
@@ -739,7 +874,37 @@ impl DdaCapture {
             *slot += d.as_micros() as u64;
         }
         self.timed_frames += 1;
-        Some(CapOut { bgra, tex })
+        Some(CapOut { bgra, tex, tex16, cur })
+    }
+
+    /// 把当前指针画成一小块预乘透明度的图：在全黑和全白两种底上各画一遍，两边一样的地方不透明，差多少就透多少
+    /// （反色指针没法这样表示，会显示成不透明的浅色，够看清位置）
+    fn hub_cursor(&self) -> Option<Arc<HubCursor>> {
+        let c = &self.cursor;
+        if !c.visible || c.shape.is_empty() || c.info.Width == 0 {
+            return None;
+        }
+        let mono = c.info.Type == 1;
+        let (cw, ch) = (c.info.Width as usize, if mono { c.info.Height as usize / 2 } else { c.info.Height as usize });
+        if cw == 0 || ch == 0 || cw > 512 || ch > 512 {
+            return None;
+        }
+        let mut black = vec![0u8; cw * ch * 4];
+        let mut white = vec![255u8; cw * ch * 4];
+        draw_cursor_at(&mut black, cw, ch, c, c.x, c.y);
+        draw_cursor_at(&mut white, cw, ch, c, c.x, c.y);
+        let mut out = vec![0u8; cw * ch * 4];
+        for i in 0..cw * ch {
+            let (b, w) = (&black[i * 4..i * 4 + 3], &white[i * 4..i * 4 + 3]);
+            let diff = (0..3).map(|k| w[k] as i32 - b[k] as i32).sum::<i32>() / 3;
+            let a = (255 - diff).clamp(0, 255) as u8;
+            // 黑底上画出来的就是“颜色 × 透明度”
+            out[i * 4] = b[0].min(a);
+            out[i * 4 + 1] = b[1].min(a);
+            out[i * 4 + 2] = b[2].min(a);
+            out[i * 4 + 3] = a;
+        }
+        Some(Arc::new(HubCursor { x: c.x, y: c.y, w: cw as u32, h: ch as u32, bgra: out }))
     }
 
     /// 新建（或尺寸 / 格式不对时重建）一块和 desc 一样大的显卡纹理：默认用途，可做渲染目标和着色器输入（视频处理器要）
@@ -859,7 +1024,7 @@ impl DdaCapture {
 
     /// 内存里的画面比显卡上的旧（这段时间只有显卡直编在用）：从显卡那份读回来
     fn readback_clean(&mut self) -> Result<()> {
-        let clean = self.gclean.clone().ok_or_else(|| anyhow!("没有显卡画面"))?;
+        let clean = if self.g16valid { self.g16.clone() } else { self.gclean.clone() }.ok_or_else(|| anyhow!("没有显卡画面"))?;
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         unsafe { clean.GetDesc(&mut desc) };
         self.readback(&clean, &desc)?;
@@ -890,6 +1055,13 @@ impl DdaCapture {
             self.bgra.resize(w * h * 4, 0);
             self.size = (w, h);
             let src = std::slice::from_raw_parts(mapped.pData as *const u8, stride * h);
+            // 以实际拿到的格式为准：来的是浮点画面而手里没有换算表（判定和系统给的对不上）就现建一张，不能把浮点数据当 8 位画面发出去
+            if desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT && self.hdr_lut.is_none() {
+                let nits = sdr_white_nits();
+                self.hdr = format!("HDR 开，已换算（SDR 亮度 {} 尼特{}）", nits.unwrap_or(200.0).round(), if nits.is_none() { "，系统值读不到，按默认" } else { "" });
+                self.hdr_lut = Some(crate::capture::hdr_lut(nits.unwrap_or(200.0)));
+                log::info!("拿到的是 HDR 浮点画面：{}", self.hdr);
+            }
             match (&self.hdr_lut, desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT) {
                 // HDR 的浮点画面：查表换算回普通的 8 位画面
                 (Some(lut), true) => crate::capture::scrgb_to_bgra(src, stride, w, h, lut, &mut self.bgra),
@@ -925,16 +1097,32 @@ impl DdaCapture {
             // 还没有画面时（刚建立采集）不能简单跳过：屏幕如果一直静止（比如没人登录的登录界面），
             // 系统只给这一帧，跳过就永远黑屏了。所以照样读出来，在下面判断它是不是有效画面
             let initial = self.bgra.is_empty();
-            if info.LastPresentTime == 0 && !initial {
+            if info.LastPresentTime == 0 && !initial && !self.force_read {
                 return Ok(());
             }
             let tex: ID3D11Texture2D = res.ok_or_else(|| anyhow!("没有桌面纹理"))?.cast()?;
+            self.force_read = false;
             let mut desc = D3D11_TEXTURE2D_DESC::default();
             tex.GetDesc(&mut desc);
             self.fmt8 = desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM;
             // 显卡直编在用：在显卡上留一份拷贝（显卡内部复制，几乎不花时间）
-            let gpu = want.gpu && self.gpu_ok && self.fmt8;
+            let gpu = (want.gpu || want.hdr) && self.gpu_ok && self.fmt8;
             self.gvalid = false;
+            // HDR 直编在用、来的是 HDR 浮点画面：原样在显卡上留一份
+            self.g16valid = false;
+            if want.hdr && self.gpu_ok && desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT {
+                let r = (|| -> Result<()> {
+                    if Self::tex_size(&self.g16) != Some((desc.Width, desc.Height)) {
+                        self.g16 = Some(self.make_tex(desc.Width, desc.Height, desc.Format)?);
+                    }
+                    self.context.CopyResource(self.g16.as_ref().unwrap(), &tex);
+                    Ok(())
+                })();
+                match r {
+                    Ok(()) => self.g16valid = true,
+                    Err(e) => log::warn!("HDR 画面拷到显卡纹理失败，这一帧给换算后的普通画面：{e:#}"),
+                }
+            }
             if gpu {
                 let r = (|| -> Result<()> {
                     if Self::tex_size(&self.gclean) != Some((desc.Width, desc.Height)) {
@@ -952,7 +1140,8 @@ impl DdaCapture {
                 }
             }
             // 只有显卡直编在用时不读回内存（第一帧例外：要靠它判断是不是全黑的无效画面）
-            if self.gvalid && !want.cpu && !initial {
+            // （HDR 那份在、又没有普通直编等着要换算后的画面时同理）
+            if (self.gvalid || (self.g16valid && !want.gpu)) && !want.cpu && !initial {
                 self.cpu_stale = true;
                 if self.size != (desc.Width as usize, desc.Height as usize) {
                     // 尺寸变了：内存那份已经对不上，下次要用时从显卡读回
@@ -1201,6 +1390,9 @@ struct HubFrame {
     /// 显卡上的画面（有显卡直编在用时才有），以及它所在设备的编号
     tex: Option<ID3D11Texture2D>,
     dev_gen: u64,
+    /// HDR 浮点画面在显卡上的那份（有 HDR 直编在用、显示器开着 HDR 时才有），和要叠上去的指针
+    tex16: Option<ID3D11Texture2D>,
+    cur: Option<Arc<HubCursor>>,
 }
 
 struct Hub {
@@ -1214,6 +1406,8 @@ struct Hub {
     /// 在用的读回流水线、显卡直编各有几个（决定采集线程要不要读回内存、要不要在显卡上留拷贝）
     cpu_subs: AtomicU32,
     gpu_subs: AtomicU32,
+    /// 在用的 HDR 直编有几个
+    hdr_subs: AtomicU32,
     /// 有新会话加入：没有新画面也补发一帧给它
     regen: std::sync::atomic::AtomicBool,
     /// 采集用的 D3D 设备（开了多线程保护的才放进来），显卡直编在同一个设备上编码
@@ -1240,6 +1434,7 @@ fn hub_open(fps: u32, device: String) -> Result<Arc<Hub>> {
         read_ms: Mutex::new((0.0, 0.0)),
         cpu_subs: AtomicU32::new(0),
         gpu_subs: AtomicU32::new(0),
+        hdr_subs: AtomicU32::new(0),
         regen: std::sync::atomic::AtomicBool::new(false),
         dev: Mutex::new(None),
         gpu_ok: std::sync::atomic::AtomicBool::new(false),
@@ -1284,7 +1479,7 @@ fn hub_open(fps: u32, device: String) -> Result<Arc<Hub>> {
             let (frame, size) = if let Some(g) = gdi.as_mut() {
                 // 兼容截屏只有内存画面：显卡直编的会话看到这个会退回读回流水线
                 h.gpu_ok.store(false, Ordering::Relaxed);
-                let f = g.next_bgra(Duration::from_millis(300)).map(|b| (Some(b), None, 0));
+                let f = g.next_bgra(Duration::from_millis(300)).map(|b| (Some(b), None, 0, None, None));
                 let size = g.size;
                 if !g.desktop_changed && dda_retry.elapsed() > Duration::from_secs(15) {
                     dda_retry = Instant::now();
@@ -1326,12 +1521,20 @@ fn hub_open(fps: u32, device: String) -> Result<Arc<Hub>> {
                 let want = Want {
                     cpu: h.cpu_subs.load(Ordering::Relaxed) > 0,
                     gpu: h.gpu_subs.load(Ordering::Relaxed) > 0,
+                    hdr: h.hdr_subs.load(Ordering::Relaxed) > 0,
                     regen: h.regen.swap(false, Ordering::Relaxed),
                 };
                 let out = cap.next_frame(Duration::from_millis(300), want);
                 h.gpu_ok.store(cap.gpu_ok && cap.fmt8, Ordering::Relaxed);
+                // HDR 状态会话中途会变（开 / 关 HDR、重建采集）：变了就同步给监测卡片
+                {
+                    let mut hh = h.hdr.lock().unwrap();
+                    if *hh != cap.hdr {
+                        *hh = cap.hdr.clone();
+                    }
+                }
                 let gen = cap.dev_gen;
-                let f = out.map(|o| (o.bgra, o.tex, gen));
+                let f = out.map(|o| (o.bgra, o.tex, gen, o.tex16, o.cur));
                 if f.is_some() {
                     dda_got = true;
                 }
@@ -1364,9 +1567,9 @@ fn hub_open(fps: u32, device: String) -> Result<Arc<Hub>> {
                 std::thread::sleep(Duration::from_millis(300));
                 (None, (0, 0))
             };
-            if let Some((bgra, tex, dev_gen)) = frame {
+            if let Some((bgra, tex, dev_gen, tex16, cur)) = frame {
                 seq += 1;
-                *h.frame.lock().unwrap() = Some(HubFrame { seq, w: size.0, h: size.1, bgra: bgra.map(Arc::new), tex, dev_gen });
+                *h.frame.lock().unwrap() = Some(HubFrame { seq, w: size.0, h: size.1, bgra: bgra.map(Arc::new), tex, dev_gen, tex16, cur });
                 h.cv.notify_all();
             }
         }
