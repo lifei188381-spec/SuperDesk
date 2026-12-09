@@ -267,6 +267,8 @@ type FnLastError = unsafe extern "system" fn(*mut c_void) -> *const std::ffi::c_
 struct Api {
     /// 驱动支持的最高编码接口版本：(主版本 << 4) | 次版本（出错时写进日志）
     max_ver: u32,
+    /// 重新初始化接口用（见 open_session）
+    create: FnCreateInstance,
     open_session_ex: FnOpenSessionEx,
     get_caps: FnGetCaps,
     preset_config_ex: FnPresetConfigEx,
@@ -340,6 +342,7 @@ unsafe fn load() -> Result<Api> {
     };
     Ok(Api {
         max_ver: v,
+        create,
         open_session_ex: std::mem::transmute(f(off::FL_OPEN_SESSION_EX)?),
         get_caps: std::mem::transmute(f(off::FL_GET_ENCODE_CAPS)?),
         preset_config_ex: std::mem::transmute(f(off::FL_GET_PRESET_CONFIG_EX)?),
@@ -377,13 +380,39 @@ pub fn caps444(device: &ID3D11Device) -> Result<(bool, bool)> {
     Ok(r)
 }
 
+/// 这块显卡能不能编 H.265（开一个会话问一下就关）
+pub fn hevc_ok(device: &ID3D11Device) -> Result<bool> {
+    let api = api()?;
+    let enc = open_session(api, device)?;
+    let r = unsafe { query_cap(api, enc, CODEC_HEVC, CAPS_WIDTH_MAX) > 0 };
+    unsafe { (api.destroy_encoder)(enc) };
+    Ok(r)
+}
+
 fn open_session(api: &Api, device: &ID3D11Device) -> Result<*mut c_void> {
     let mut p = Blob::<{ off::OS_SIZE }>::new(OPEN_SESSION_VER);
     p.set_u32(off::OS_DEVICE_TYPE, 0); // DirectX
     p.set_ptr(off::OS_DEVICE, device.as_raw());
     p.set_u32(off::OS_API_VERSION, API_VERSION);
     let mut enc = std::ptr::null_mut();
-    let st = unsafe { (api.open_session_ex)(p.as_mut_ptr(), &mut enc) };
+    let mut st = unsafe { (api.open_session_ex)(p.as_mut_ptr(), &mut enc) };
+    if st == 15 {
+        // 驱动说接口版本不对，可同一个进程里刚才还开得了：编码组件是整个进程共用的，别的组件
+        //（比如系统编码器里 NVIDIA 自己的那个，用的是更新的接口版本）初始化过之后，它可能按那一个的版本来核对。
+        // 用我们的版本重新初始化一次再开；成不成都记下来，好知道这个判断对不对
+        if !enc.is_null() {
+            unsafe { (api.destroy_encoder)(enc) };
+            enc = std::ptr::null_mut();
+        }
+        let mut fl = Blob::<{ off::FL_SIZE }>::new(FUNCTION_LIST_VER);
+        let st_init = unsafe { (api.create)(fl.as_mut_ptr()) };
+        let open = fl.ptr(off::FL_OPEN_SESSION_EX);
+        if st_init == NV_ENC_SUCCESS && !open.is_null() {
+            let open: FnOpenSessionEx = unsafe { std::mem::transmute(open) };
+            st = unsafe { open(p.as_mut_ptr(), &mut enc) };
+        }
+        log::warn!("NVIDIA 编码会话报接口版本不对（15），重新初始化接口（{st_init}）后再开：{}", if st == NV_ENC_SUCCESS { "成了".to_string() } else { format!("还是不行（{st}）") });
+    }
     if st != NV_ENC_SUCCESS || enc.is_null() {
         // 开失败时驱动也可能已经给了句柄：照 NVIDIA 的要求关掉，否则每次重试漏一个编码会话
         if !enc.is_null() {

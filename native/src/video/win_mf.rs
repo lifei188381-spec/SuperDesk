@@ -444,6 +444,14 @@ fn sdr_white_nits() -> Option<f32> {
     }
 }
 
+/// 限帧率用的“上一帧时刻”：按固定节拍往前推，而不是记实际出帧的时刻。
+/// 画面是跟着显示器刷新出来的，限速睡醒后还要等下一次刷新才有新画面；每帧都从实际出帧时刻起算，
+/// 等的这一段就全被加进了帧间隔：144Hz 的屏限 60 帧，16.7 毫秒被凑整成 3 次刷新（20.8 毫秒），实际只有 48 帧。
+/// 按节拍算，晚到的那几毫秒下一帧补回来，长期平均就是要的帧率。停了一阵再出帧时不追赶（最多提前半个间隔）
+pub(super) fn paced(last: Instant, interval: Duration, now: Instant) -> Instant {
+    (last + interval).max(now.checked_sub(interval / 2).unwrap_or(now)).min(now)
+}
+
 /// 找到要采的显示器（按设备名，如 `\\.\DISPLAY2`；空 = 主屏）所在的显卡和输出，
 /// 在那块显卡上建 D3D 设备（桌面复制要求设备和输出在同一块显卡上）
 #[cfg(not(feature = "win7"))]
@@ -699,7 +707,7 @@ impl DdaCapture {
             }
         }
         self.cursor_gen = crate::cursor::generation();
-        self.last_out = Instant::now();
+        self.last_out = paced(self.last_out, self.min_interval, Instant::now());
         let t3 = Instant::now();
         // 显卡上的一份（显卡直编在用、画面是普通 8 位时）
         let tex = if want.gpu && self.gpu_ok && self.fmt8 { self.gpu_frame() } else { None };
@@ -1411,7 +1419,8 @@ impl DdaSub {
             (bgra, f.w, f.h)
         };
         let t2 = Instant::now();
-        self.last_out = t2;
+        crate::video::note_wait(t2 - t0);
+        self.last_out = paced(self.last_out, self.min_interval, t2);
         let nv12 = bgra_to_nv12(&bgra, w, h, w * 4, self.out.0, self.out.1);
         for (slot, d) in self.timing.iter_mut().zip([t1 - t0, t2 - t1, t2.elapsed()]) {
             *slot += d.as_micros() as u64;
@@ -1849,6 +1858,10 @@ fn has_param_sets(d: &[u8], format: Codec) -> bool {
 pub fn hevc_available() -> bool {
     if HEVC_BAD.load(std::sync::atomic::Ordering::Relaxed) {
         return false;
+    }
+    // 走显卡直编的机器直接问显卡，不建 Media Foundation 的编码器（原因见 win_nv::hevc_direct）
+    if let Some(ok) = win_nv::hevc_direct() {
+        return ok;
     }
     static OK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *OK.get_or_init(|| {

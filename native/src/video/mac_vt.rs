@@ -201,6 +201,8 @@ struct Stats {
     enc_us: AtomicU64,
     enc_n: AtomicU32,
     enc_max_us: AtomicU64,
+    /// 最近编完的那一帧的耗时（上报“编码耗时”用，不清零）
+    last_enc_us: AtomicU64,
     /// 已提交、还没编完的帧各自的提交时刻（低延迟编码按提交顺序出帧）
     pending: Mutex<VecDeque<Instant>>,
     since: Mutex<Option<Instant>>,
@@ -406,6 +408,7 @@ extern "C" fn on_encoded(refcon: *mut c_void, _src: *mut c_void, status: OSStatu
         out.stats.enc_us.fetch_add(us, Ordering::Relaxed);
         out.stats.enc_n.fetch_add(1, Ordering::Relaxed);
         out.stats.enc_max_us.fetch_max(us, Ordering::Relaxed);
+        out.stats.last_enc_us.store(us, Ordering::Relaxed);
     }
     if status != 0 || sbuf.is_null() {
         out.cv.notify_all();
@@ -610,7 +613,11 @@ impl VtPipeline {
                 .with_shows_cursor(crate::cursor::need_baked())
                 .with_queue_depth(6);
             let mut stream = SCStream::new(&filter, &config)?;
-            stream.add_output_handler(Handler { enc: enc.clone() }, SCStreamOutputType::Screen)?;
+            // 采集回调放到最高优先级的队列上：编码是在这个回调里提交的，编码器干活的优先级跟着提交它的线程走。
+            // 默认队列优先级低，系统把编码排到能效核上，4K 一帧要 19 毫秒（实测帧率封顶 53）；高优先级下是 5～8 毫秒
+            static QUEUE: std::sync::OnceLock<screencapturekit::dispatch_queue::DispatchQueue> = std::sync::OnceLock::new();
+            let queue = QUEUE.get_or_init(|| screencapturekit::dispatch_queue::DispatchQueue::new("local.superdesk.capture", screencapturekit::dispatch_queue::DispatchQoS::UserInteractive));
+            stream.add_output_handler_with_queue(Handler { enc: enc.clone() }, SCStreamOutputType::Screen, Some(queue))?;
             stream.start_capture()?;
             // 全部找到了才算“已排除”，否则隐私屏那边会放弃开启，免得把黑屏推给控制端
             if excluded.len() == exclude_ids.len() {
@@ -910,9 +917,13 @@ impl Pipeline for VtPipeline {
                 let floor = if self.enc.inflight.load(Ordering::Relaxed) >= MAX_INFLIGHT { Duration::from_millis(8) } else { Duration::from_millis(1) };
                 wait = wait.min(gap.saturating_sub(self.enc.last_fresh.lock().unwrap().elapsed()).max(floor));
             }
+            let tw = Instant::now();
             q = out.cv.wait_timeout(q, wait).unwrap().0;
+            crate::video::note_wait(tw.elapsed());
         }
         if let Some(e) = q.pop_front() {
+            // 编码不在这个线程上做：把最近一帧从提交到编完的耗时记成这一帧的编码耗时
+            crate::video::note_work(out.stats.last_enc_us.load(Ordering::Relaxed));
             return Some(e);
         }
         drop(q);

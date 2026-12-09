@@ -93,6 +93,32 @@ pub fn c444_caps() -> Result<(bool, bool), String> {
     Err("这个系统的被控端暂不支持真彩".into())
 }
 
+thread_local! {
+    /// 本线程（视频线程）在 Pipeline::next 里“没在干活”的时间（微秒）：限帧率睡的、等新画面等的。见 take_wait
+    static WAITED: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
+}
+/// 流水线在 next 里睡眠、等画面时记一笔。上报的“编码耗时”要扣掉它：
+/// 以前把等画面也算成编码耗时，连续出帧时“耗时 × 帧率”恒等于一秒，控制端据此总是判成“编码跟不上”
+pub fn note_wait(d: std::time::Duration) {
+    WAITED.with(|w| w.set(w.get() + d.as_micros() as i64));
+}
+/// 编码不在 next 里做的流水线（Mac：采集回调里提交，另一个线程编）把这一帧实际的编码耗时补记进来
+pub fn note_work(us: u64) {
+    WAITED.with(|w| w.set(w.get() - us as i64));
+}
+/// 取走并清零
+pub fn take_wait() -> i64 {
+    WAITED.with(|w| w.replace(0))
+}
+
+/// 要了真彩、这一路却没编成 4:4:4 的原因（给控制端显示）；空 = 不知道具体原因
+pub fn why_no444() -> String {
+    #[cfg(all(windows, not(feature = "win7")))]
+    return win_mf::win_nv::why_no444();
+    #[allow(unreachable_code)]
+    String::new()
+}
+
 /// 软件编码时的分辨率上限：再高 OpenH264 跟不上
 #[cfg(feature = "software-fallback")]
 pub const SOFTWARE_MAX_HEIGHT: u32 = 1440;

@@ -50,6 +50,28 @@ pub fn caps() -> std::result::Result<(bool, bool), String> {
     .clone()
 }
 
+/// 走显卡直编的机器能不能编 H.265：直接问 NVENC。None = 这台机器不走显卡直编（由调用方照老办法用 Media Foundation 试）。
+/// 不去建 Media Foundation 的 NVIDIA 编码器来试：那个组件和我们共用进程里同一份编码接口，用的接口版本比我们新，
+/// 它初始化过之后驱动可能拿它的版本来核对我们的会话（实测新驱动上探测时开得了、它加载之后每次都报版本不对）
+pub fn hevc_direct() -> Option<bool> {
+    static C: OnceLock<Option<bool>> = OnceLock::new();
+    *C.get_or_init(|| {
+        if disabled() || caps().is_err() {
+            return None;
+        }
+        match new_device().and_then(|(d, _)| nvenc::hevc_ok(&d)) {
+            Ok(ok) => {
+                log::info!("显卡直编：H.265 {}", if ok { "能编" } else { "不能编" });
+                Some(ok)
+            }
+            Err(e) => {
+                log::warn!("显卡直编：查询 H.265 能力出错（{e:#}），改用 Media Foundation 探测");
+                None
+            }
+        }
+    })
+}
+
 /// 默认显卡上建一个 D3D 设备（查询能力用；采集给不出显卡设备时编码也用它）
 fn new_device() -> Result<(ID3D11Device, ID3D11DeviceContext)> {
     let (mut dev, mut ctx) = (None, None);
@@ -197,6 +219,7 @@ impl GpuSub {
             (f.tex.clone(), f.bgra.clone(), f.w as u32, f.h as u32, f.dev_gen)
         };
         let t2 = Instant::now();
+        crate::video::note_wait(t2 - t0);
         let r = match (tex, bgra) {
             (Some(tex), _) => {
                 if gen != self.dev_gen {
@@ -220,7 +243,7 @@ impl GpuSub {
         if let Err(e) = r {
             return Got::Failed(format!("画面送上编码纹理失败（{w}x{h} → {}x{}，{}）：{e:#}", self.out.0, self.out.1, self.how));
         }
-        self.last_out = t2;
+        self.last_out = paced(self.last_out, self.min_interval, t2);
         for (slot, d) in self.timing.iter_mut().zip([t1 - t0, t2 - t1, t2.elapsed()]) {
             *slot += d.as_micros() as u64;
         }
@@ -337,6 +360,7 @@ impl NvState {
             // 这么大的画面显卡编不了 4:4:4（4:4:4 的尺寸上限比 4:2:0 小）：这一路用 4:2:0，外壳标志里照实标明
             Err(e) if c444 && nvenc::is_unsupported(&e) => {
                 log::warn!("NVENC 编不了这路 4:4:4（{e:#}），这一路用 4:2:0");
+                *WHY_NO444.lock().unwrap() = format!("对方显卡编不了这一路的 4:4:4（{e:#}），用普通画质");
                 NvEncoder::new(&sub.device, w, h, fps, kbps, nc, false)?
             }
             Err(e) => return Err(e),
@@ -385,6 +409,12 @@ fn describe(device: &ID3D11Device) -> String {
     }
 }
 
+/// 这一路为什么没编成 4:4:4（给控制端显示）：空 = 没有已知原因
+static WHY_NO444: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+pub fn why_no444() -> String {
+    WHY_NO444.lock().unwrap().clone()
+}
+
 /// 显卡直编最近一次“支持却建不起来”的时间：之后一段时间不再试，直接走 Media Foundation
 static BROKEN_AT: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
 /// 建不起来之后隔多久再试一次（显卡驱动重置、升级完成后能自己恢复）
@@ -411,6 +441,9 @@ pub fn open(w: u32, h: u32, fps: u32, kbps: u32, codec: Codec, c444: bool) -> Op
     match NvState::new(w, h, fps, kbps, codec, c444) {
         Ok(nv) => {
             *BROKEN_AT.lock().unwrap() = None;
+            if nv.enc.chroma444 || !c444 {
+                WHY_NO444.lock().unwrap().clear();
+            }
             log::info!("显卡直编流水线：{w}x{h} @{fps}fps {kbps}kbps，{}", nv.enc.name());
             Some(Ok(NvPipeline {
                 nv: Some(nv),
@@ -441,6 +474,7 @@ pub fn open(w: u32, h: u32, fps: u32, kbps: u32, codec: Codec, c444: bool) -> Op
         }
         Err(e) => {
             *BROKEN_AT.lock().unwrap() = Some(Instant::now());
+            *WHY_NO444.lock().unwrap() = format!("对方电脑的显卡直接编码启动失败，已改用系统编码器（不支持真彩），{} 分钟后自动重试。原因：{e:#}", BROKEN_RETRY.as_secs() / 60);
             log::error!("显卡直编建不起来，这一路退回 Media Foundation（没有真彩），{} 分钟后再试：{e:#}", BROKEN_RETRY.as_secs() / 60);
             None
         }

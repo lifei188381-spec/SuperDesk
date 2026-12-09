@@ -1490,7 +1490,9 @@ fn video_thread(
         live.hardware.store(pipe.hardware(), Ordering::Relaxed);
         live.c444_on.store(live.c444 && pipe.chroma444(), Ordering::Relaxed);
         if live.c444 && !pipe.chroma444() {
-            *live.c444_why.lock().unwrap() = format!("对方显卡编不了 {w}x{h} 这么大画面的 4:4:4，这一路用普通画质（调低画面分辨率可以用真彩）");
+            // 照实说原因：以前这里一律说成“画面太大”，显卡直编根本没起来时也这么说，把人往调分辨率上引
+            let why = video::why_no444();
+            *live.c444_why.lock().unwrap() = if why.is_empty() { format!("对方这一路（{w}x{h}）没有编成 4:4:4，用普通画质") } else { why };
         } else if live.c444 {
             live.c444_why.lock().unwrap().clear();
         }
@@ -1574,6 +1576,7 @@ fn video_thread(
                 last_forced = Instant::now();
             }
             let t0 = Instant::now();
+            video::take_wait();
             let Some(enc) = pipe.next(Duration::from_millis(300)) else {
                 // 采集和编码器都建起来了，却一直没有画面出来
                 if !got_frame && opened.elapsed() > Duration::from_secs(5) {
@@ -1593,8 +1596,8 @@ fn video_thread(
                     *live.pipeline.lock().unwrap() = d;
                 }
             }
-            // 取一帧的总耗时（等画面 + 编码）。画面在动时主要就是编码耗时，用来判断这台机器编不编得动
-            live.encode_us.fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
+            // 取一帧里真正干活的耗时（转换 + 编码；限帧率睡的、等画面等的不算，见 video::note_wait），用来判断这台机器编不编得动
+            live.encode_us.fetch_add((t0.elapsed().as_micros() as i64 - video::take_wait()).max(0) as u64, Ordering::Relaxed);
             // RTP 时间戳按真实间隔推进：画面静止时帧很稀疏，固定间隔会让对端播放节奏错乱
             let now = Instant::now();
             let dur = if std::mem::take(&mut first) { Duration::ZERO } else { now.duration_since(last_sent) };
