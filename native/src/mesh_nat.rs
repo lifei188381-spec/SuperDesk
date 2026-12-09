@@ -8,7 +8,8 @@
 //! 内网地址，等于源地址伪装；本机防火墙对出站连接照常生效；关掉开放网段 = 丢掉这个对象，什么也不留下。
 //! Linux 默认走系统转发（mesh_linux.rs），iptables 不可用时也退回这里。
 //!
-//! 不认的包（IP 分片、别的协议、ping 以外的 ICMP）直接丢。日志里不记内容，只记个数。
+//! 不认的包（IP 分片、别的协议、ping 以外的 ICMP）直接丢；目的地址是本机自己（任一网卡的地址）的也丢——
+//! 替对端连本机等于从本机内部进来，绕过了本机防火墙对外来连接的限制。日志里不记内容，只记个数。
 use crate::mesh::Tun;
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
 use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
@@ -27,6 +28,10 @@ const MAX_TCP: usize = 512;
 const MAX_PENDING: usize = 128;
 const MAX_UDP: usize = 512;
 const MAX_PING: usize = 32;
+/// 每个对端（按源地址）最多占这么多：一台设备占不满整个 NAT
+const PEER_TCP: usize = 128;
+const PEER_PENDING: usize = 32;
+const PEER_UDP: usize = 128;
 /// 连目标最多等这么久，连不上回 RST
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// UDP 流这么久没动静就关
@@ -56,9 +61,10 @@ impl Drop for Nat {
 
 /// 起一个 NAT。`me`：本机的虚拟 IP（只当 smoltcp 自己的地址用，不出现在发出去的包里）；
 /// `out`：回给组网的包（源地址是网段里的主机，目的地址是对端的虚拟 IP）
-pub fn start(me: Ipv4Addr, out: mpsc::UnboundedSender<Vec<u8>>) -> Nat {
+/// `local`：本机各网卡的地址（每 10 秒问一次），发往这些地址的包不替对端连
+pub fn start(me: Ipv4Addr, out: mpsc::UnboundedSender<Vec<u8>>, local: Arc<dyn Fn() -> Vec<Ipv4Addr> + Send + Sync>) -> Nat {
     let (tx, rx) = mpsc::channel(1024);
-    let task = tokio::spawn(run(me, rx, out));
+    let task = tokio::spawn(run(me, rx, out, local));
     Nat { tx, task }
 }
 
@@ -196,6 +202,8 @@ enum Ev {
     Eof { key: Key },
     /// 目标那头出错（读或写）
     Broken { key: Key },
+    /// 往目标写完了一块：队列有了空位，主循环再从 smoltcp 取
+    Wrote,
 }
 
 struct Conn {
@@ -242,13 +250,17 @@ struct State {
     udp: HashMap<Key, Udp>,
     pings: Arc<AtomicUsize>,
     dropped: u64,
+    me: Ipv4Addr,
+    local: Arc<dyn Fn() -> Vec<Ipv4Addr> + Send + Sync>,
+    local_addrs: HashSet<Ipv4Addr>,
+    local_at: Option<Instant>,
 }
 
 fn now(t0: Instant) -> smoltcp::time::Instant {
     smoltcp::time::Instant::from_millis(t0.elapsed().as_millis() as i64)
 }
 
-async fn run(me: Ipv4Addr, mut rx: mpsc::Receiver<Vec<u8>>, out: mpsc::UnboundedSender<Vec<u8>>) {
+async fn run(me: Ipv4Addr, mut rx: mpsc::Receiver<Vec<u8>>, out: mpsc::UnboundedSender<Vec<u8>>, local: Arc<dyn Fn() -> Vec<Ipv4Addr> + Send + Sync>) {
     let t0 = Instant::now();
     let mut dev = Queue::default();
     let mut iface = Interface::new(Config::new(HardwareAddress::Ip), &mut dev, now(t0));
@@ -271,7 +283,12 @@ async fn run(me: Ipv4Addr, mut rx: mpsc::Receiver<Vec<u8>>, out: mpsc::Unbounded
         udp: HashMap::new(),
         pings: Arc::new(AtomicUsize::new(0)),
         dropped: 0,
+        me,
+        local,
+        local_addrs: HashSet::new(),
+        local_at: None,
     };
+    s.sweep();
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     loop {
         let delay = s.iface.poll_delay(now(t0), &s.sockets).map(|d| Duration::from_millis(d.total_millis())).unwrap_or(Duration::from_secs(1));
@@ -307,6 +324,10 @@ impl State {
             self.dropped += 1;
             return;
         };
+        if ip.dst == self.me || self.local_addrs.contains(&ip.dst) {
+            self.dropped += 1;
+            return;
+        }
         match ip.proto {
             6 if ip.body.len() >= 20 => {
                 let b = ip.body;
@@ -317,6 +338,10 @@ impl State {
                 } else if syn && !ack {
                     // 新连接：先替它连目标，连上了再让 smoltcp 回 SYN-ACK；重发的 SYN 在连的过程中不管
                     if self.pending.contains(&key) || self.pending.len() >= MAX_PENDING || self.conns.len() >= MAX_TCP {
+                        return;
+                    }
+                    let src = ip.src;
+                    if self.pending.iter().filter(|k| *k.0.ip() == src).count() >= PEER_PENDING || self.conns.keys().filter(|k| *k.0.ip() == src).count() >= PEER_TCP {
                         return;
                     }
                     self.pending.insert(key);
@@ -345,7 +370,7 @@ impl State {
         let key = (SocketAddrV4::new(ip.src, u16::from_be_bytes([b[0], b[1]])), SocketAddrV4::new(ip.dst, u16::from_be_bytes([b[2], b[3]])));
         let payload = &b[8..len];
         if !self.udp.contains_key(&key) {
-            if self.udp.len() >= MAX_UDP {
+            if self.udp.len() >= MAX_UDP || self.udp.keys().filter(|k| k.0.ip() == key.0.ip()).count() >= PEER_UDP {
                 return;
             }
             let sock = match std::net::UdpSocket::bind(("0.0.0.0", 0)).and_then(|u| u.connect(key.1).map(|_| u)).and_then(|u| u.set_nonblocking(true).map(|_| u)) {
@@ -359,7 +384,14 @@ impl State {
             let (s2, l2, out, t0) = (sock.clone(), last.clone(), self.out.clone(), self.t0);
             let task = tokio::spawn(async move {
                 let mut buf = vec![0u8; 65536];
-                while let Ok(n) = s2.recv(&mut buf).await {
+                loop {
+                    let n = match s2.recv(&mut buf).await {
+                        Ok(n) => n,
+                        // Windows 上发出去的包收到 ICMP 端口不可达后，下一次 recv 报 10054（ConnectionReset）：
+                        // 只是那一个包没人收，套接字还能用
+                        Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset || e.kind() == std::io::ErrorKind::ConnectionRefused => continue,
+                        Err(_) => break,
+                    };
                     // 回给组网的包不能超过组网的 MTU；大的直接丢（和 MTU 1200 的真网卡一样）
                     if n + 28 > crate::mesh::MTU {
                         continue;
@@ -369,6 +401,7 @@ impl State {
                         break;
                     }
                 }
+                // 读任务结束：sweep 看到 is_finished 就删表项，下一个包会新开一个套接字
             });
             self.udp.insert(key, Udp { sock, last, task });
         }
@@ -465,6 +498,7 @@ impl State {
                             let _ = ev2.send(Ev::Broken { key });
                             return;
                         }
+                        let _ = ev2.send(Ev::Wrote);
                     }
                     // 对端关了写方向：也关掉往目标的写方向（半关闭），读的那头照常
                     let _ = w.shutdown().await;
@@ -486,6 +520,8 @@ impl State {
                     self.sockets.get_mut::<tcp::Socket>(c.handle).abort();
                 }
             }
+            // 什么也不用做：处理完事件后的 pump 会接着从 smoltcp 取数据
+            Ev::Wrote => {}
         }
     }
 
@@ -553,7 +589,11 @@ impl State {
 
     fn sweep(&mut self) {
         let secs = self.secs();
-        self.udp.retain(|_, u| secs.saturating_sub(u.last.load(Ordering::Relaxed)) < UDP_IDLE.as_secs());
+        self.udp.retain(|_, u| !u.task.is_finished() && secs.saturating_sub(u.last.load(Ordering::Relaxed)) < UDP_IDLE.as_secs());
+        if self.local_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(10)) {
+            self.local_at = Some(Instant::now());
+            self.local_addrs = (self.local)().into_iter().collect();
+        }
     }
 }
 
@@ -607,7 +647,7 @@ mod tests {
         let me = Ipv4Addr::new(10, 126, 0, 2);
         let peer = Ipv4Addr::new(10, 126, 0, 3);
         let (out_tx, mut out_rx) = mpsc::unbounded_channel();
-        let nat = start(me, out_tx);
+        let nat = start(me, out_tx, Arc::new(Vec::new));
 
         // UDP：手拼一个包
         nat.send(&udp_packet(SocketAddrV4::new(peer, 5555), SocketAddrV4::new(Ipv4Addr::LOCALHOST, uport), b"hello"));
@@ -682,6 +722,20 @@ mod tests {
                 dev.rx.push_back(p);
             }
         }
+    }
+
+    /// 目的地址是本机网卡地址的包不替对端连
+    #[tokio::test]
+    async fn refuses_local_addresses() {
+        let us = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let uport = us.local_addr().unwrap().port();
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let nat = start(Ipv4Addr::new(10, 126, 0, 2), out_tx, Arc::new(|| vec![Ipv4Addr::LOCALHOST]));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        nat.send(&udp_packet(SocketAddrV4::new(Ipv4Addr::new(10, 126, 0, 3), 5555), SocketAddrV4::new(Ipv4Addr::LOCALHOST, uport), b"hi"));
+        let mut b = [0u8; 16];
+        assert!(tokio::time::timeout(Duration::from_millis(500), us.recv_from(&mut b)).await.is_err(), "本机地址的包被转出去了");
+        assert!(out_rx.try_recv().is_err());
     }
 
     #[test]

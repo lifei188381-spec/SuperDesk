@@ -254,7 +254,7 @@ async function run(o) {
       await session(c, b);
     });
 
-    await check('P-17', '11.1', '组网开放网段：只下发合格的私有网段，关了组网就撤掉', async () => {
+    await check('P-17', '11.1', '组网开放网段：只下发合格的私有网段、最多 8 个，关了组网或下线就撤掉', async () => {
       const net = { caps: ['gpake1', 'norelay', 'net1'], net: true };
       const a = await host({ msg: { ...net, subnets: ['192.168.77.0/24', '0.0.0.0/0', '8.8.8.0/24', '192.168.77.9/24'] } });
       if (!a.ok.net) skip('这家没有组网（ok 里没有 net）');
@@ -270,9 +270,19 @@ async function run(o) {
       a.put({ type: 'net-on', on: true, subnets: [`${o1}.${o2}.0.0/16`, '192.168.78.0/24'] });
       e = await seen((x) => x.subnets.includes('192.168.78.0/24'));
       must(same(e.subnets, ['192.168.78.0/24']), '和组网网段重叠的也下发了：' + JSON.stringify(e.subnets));
+      // 最多 8 个
+      a.put({ type: 'net-on', on: true, subnets: Array.from({ length: 12 }, (_, i) => `192.168.${100 + i}.0/24`) });
+      e = await seen((x) => x.subnets.length > 1);
+      must(e.subnets.length <= 8, '一台设备转告了超过 8 个网段：' + e.subnets.length);
       a.put({ type: 'net-on', on: false, subnets: ['192.168.78.0/24'] });
       e = await seen((x) => !x.on);
       must(same(e.subnets, []), '关了组网，网段还在：' + JSON.stringify(e.subnets));
+      // 下线：撤掉
+      a.put({ type: 'net-on', on: true, subnets: ['192.168.79.0/24'] });
+      await seen((x) => x.subnets.includes('192.168.79.0/24'));
+      a.shut();
+      e = await seen((x) => !x.on);
+      must(same(e.subnets, []), '设备下线了，网段还在：' + JSON.stringify(e.subnets));
     });
 
     await check('P-12', '5.2', '下发的中继凭证符合 5.2 的格式', async () => {

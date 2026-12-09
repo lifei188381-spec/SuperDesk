@@ -66,9 +66,9 @@ pub struct Config {
     /// `192.168.3.0/24`。只能在本机设置（客户端、本机管理页、命令行 --net-subnets），服务器改不了。默认空 = 不开放
     #[serde(default)]
     pub net_subnets: String,
-    /// 别的设备开放的网段里，本机不用的那些（逗号分隔）：发往这些网段的包不进组网
+    /// 别的设备开放的网段里，本机接受的那些：`网段@设备码`，逗号分隔。默认空 = 一个都不用（要在本机逐条打开）
     #[serde(default)]
-    pub net_routes_off: String,
+    pub net_routes: String,
     /// 自己加的打洞 / 中继服务器（协议第 5 节）：在会合服务下发的之外再用这些。写法见 `signaling::parse_ice_extra`：
     /// 多条用分号隔开，每条是 `stun:主机:端口` 或 `turn:主机:端口 用户名 口令`。本机当被控端、当控制端（隧道、文件、终端、远控窗口）都用
     #[serde(default)]
@@ -292,10 +292,9 @@ pub fn load_at(p: &std::path::Path) -> Result<Config> {
             cfg.net_subnets = crate::mesh::join_subnets(&v);
         }
     }
-    // --net-routes-off "192.168.3.0/24"：别人开放的网段里本机不用的；给空串表示都用
-    if let Some(v) = arg("--net-routes-off") {
-        let v: Vec<_> = v.split([',', ';', ' ']).filter_map(|x| crate::mesh::check_subnet(x, None, true).ok()).collect();
-        cfg.net_routes_off = crate::mesh::join_subnets(&v);
+    // --net-routes "192.168.3.0/24@设备码,…"：别人开放的网段里本机接受的；给空串表示都不用
+    if let Some(v) = arg("--net-routes") {
+        cfg.net_routes = crate::mesh::join_accept(&crate::mesh::parse_accept(&v));
     }
     if let Some(v) = arg("--tunnel-policy").filter(|v| matches!(v.as_str(), "on" | "off" | "ask" | "always" | "deny")) {
         cfg.tunnel_policy = v;

@@ -48,13 +48,13 @@ const offerState = computed(() => {
   if ((x.subnets || []).length) return { t: '已开放 ' + x.subnets.join('、') + (x.fwd === 'kernel' ? '（系统转发）' : '（程序内转发，不改系统设置）') };
   return null;
 });
-// 别的设备开放的网段：每条能单独关掉
+// 别的设备开放的网段：默认一条都不用，在本机逐条接受
 const routes = computed(() => (m.value && m.value.routes) || []);
-const ROUTE_STATE = { on: ['使用中', 'success'], standby: ['备用', 'default'], off: ['已关闭', 'default'], conflict: ['和本机网络重叠，没用', 'warning'] };
+const ROUTE_STATE = { on: ['使用中', 'success'], standby: ['备用', 'default'], available: ['未接受', 'default'], conflict: ['和本机网络重叠，没用', 'warning'] };
 const routeBusy = ref('');
 async function setRoute(r, on) {
   routeBusy.value = r.net + r.via;
-  try { await invoke('set_net_route', { net: r.net, on }); r.state = on ? 'on' : 'off'; } catch (e) { toast(String(e)); }
+  try { await invoke('set_net_route', { net: r.net, via: r.via, on }); r.accepted = on; } catch (e) { toast(String(e)); }
   routeBusy.value = '';
   setTimeout(load, 2500);
 }
@@ -120,9 +120,9 @@ function stateOf(p) {
           <small v-if="r.why" class="why">{{ r.why }}</small>
         </div>
         <n-tag size="small" :type="(ROUTE_STATE[r.state] || [])[1] || 'default'" :bordered="false">{{ (ROUTE_STATE[r.state] || [r.state])[0] }}</n-tag>
-        <n-switch :value="r.state !== 'off'" :loading="routeBusy === r.net + r.via" @update:value="(v) => setRoute(r, v)" />
+        <n-switch :value="!!r.accepted" :loading="routeBusy === r.net + r.via" @update:value="(v) => setRoute(r, v)" />
       </div>
-      <div class="muted" style="margin-top:10px">打开的网段，本机访问时自动经那台设备转进去；关掉后发往这个网段的包不再进组网。同一网段有几台设备开放时只用一台，它下线了自动换另一台。和本机所在网络重叠的网段不会用，免得本机自己的网络被接管。</div>
+      <div class="muted" style="margin-top:10px">默认都不用。打开的网段，本机访问时经那台设备转进去——只打开你信得过的设备开放的网段。同一网段接受了几台设备时只用一台，它连不上或下线了自动换另一台。和本机已经能到的网络（网卡所在网段、VPN、系统路由表里的路由）重叠的网段不会用，免得本机原来的网络被接管。</div>
     </n-card>
   </section>
 </template>

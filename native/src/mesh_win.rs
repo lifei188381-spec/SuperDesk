@@ -186,6 +186,32 @@ impl Drop for WinTun {
     }
 }
 
+/// 系统路由表里的 IPv4 网段（不含默认路由、回环、组播、广播）。本程序自己加的路由由调用方滤掉
+pub fn route_nets() -> Vec<Net> {
+    use windows::Win32::NetworkManagement::IpHelper::{FreeMibTable, GetIpForwardTable2, MIB_IPFORWARD_TABLE2};
+    use windows::Win32::Networking::WinSock::AF_INET;
+    let mut v = Vec::new();
+    let mut t: *mut MIB_IPFORWARD_TABLE2 = std::ptr::null_mut();
+    if unsafe { GetIpForwardTable2(AF_INET, &mut t) }.is_err() || t.is_null() {
+        return v;
+    }
+    unsafe {
+        let n = (*t).NumEntries as usize;
+        let rows = std::slice::from_raw_parts((*t).Table.as_ptr(), n);
+        for r in rows {
+            let bits = r.DestinationPrefix.PrefixLength;
+            let a = r.DestinationPrefix.Prefix.Ipv4.sin_addr.S_un.S_addr;
+            let ip = Ipv4Addr::from(u32::from_be(a));
+            if bits == 0 || bits > 32 || ip.is_loopback() || ip.is_multicast() || ip.is_broadcast() {
+                continue;
+            }
+            v.push(Net::of(ip, bits));
+        }
+        FreeMibTable(t as *const c_void);
+    }
+    v
+}
+
 /// 创建网卡、配地址，开始收发
 pub fn open(ip: Ipv4Addr, bits: u8) -> Result<TunHandle> {
     let api = load()?;

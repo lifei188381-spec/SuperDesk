@@ -123,8 +123,29 @@ pub struct Want {
     pub on: bool,
     /// 本机开放的网段（配置里的原文，节点自己核对）
     pub offer: String,
-    /// 本机不用的别人开放的网段（配置里的原文）
-    pub off: String,
+    /// 本机接受的别人开放的网段（配置里的原文，`网段@设备码` 逗号分隔）。默认空 = 一个都不用
+    pub accept: String,
+}
+
+/// 接受列表里的一条：`192.168.3.0/24@123456789`
+pub fn parse_accept(s: &str) -> Vec<(Net, String)> {
+    let mut v: Vec<(Net, String)> = Vec::new();
+    for x in s.split([',', ';', ' ']).filter(|x| !x.is_empty()) {
+        let Some((n, id)) = x.split_once('@') else { continue };
+        let id = id.trim();
+        if id.is_empty() || id.len() > 20 || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+            continue;
+        }
+        if let Ok(n) = check_subnet(n, None, false) {
+            if !v.iter().any(|(a, b)| *a == n && b == id) {
+                v.push((n, id.to_string()));
+            }
+        }
+    }
+    v
+}
+pub fn join_accept(v: &[(Net, String)]) -> String {
+    v.iter().map(|(n, id)| format!("{n}@{id}")).collect::<Vec<_>>().join(",")
 }
 
 /// 虚拟网卡：往里写一个 IP 包（系统会当成“从网上收到的”）。读的那一头是 `TunHandle::rx`。丢弃时关网卡
@@ -154,8 +175,11 @@ pub struct Env {
     pub sk: String,
     /// 本机的组网设置（每两秒问一次）
     pub want: Box<dyn Fn() -> Want + Send + Sync>,
-    /// 本机各网卡所在的网段（不含组网的虚拟网卡）：别人开放的网段和这些重叠的不用，免得把本机所在的网络劫走
+    /// 本机已经能到的网段：各网卡所在的网段，加上系统路由表里比默认路由具体的路由（VPN、静态路由，经本程序网卡的除外）。
+    /// 别人开放的网段和这些重叠的不用，免得把本机原来就能到的网络劫走
     pub local_nets: Box<dyn Fn() -> Vec<Net> + Send + Sync>,
+    /// 本机各网卡的地址：用户态 NAT 不替对端连本机自己（那等于绕过本机防火墙进来）
+    pub local_addrs: Arc<dyn Fn() -> Vec<Ipv4Addr> + Send + Sync>,
     /// 开虚拟网卡：地址、前缀长度
     pub open_tun: Box<dyn Fn(Ipv4Addr, u8) -> Result<TunHandle> + Send + Sync>,
     /// 对端过了签名校验之后：钉公钥、查授权名单。参数：对端设备码、它的公钥、显示名。不放行时返回给对方看的原因
@@ -216,6 +240,13 @@ struct Shared {
     path: AtomicU8,
     rx: AtomicU64,
     tx: AtomicU64,
+    /// 对端在握手里签名声明的开放网段（协议 9.6）：只有声明里有的网段才经这条链路收发
+    nets: RwLock<Vec<Net>>,
+}
+impl Shared {
+    fn declared(&self, ip: Ipv4Addr) -> bool {
+        self.nets.read().unwrap().iter().any(|n| n.contains(ip))
+    }
 }
 
 struct Link {
@@ -264,6 +295,12 @@ fn addrs(pkt: &[u8]) -> Option<(Ipv4Addr, Ipv4Addr)> {
         return None;
     }
     Some((Ipv4Addr::new(pkt[12], pkt[13], pkt[14], pkt[15]), Ipv4Addr::new(pkt[16], pkt[17], pkt[18], pkt[19])))
+}
+
+/// 能不能经这条链路发：目的地址是对端的虚拟 IP、或者在对端签名声明的开放网段里（本机转发回去的应答，
+/// 目的地址就是对端的虚拟 IP，也走第一条）
+fn allowed(pkt: &[u8], peer_ip: Option<Ipv4Addr>, shared: &Shared) -> bool {
+    addrs(pkt).is_some_and(|(_, d)| Some(d) == peer_ip || shared.declared(d))
 }
 
 struct PcGuard(Option<Arc<dyn PeerConnection>>, Vec<tokio::task::JoinHandle<()>>);
@@ -322,7 +359,18 @@ impl LinkCtx {
         if !self.peer.pubkey.is_empty() && self.peer.pubkey != pk {
             return Err(Stop::Denied("设备出示的公钥和它在服务器上登记的不一样".into()));
         }
-        (self.env.authorize)(&self.peer.id, &pk, &self.peer.name).map_err(Stop::Denied)
+        (self.env.authorize)(&self.peer.id, &pk, &self.peer.name).map_err(Stop::Denied)?;
+        // 对方签名声明的开放网段：用刚核对过的公钥验，验不过当没声明
+        let nets: Vec<Net> = crate::identity::net_subnets_verify(&pk, &self.sid, &d["nets"]).iter().filter_map(|x| check_subnet(x, None, false).ok()).take(MAX_SUBNETS).collect();
+        *self.shared.nets.write().unwrap() = nets;
+        Ok(())
+    }
+    /// 本机的信令数据（offer / answer），带上本机签名的开放网段声明
+    fn data<T: serde::Serialize>(&self, local: &T) -> Value {
+        let mine: Vec<String> = self.routes.read().unwrap().mine.iter().map(|n| n.to_string()).collect();
+        let mut d = crate::identity::net_data(&self.env.sk, &self.sid, local);
+        d["nets"] = crate::identity::net_subnets(&self.env.sk, &self.sid, &mine);
+        d
     }
     /// 数据通道的读循环：对方发来的 IP 包过滤后写进虚拟网卡
     fn reader(&self, dc: Arc<dyn DataChannel>, announce: bool, gone: mpsc::UnboundedSender<()>) -> tokio::task::JoinHandle<()> {
@@ -357,7 +405,7 @@ impl LinkCtx {
                             }
                             Some((s, d)) if d == my_ip => {
                                 let r = routes.read().unwrap();
-                                r.via.iter().any(|(n, id)| *id == peer && n.contains(s)).then(|| tun.clone())
+                                (r.via.iter().any(|(n, id)| *id == peer && n.contains(s)) && shared.declared(s)).then(|| tun.clone())
                             }
                             _ => None,
                         };
@@ -431,14 +479,14 @@ async fn link_run(c: &mut LinkCtx) -> Result<(), Stop> {
         let offer = pc.create_offer(None).await?;
         pc.set_local_description(offer).await?;
         let local = pc.local_description().await.ok_or_else(|| anyhow!("没有本地 SDP"))?;
-        c.say(json!({ "k": "sig", "sid": c.sid, "d": crate::identity::net_data(&c.env.sk, &c.sid, &local) }));
+        c.say(json!({ "k": "sig", "sid": c.sid, "d": c.data(&local) }));
     } else {
         let o = c.offer.take().unwrap();
         tunnel::apply_signal(&pc, &o, &mut hold).await?;
         let answer = pc.create_answer(None).await?;
         pc.set_local_description(answer).await?;
         let local = pc.local_description().await.ok_or_else(|| anyhow!("没有本地 SDP"))?;
-        c.say(json!({ "k": "sig", "sid": c.sid, "d": crate::identity::net_data(&c.env.sk, &c.sid, &local) }));
+        c.say(json!({ "k": "sig", "sid": c.sid, "d": c.data(&local) }));
         answered = true;
     }
     let deadline = tokio::time::sleep(CONNECT_TIMEOUT);
@@ -542,10 +590,12 @@ struct Node {
     /// 设置里要开放的网段（核对过的）；设置写错了时是空的，错误在 offer_err
     offer: Vec<Net>,
     offer_err: String,
-    /// 设置里关掉的别人的网段
-    off: Vec<Net>,
+    /// 设置里接受的别人的网段：（网段，设备码）
+    accept: Vec<(Net, String)>,
     /// 已经交给网卡 / NAT 的开放网段，和怎么转的
     fwd_set: Vec<Net>,
+    /// 上次声明出去的（已经就绪的）开放网段
+    fwd_set_mine: Vec<Net>,
     fwd_kernel: bool,
     fwd_err: String,
     fwd_retry: Option<Instant>,
@@ -556,6 +606,7 @@ struct Node {
     /// 已经加到网卡上的路由
     route_set: Vec<Net>,
     route_err: String,
+    route_retry: Option<Instant>,
     /// 本机各网卡所在的网段，和上次读的时刻
     local: Vec<Net>,
     local_at: Option<Instant>,
@@ -593,11 +644,11 @@ impl Node {
             }
             self.offer = offer;
             self.offer_err = err;
+            self.recompute_routes();
         }
-        // 关掉的网段一个个认，认不出的跳过
-        let off: Vec<Net> = w.off.split([',', ';', ' ']).filter_map(|x| check_subnet(x, None, true).ok()).collect();
-        if off != self.off {
-            self.off = off;
+        let accept = parse_accept(&w.accept);
+        if accept != self.accept {
+            self.accept = accept;
             self.recompute_routes();
         }
     }
@@ -627,7 +678,8 @@ impl Node {
                     self.nat = None;
                     r.sink = Some(tun.clone());
                 } else {
-                    let nat = self.nat.get_or_insert_with(|| Arc::new(crate::mesh_nat::start(my_ip, self.nat_tx.clone()))).clone();
+                    let la = self.env.local_addrs.clone();
+                    let nat = self.nat.get_or_insert_with(|| Arc::new(crate::mesh_nat::start(my_ip, self.nat_tx.clone(), la))).clone();
                     r.sink = Some(nat);
                 }
                 r.mine = want.clone();
@@ -647,7 +699,20 @@ impl Node {
                 self.fwd_retry = Some(Instant::now() + Duration::from_secs(30));
             }
         }
+        drop(r);
+        // 开放的网段变了：已有链路上的声明是旧的，拆掉让它们按新声明重新握手（有包时自动重建）
+        if self.routes.read().unwrap().mine != self.fwd_set_mine {
+            self.fwd_set_mine = self.routes.read().unwrap().mine.clone();
+            self.drop_links();
+        }
         self.fwd_set = want;
+    }
+    fn drop_links(&mut self) {
+        for (peer, l) in self.links.drain() {
+            if let Some(o) = &self.out {
+                let _ = o.send(json!({ "type": "net", "to": peer, "data": { "k": "bye", "sid": l.sid } }).to_string());
+            }
+        }
     }
 
     /// 别人开放的网段里选出要用的，路由指到虚拟网卡上
@@ -659,13 +724,18 @@ impl Node {
             }
         }
         let mut via = Vec::new();
-        for (n, mut ids) in cands {
-            if self.off.contains(&n) || self.conflict(&n).is_some() {
+        for (n, ids) in cands {
+            // 只用本机接受了的（网段，设备）；和本机已经能到的网络重叠的不用
+            let mut ids: Vec<String> = ids.into_iter().filter(|id| self.accept.iter().any(|(a, b)| *a == n && b == id)).collect();
+            if ids.is_empty() || self.conflict(&n).is_some() {
                 self.chosen.remove(&n);
                 continue;
             }
             ids.sort();
-            let pick = self.chosen.get(&n).filter(|c| ids.contains(c)).cloned().unwrap_or_else(|| ids[0].clone());
+            // 选中的那台连不上（在退避）而别的能连：换一台；否则选了就不换
+            let bad = |id: &String| self.cool.get(id).is_some_and(|c| Instant::now() < c.0);
+            let keep = self.chosen.get(&n).filter(|c| ids.contains(c) && !(bad(c) && ids.iter().any(|i| !bad(i)))).cloned();
+            let pick = keep.unwrap_or_else(|| ids.iter().find(|i| !bad(i)).unwrap_or(&ids[0]).clone());
             if self.chosen.get(&n) != Some(&pick) {
                 log::info!("组网：网段 {n} 经 {pick} 访问{}", if ids.len() > 1 { format!("（{} 台设备都开放了它）", ids.len()) } else { String::new() });
             }
@@ -676,7 +746,9 @@ impl Node {
         self.routes.write().unwrap().via = via.clone();
         let mut nets: Vec<Net> = via.into_iter().map(|(n, _)| n).collect();
         nets.sort();
-        if let Some(tun) = self.tun.clone().filter(|_| nets != self.route_set) {
+        let retry = self.route_retry.is_some_and(|t| Instant::now() >= t);
+        if let Some(tun) = self.tun.clone().filter(|_| nets != self.route_set || retry) {
+            self.route_retry = None;
             match tun.set_routes(&nets) {
                 Ok(()) => self.route_err.clear(),
                 Err(e) => {
@@ -685,6 +757,8 @@ impl Node {
                         log::warn!("组网：给虚拟网卡加路由失败：{e}");
                     }
                     self.route_err = e;
+                    // 30 秒后再整份对一次（网卡那边只记加成功的）
+                    self.route_retry = Some(Instant::now() + Duration::from_secs(30));
                 }
             }
             self.route_set = nets;
@@ -696,7 +770,7 @@ impl Node {
             return Some(format!("和本机开放的 {o} 重叠"));
         }
         if let Some(l) = self.local.iter().find(|l| l.overlaps(n)) {
-            return Some(format!("和本机所在的网络 {l} 重叠"));
+            return Some(format!("和本机已经能到的网络 {l} 重叠（网卡或系统路由表里有）"));
         }
         None
     }
@@ -706,7 +780,9 @@ impl Node {
         }
         self.local_at = Some(Instant::now());
         let mesh = self.mesh_net();
-        let mut local: Vec<Net> = (self.env.local_nets)().into_iter().filter(|n| !mesh.is_some_and(|m| m.overlaps(n)) && n.bits >= 8).collect();
+        // 本程序自己加的路由不算；比默认路由具体的都算（包括 VPN 全局模式的 0.0.0.0/1 这类）
+        let mut local: Vec<Net> =
+            (self.env.local_nets)().into_iter().filter(|n| !mesh.is_some_and(|m| m.overlaps(n)) && n.bits >= 1 && !self.route_set.contains(n)).collect();
         local.sort();
         local.dedup();
         if local != self.local {
@@ -853,9 +929,12 @@ impl Node {
 
     /// 发给某个对端：链路通着就发，在连就攒着，没有就按规矩建（或者催对方建）
     async fn send_to(&mut self, peer: String, pkt: Vec<u8>) {
+        let peer_ip = self.peers.get(&peer).map(|p| p.ip);
         if let Some(l) = self.links.get_mut(&peer) {
             l.shared.last.store(self.t0.elapsed().as_millis() as u64, Ordering::Relaxed);
             match &l.dc {
+                // 发往开放网段的：对端在这条链路的握手里签名声明过这个网段才发（服务器说的不算）
+                Some(_) if !allowed(&pkt, peer_ip, &l.shared) => {}
                 Some(dc) => {
                     // 发送缓冲满了直接丢：这是 IP 层，丢包由上层协议处理，不能在这里排队憋着
                     if dc.try_send(BytesMut::from(&pkt[..])).await.is_ok() {
@@ -888,6 +967,10 @@ impl Node {
         self.links.remove(peer);
         let d = if denied { COOL_DENY } else { COOL_FAIL };
         self.cool.insert(peer.to_string(), (Instant::now() + d, why.to_string(), denied));
+        // 它是某个网段选中的开放方的话，看看能不能换一台
+        if self.routes.read().unwrap().via.iter().any(|(_, id)| id == peer) {
+            self.recompute_routes();
+        }
         if denied {
             log::warn!("组网：和 {peer} 的链路被拒绝：{why}");
         } else {
@@ -988,7 +1071,8 @@ impl Node {
             Ev::Open { peer, sid, dc } => {
                 let Some(l) = self.links.get_mut(&peer).filter(|l| l.sid == sid) else { return };
                 log::info!("组网：和 {peer} 的链路通了");
-                for pkt in l.queue.drain(..) {
+                let peer_ip = self.peers.get(&peer).map(|p| p.ip);
+                for pkt in l.queue.drain(..).filter(|p| allowed(p, peer_ip, &l.shared)).collect::<Vec<_>>() {
                     if dc.try_send(BytesMut::from(&pkt[..])).await.is_ok() {
                         l.shared.tx.fetch_add(1, Ordering::Relaxed);
                     }
@@ -1014,7 +1098,11 @@ impl Node {
                 self.say(json!({ "type": "net", "to": peer, "data": { "k": "bye", "sid": l.sid } }));
             }
         }
+        let n = self.cool.len();
         self.cool.retain(|_, c| Instant::now() < c.0);
+        if n != self.cool.len() || self.route_retry.is_some_and(|t| Instant::now() >= t) {
+            self.recompute_routes();
+        }
         self.wanted.retain(|_, t| t.elapsed() < Duration::from_secs(60));
         self.publish();
     }
@@ -1049,22 +1137,29 @@ impl Node {
         } else {
             String::new()
         };
-        // 别人开放的网段：每个（网段，设备）一条，state = on 用着 / standby 另一台设备也开放了、用的是那台 /
-        // off 本机关掉了 / conflict 和本机的网络重叠，没用
+        // 别人开放的网段：每个（网段，设备）一条，state = available 本机还没接受（默认）/ on 用着 /
+        // standby 接受了、但另一台设备也开放了它、用的是那台 / conflict 和本机已经能到的网络重叠，接受了也不用。
+        // on 的也可能实际不通：why 里写原因（链路连不上、对方握手时没声明这个网段）
         let via = self.routes.read().unwrap().via.clone();
         let mut routes: Vec<Value> = Vec::new();
         for p in self.peers.values().filter(|p| p.on) {
             for n in &p.subnets {
-                let (state, why) = if self.off.contains(n) {
-                    ("off", String::new())
-                } else if let Some(c) = self.conflict(n) {
+                let accepted = self.accept.iter().any(|(a, b)| a == n && *b == p.id);
+                let (state, why) = if let Some(c) = self.conflict(n) {
                     ("conflict", c)
+                } else if !accepted {
+                    ("available", String::new())
                 } else if via.iter().any(|(v, id)| v == n && *id == p.id) {
-                    ("on", String::new())
+                    let why = match (self.links.get(&p.id), self.cool.get(&p.id)) {
+                        (Some(l), _) if l.dc.is_some() && !l.shared.declared(n.ip) => "对方握手时没有签名声明这个网段，不经它转发".to_string(),
+                        (None, Some(c)) => format!("连不上这台设备：{}", c.1),
+                        _ => String::new(),
+                    };
+                    ("on", why)
                 } else {
                     ("standby", String::new())
                 };
-                routes.push(json!({ "net": n.to_string(), "via": p.id, "viaName": p.name, "viaIp": p.ip.to_string(), "state": state, "why": why }));
+                routes.push(json!({ "net": n.to_string(), "via": p.id, "viaName": p.name, "viaIp": p.ip.to_string(), "state": state, "why": why, "accepted": accepted }));
             }
         }
         routes.sort_by(|a, b| a["net"].as_str().cmp(&b["net"].as_str()).then(a["via"].as_str().cmp(&b["via"].as_str())));
@@ -1077,7 +1172,7 @@ impl Node {
             "subnets": mine.iter().map(|n| n.to_string()).collect::<Vec<_>>(),
             "fwd": if mine.is_empty() { "" } else if self.fwd_kernel { "kernel" } else { "nat" }, "fwdErr": self.fwd_err,
             "routes": routes, "routeErr": self.route_err,
-            "off": self.off.iter().map(|n| n.to_string()).collect::<Vec<_>>(),
+            "accept": join_accept(&self.accept),
         })
     }
 
@@ -1124,8 +1219,9 @@ pub async fn run(env: Env, mut cmds: mpsc::UnboundedReceiver<Cmd>) {
         routes: Arc::new(RwLock::new(Routes::default())),
         offer: Vec::new(),
         offer_err: String::new(),
-        off: Vec::new(),
+        accept: Vec::new(),
         fwd_set: Vec::new(),
+        fwd_set_mine: Vec::new(),
         fwd_kernel: false,
         fwd_err: String::new(),
         fwd_retry: None,
@@ -1134,6 +1230,7 @@ pub async fn run(env: Env, mut cmds: mpsc::UnboundedReceiver<Cmd>) {
         chosen: HashMap::new(),
         route_set: Vec::new(),
         route_err: String::new(),
+        route_retry: None,
         local: Vec::new(),
         local_at: None,
     };
@@ -1248,17 +1345,35 @@ pub fn state() -> Value {
     v["want"] = json!(c.net);
     // 设置里的原文（被控端没在跑时界面也要能显示、能改）
     v["offerCfg"] = json!(c.net_subnets);
-    v["offCfg"] = json!(c.net_routes_off);
+    v["acceptCfg"] = json!(c.net_routes);
     v
 }
 
-/// 本机各网卡所在的网段（IPv4，不含回环）
+/// 本机已经能到的网段：各网卡（本程序的虚拟网卡除外）所在的网段，加上系统路由表里的路由（含 VPN 的策略路由表）
 fn local_nets() -> Vec<Net> {
+    #[allow(unused_mut)]
+    let mut v: Vec<Net> = if_addrs::get_if_addrs()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|i| i.name != "superdesk0" && i.name != "SuperDesk")
+        .filter_map(|i| match i.addr {
+            if_addrs::IfAddr::V4(v4) if !v4.ip.is_loopback() => Some(Net::of(v4.ip, u32::from(v4.netmask).leading_ones() as u8)),
+            _ => None,
+        })
+        .collect();
+    #[cfg(target_os = "linux")]
+    v.extend(crate::mesh_linux::route_nets());
+    #[cfg(windows)]
+    v.extend(crate::mesh_win::route_nets());
+    v
+}
+/// 本机各网卡的 IPv4 地址
+fn local_addrs() -> Vec<Ipv4Addr> {
     if_addrs::get_if_addrs()
         .unwrap_or_default()
         .into_iter()
         .filter_map(|i| match i.addr {
-            if_addrs::IfAddr::V4(v4) if !v4.ip.is_loopback() => Some(Net::of(v4.ip, u32::from(v4.netmask).leading_ones() as u8)),
+            if_addrs::IfAddr::V4(v4) => Some(v4.ip),
             _ => None,
         })
         .collect()
@@ -1270,9 +1385,10 @@ fn real_env(cfg: &crate::config::Config) -> Env {
         sk: cfg.sk.clone(),
         want: Box::new(|| {
             let c = crate::config::read();
-            Want { on: c.net, offer: c.net_subnets, off: c.net_routes_off }
+            Want { on: c.net, offer: c.net_subnets, accept: c.net_routes }
         }),
         local_nets: Box::new(local_nets),
+        local_addrs: Arc::new(local_addrs),
         open_tun: Box::new(|_ip, _bits| {
             #[cfg(windows)]
             {
@@ -1309,6 +1425,9 @@ pub fn send(cfg: &crate::config::Config, c: Cmd) {
         return;
     }
     let tx = CTL.get_or_init(|| {
+        // 上次进程被杀、升级时没撤掉的转发规则先清掉（关着组网时也清）
+        #[cfg(target_os = "linux")]
+        crate::mesh_linux::cleanup();
         let (tx, rx) = mpsc::unbounded_channel();
         tokio::spawn(run(real_env(cfg), rx));
         tx
@@ -1368,11 +1487,11 @@ mod tests {
         routes: Arc<std::sync::Mutex<Vec<Net>>>,
     }
     fn side(id: &str, allow: bool, wire: mpsc::UnboundedSender<(String, Value)>) -> Side {
-        side_with(id, allow, "", wire)
+        side_with(id, allow, "", "", wire)
     }
-    /// 起一个节点：假网卡、固定密钥、`allow` 决定放不放行对端、`offer` 开放的网段。它发往服务器的消息从 `wire` 出来（带上自己的设备码）
-    fn side_with(id: &str, allow: bool, offer: &str, wire: mpsc::UnboundedSender<(String, Value)>) -> Side {
-        let offer = offer.to_string();
+    /// 起一个节点：假网卡、固定密钥、`allow` 决定放不放行对端、`offer` 开放的网段、`accept` 接受的别人的网段。它发往服务器的消息从 `wire` 出来（带上自己的设备码）
+    fn side_with(id: &str, allow: bool, offer: &str, accept: &str, wire: mpsc::UnboundedSender<(String, Value)>) -> Side {
+        let (offer, accept) = (offer.to_string(), accept.to_string());
         let (cmd, cmd_rx) = mpsc::unbounded_channel();
         let (tun_in, rx) = mpsc::channel(256);
         let (out_tx, tun_out) = mpsc::unbounded_channel();
@@ -1383,8 +1502,9 @@ mod tests {
         let env = Env {
             me: id.to_string(),
             sk: crate::identity::new_key(),
-            want: Box::new(move || Want { on: true, offer: offer.clone(), off: String::new() }),
+            want: Box::new(move || Want { on: true, offer: offer.clone(), accept: accept.clone() }),
             local_nets: Box::new(Vec::new),
+            local_addrs: Arc::new(Vec::new),
             open_tun: Box::new(move |_, _| slot.lock().unwrap().take().ok_or_else(|| anyhow!("只能开一次"))),
             authorize: Box::new(move |_, _, _| if allow { Ok(()) } else { Err("不在授权名单里".to_string()) }),
             publish: Box::new(move |v| *st.lock().unwrap() = v.clone()),
@@ -1524,6 +1644,8 @@ mod tests {
         assert_eq!(join_subnets(&parse_subnets("192.168.3.0/24, 172.16.8.0/22", mesh).unwrap()), "192.168.3.0/24,172.16.8.0/22");
         assert!(parse_subnets("192.168.0.0/16,192.168.3.0/24", mesh).is_err());
         assert_eq!(parse_subnets("", mesh), Ok(vec![]));
+        let acc = parse_accept("192.168.3.0/24@100000001, 192.168.3.1/24@x,10.0.0.0/8@,192.168.3.0/24@100000001");
+        assert_eq!(join_accept(&acc), "192.168.3.0/24@100000001");
         let r = Routes { via: vec![(check_subnet("192.168.0.0/16", None, false).unwrap(), "a".into()), (check_subnet("192.168.3.0/24", None, false).unwrap(), "b".into())], ..Default::default() };
         assert_eq!(r.lookup(Ipv4Addr::new(192, 168, 3, 9)).map(|s| s.as_str()), Some("b"));
         assert_eq!(r.lookup(Ipv4Addr::new(192, 168, 4, 9)).map(|s| s.as_str()), Some("a"));
@@ -1536,8 +1658,9 @@ mod tests {
     async fn subnet_via_peer() {
         let (a_id, b_id) = ("100000006", "100000007");
         let (wire_tx, wire_rx) = mpsc::unbounded_channel();
-        let mut a = side_with(a_id, true, "192.168.77.0/24", wire_tx.clone());
-        let mut b = side(b_id, true, wire_tx);
+        let mut a = side_with(a_id, true, "192.168.77.0/24", "", wire_tx.clone());
+        // B 接受了 A 的两个网段，但 A 实际只开放了 77：88 是“服务器伪造”的，A 的握手声明里没有，B 不经它发
+        let mut b = side_with(b_id, true, "", "192.168.77.0/24@100000006,192.168.88.0/24@100000006", wire_tx);
         let ons = Arc::new(std::sync::Mutex::new(Vec::new()));
         relay_log(wire_rx, HashMap::from([(a_id.to_string(), a.cmd.clone()), (b_id.to_string(), b.cmd.clone())]), ons.clone());
         tokio::time::sleep(Duration::from_millis(1200)).await;
@@ -1546,10 +1669,10 @@ mod tests {
         let _ = a.cmd.send(Cmd::Peers(peers_for(b_id)));
         // 服务器转来的名单里 A 开放了两个网段，一个不合格（公网），B 不用它
         let mut pa = peers_for(a_id);
-        pa[0]["subnets"] = json!(["192.168.77.0/24", "8.8.8.0/24"]);
+        pa[0]["subnets"] = json!(["192.168.77.0/24", "8.8.8.0/24", "192.168.88.0/24"]);
         let _ = b.cmd.send(Cmd::Peers(pa));
         tokio::time::sleep(Duration::from_millis(300)).await;
-        assert_eq!(join_subnets(&b.routes.lock().unwrap()), "192.168.77.0/24");
+        assert_eq!(join_subnets(&b.routes.lock().unwrap()), "192.168.77.0/24,192.168.88.0/24");
 
         let mut got = None;
         for i in 0..40u8 {
@@ -1572,6 +1695,7 @@ mod tests {
         assert_eq!(addrs(&back), Some((Ipv4Addr::new(192, 168, 77, 5), Ipv4Addr::new(10, 126, 0, 7))));
         // 没开放的网段：B 不发；A 冒充别的网段的应答：B 不收
         b.tun_in.send(pkt4([10, 126, 0, 7], [192, 168, 78, 5], 151)).await.unwrap();
+        b.tun_in.send(pkt4([10, 126, 0, 7], [192, 168, 88, 5], 151)).await.unwrap();
         a.tun_in.send(pkt4([192, 168, 79, 5], [10, 126, 0, 7], 152)).await.unwrap();
         b.tun_in.send(pkt4([10, 126, 0, 7], [192, 168, 77, 6], 153)).await.unwrap();
         loop {
@@ -1585,7 +1709,8 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(1200)).await;
         let sb = b.state.lock().unwrap().clone();
         assert_eq!(sb["routes"][0]["state"], "on", "{sb}");
-        assert_eq!(sb["routes"].as_array().unwrap().len(), 1, "{sb}");
+        assert_eq!(sb["routes"].as_array().unwrap().len(), 2, "{sb}");
+        assert!(sb["routes"][1]["why"].as_str().unwrap().contains("没有签名声明"), "{sb}");
         assert_eq!(a.state.lock().unwrap()["subnets"], json!(["192.168.77.0/24"]));
         assert_eq!(a.state.lock().unwrap()["fwd"], "kernel");
     }

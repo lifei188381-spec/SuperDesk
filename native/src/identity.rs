@@ -230,6 +230,25 @@ pub fn net_verify(sid: &str, d: &Value, kind: &str) -> Result<String, String> {
     Ok(pk.to_string())
 }
 
+/// 组网开放网段的声明（协议 9.6），放在 offer / answer 的信令数据里：{list, sig}，签的是
+/// "sd1-net-subnets\n<sid>\n<网段，逗号分隔>"。和握手签名用同一把设备密钥，sid 把它钉在这条链路上
+pub fn net_subnets(sk: &str, sid: &str, list: &[String]) -> Value {
+    match sign(sk, &format!("sd1-net-subnets\n{sid}\n{}", list.join(","))) {
+        Some(s) => json!({ "list": list, "sig": s }),
+        None => json!({ "list": [], "sig": "" }),
+    }
+}
+
+/// 核对对方的开放网段声明（`pk`：已经验过握手签名、钉住的公钥）。没带或者签名不对返回空表
+pub fn net_subnets_verify(pk: &str, sid: &str, v: &Value) -> Vec<String> {
+    let list: Vec<String> = v["list"].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).take(16).collect();
+    if verify(pk, v["sig"].as_str().unwrap_or(""), &format!("sd1-net-subnets\n{sid}\n{}", list.join(","))) {
+        list
+    } else {
+        Vec::new()
+    }
+}
+
 /// 钉住 / 核对一台设备的公钥（和本机当控制端时钉的是同一份 pins.json）：第一次见就钉住，以后必须一致
 pub fn pin_device(device: &str, pk: &str) -> Result<(), String> {
     let mut p = pins();

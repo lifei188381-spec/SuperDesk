@@ -208,15 +208,15 @@ table { border-collapse: collapse; width: 100%; } td, th { text-align: left; pad
       cells[j * 3 + 1].appendChild(document.createTextNode(p.ip || ''));
       cells[j * 3 + 2].appendChild(document.createTextNode(p.state || p.path || (p.on ? '在线' : '未连接')));
     }
-    // 别的设备开放的网段：每条一个勾选框，去掉勾 = 本机不用这个网段（勾选框直接保存，不等“保存”按钮）
-    var off = n.off || [], rs = n.routes || [], STATE = { on: '使用中', standby: '备用（另一台设备也开放了它）', off: '已关闭', conflict: '没用' };
+    // 别的设备开放的网段：默认一条都不用，每条一个勾选框，勾上 = 本机接受（勾选框直接保存，不等“保存”按钮）
+    var rs = n.routes || [], STATE = { on: '使用中', standby: '备用（另一台设备也开放了它）', available: '未接受', conflict: '没用' };
     var o = n.subnets && n.subnets.length ? '已开放：' + n.subnets.join('、') + (n.fwd === 'kernel' ? '（系统转发）' : '（程序内转发）') : '';
     if (n.offerErr) o = '设置不对，没有开放：' + n.offerErr;
     else if (n.fwdErr) o = '开放失败：' + n.fwdErr;
     text('netOffer', o);
     h = '';
     if (rs.length) {
-      h = '<table><tr><th>用</th><th>别的设备开放的网段</th><th>经哪台设备</th><th>状态</th></tr>';
+      h = '<div class="hint">别的设备开放了下面这些网段。默认都不用；勾上的，本机访问时经那台设备转进去。只接受你信得过的设备。</div><table><tr><th>接受</th><th>网段</th><th>经哪台设备</th><th>状态</th></tr>';
       for (var r = 0; r < rs.length; r++) h += '<tr><td><input type="checkbox"></td><td></td><td></td><td></td></tr>';
       h += '</table>';
     }
@@ -224,8 +224,8 @@ table { border-collapse: collapse; width: 100%; } td, th { text-align: left; pad
     var rc = $('netRoutes').getElementsByTagName('td'), boxes = $('netRoutes').getElementsByTagName('input');
     for (var q = 0; q < rs.length; q++) {
       var x = rs[q];
-      boxes[q].checked = x.state !== 'off';
-      boxes[q].onclick = (function (net, box) { return function () { setRoute(net, box.checked); }; })(x.net, boxes[q]);
+      boxes[q].checked = !!x.accepted;
+      boxes[q].onclick = (function (net, via, box) { return function () { setRoute(net, via, box.checked); }; })(x.net, x.via, boxes[q]);
       rc[q * 4 + 1].appendChild(document.createTextNode(x.net));
       rc[q * 4 + 2].appendChild(document.createTextNode((x.viaName || x.via) + ' ' + (x.viaIp || '')));
       rc[q * 4 + 3].appendChild(document.createTextNode((STATE[x.state] || x.state) + (x.why ? '：' + x.why : '')));
@@ -256,14 +256,14 @@ table { border-collapse: collapse; width: 100%; } td, th { text-align: left; pad
 
   // ---------- 保存 ----------
   function note(cls, s) { $('msg').className = cls; text('msg', s); }
-  // 别的设备开放的某个网段，本机用不用：改的是“关掉的网段”那一串
-  function setRoute(net, on) {
-    var list = String((cur.net || {}).offCfg || '').split(','), out = [];
-    for (var i = 0; i < list.length; i++) if (list[i] && list[i] !== net) out.push(list[i]);
-    if (!on) out.push(net);
-    api('POST', '/api/set', { netRoutesOff: out.join(',') }, function (code, d) {
+  // 别的设备开放的某个网段，本机接不接受：改的是“接受的网段”那一串（网段@设备码）
+  function setRoute(net, via, on) {
+    var key = net + '@' + via, list = String((cur.net || {}).acceptCfg || '').split(','), out = [];
+    for (var i = 0; i < list.length; i++) if (list[i] && list[i] !== key) out.push(list[i]);
+    if (on) out.push(key);
+    api('POST', '/api/set', { netRoutes: out.join(',') }, function (code, d) {
       if (code !== 200) return note('bad', d.error || '保存失败');
-      note('ok', on ? '已启用 ' + net : '已关闭 ' + net + '：发往这个网段的包不再进组网');
+      note('ok', on ? '已接受 ' + net + '，访问它时经 ' + via + ' 转进去' : '已不再使用 ' + net);
       refresh(false);
     });
   }

@@ -1297,8 +1297,8 @@ const deviceList = (u) => {
       lan: (h && (h.info.lans || [])[0]) || '', parent,
       // 组网的虚拟 IP（分配过才有）；netOn：在线且开着组网
       vip: (d && d.vip) || '', netOn: !!h && !!h.info.net,
-      // 它开放给组网的内网网段（子网路由，协议 9.6）：开着组网时才有
-      subnets: (h && h.info.net && h.info.subnets) || [],
+      // 它开放给组网的内网网段（子网路由，协议 9.6）：开着组网时才有；和公网出口一样只给设备的主人看
+      subnets: (mine && h && h.info.net && h.info.subnets) || [],
       // 公网出口只给设备的主人看
       pub: (mine && h && h.info.pub) || '', seen: (d && d.last) || 0,
       // 设备身份指纹（设备公钥的摘要，和对方客户端里显示的一致）。老版本设备没有

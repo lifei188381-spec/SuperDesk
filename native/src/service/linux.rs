@@ -65,6 +65,10 @@ pub fn uninstall() -> Result<()> {
         std::fs::remove_file(&path)?;
     }
     let _ = systemctl(&["daemon-reload"]);
+    // 组网开放网段留下的转发规则、本程序打开的 IP 转发（进程停掉时不一定撤干净了）
+    if is_root() {
+        crate::mesh_linux::cleanup();
+    }
     println!("已停止并移除：{}（设备码和设置还留在 {}）", path.display(), crate::config::path().parent().map(|p| p.display().to_string()).unwrap_or_default());
     Ok(())
 }
