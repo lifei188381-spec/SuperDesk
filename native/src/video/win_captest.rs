@@ -109,49 +109,27 @@ pub(super) fn run(secs: u64) {
             drop(dupl);
             std::thread::sleep(Duration::from_millis(300));
         }
+        let monitor = match unsafe { output.GetDesc() } {
+            Ok(d) => d.Monitor,
+            Err(_) => continue,
+        };
+        for (label, how) in [("WGC 只拿帧（留在显卡上）", 0), ("WGC 拷到自己的纹理", 1), ("WGC 读回内存", 2)] {
+            let line = match win_wgcfast::WgcFast::new(&device, monitor, false) {
+                Ok(w) => wgc_one(&device, &context, w, how, Duration::from_secs(secs)),
+                Err(e) => format!("建不起来：{e:#}"),
+            };
+            println!("  {label:<24} {line}");
+            std::thread::sleep(Duration::from_millis(300));
+        }
     }
+    println!("说明（WGC）：帧间隔 = 相邻两帧 SystemRelativeTime 之差；开关 = 黄框 / 指针 / 最小出帧间隔是否设上");
     println!("说明：带新画面 = LastPresentTime 不为 0；每帧含更新 = 带新画面的帧平均 AccumulatedFrames；旁路 = 另一线程在同一设备上反复做小拷贝 + Flush，每次要等多久（被挡住时会变大）");
 }
 
 /// 一种取帧方式跑一段时间，返回一行统计
 fn one(device: &ID3D11Device, context: &ID3D11DeviceContext, dupl: &IDXGIOutputDuplication, mode: Mode, dur: Duration) -> String {
-    // 旁路线程：模拟编码线程在同一设备上干小活
     let stop = Arc::new(AtomicBool::new(false));
-    let side = {
-        let (dev, ctx, stop) = (device.clone(), context.clone(), stop.clone());
-        std::thread::spawn(move || -> (u32, f64, f64) {
-            let mk = || -> Option<ID3D11Texture2D> {
-                let d = D3D11_TEXTURE2D_DESC {
-                    Width: 64,
-                    Height: 64,
-                    MipLevels: 1,
-                    ArraySize: 1,
-                    Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                    SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                    Usage: D3D11_USAGE_DEFAULT,
-                    BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
-                    CPUAccessFlags: 0,
-                    MiscFlags: 0,
-                };
-                let mut t = None;
-                unsafe { dev.CreateTexture2D(&d, None, Some(&mut t)).ok()? };
-                t
-            };
-            let (Some(a), Some(b)) = (mk(), mk()) else { return (0, 0.0, 0.0) };
-            let (mut n, mut sum, mut max) = (0u32, 0f64, 0f64);
-            while !stop.load(Ordering::Relaxed) {
-                let t = Instant::now();
-                unsafe {
-                    ctx.CopyResource(&b, &a);
-                    ctx.Flush();
-                }
-                let ms = t.elapsed().as_secs_f64() * 1000.0;
-                (n, sum, max) = (n + 1, sum + ms, max.max(ms));
-                std::thread::sleep(Duration::from_millis(2));
-            }
-            (n, if n > 0 { sum / n as f64 } else { 0.0 }, max)
-        })
-    };
+    let side = side_thread(device, context, &stop);
     let mut copy: Option<ID3D11Texture2D> = None;
     let (mut got, mut fresh, mut accum, mut calls, mut call_us) = (0u32, 0u32, 0u64, 0u32, 0u64);
     let mut held = false;
@@ -234,5 +212,106 @@ fn one(device: &ID3D11Device, context: &ID3D11DeviceContext, dupl: &IDXGIOutputD
         sn,
         savg,
         smax
+    )
+}
+
+/// 旁路线程：模拟编码线程在同一设备上干小活（小拷贝 + Flush），返回（次数，平均毫秒，最长毫秒）
+fn side_thread(device: &ID3D11Device, context: &ID3D11DeviceContext, stop: &Arc<AtomicBool>) -> std::thread::JoinHandle<(u32, f64, f64)> {
+        let (dev, ctx, stop) = (device.clone(), context.clone(), stop.clone());
+        std::thread::spawn(move || -> (u32, f64, f64) {
+            let mk = || -> Option<ID3D11Texture2D> {
+                let d = D3D11_TEXTURE2D_DESC {
+                    Width: 64,
+                    Height: 64,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Usage: D3D11_USAGE_DEFAULT,
+                    BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                    CPUAccessFlags: 0,
+                    MiscFlags: 0,
+                };
+                let mut t = None;
+                unsafe { dev.CreateTexture2D(&d, None, Some(&mut t)).ok()? };
+                t
+            };
+            let (Some(a), Some(b)) = (mk(), mk()) else { return (0, 0.0, 0.0) };
+            let (mut n, mut sum, mut max) = (0u32, 0f64, 0f64);
+            while !stop.load(Ordering::Relaxed) {
+                let t = Instant::now();
+                unsafe {
+                    ctx.CopyResource(&b, &a);
+                    ctx.Flush();
+                }
+                let ms = t.elapsed().as_secs_f64() * 1000.0;
+                (n, sum, max) = (n + 1, sum + ms, max.max(ms));
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            (n, if n > 0 { sum / n as f64 } else { 0.0 }, max)
+        })
+}
+
+/// WGC 跑一段时间：how 0 = 只拿帧马上还，1 = 拷到自己的纹理，2 = 拷到暂存纹理并读回内存
+fn wgc_one(device: &ID3D11Device, context: &ID3D11DeviceContext, mut w: win_wgcfast::WgcFast, how: u32, dur: Duration) -> String {
+    let stop = Arc::new(AtomicBool::new(false));
+    let side = side_thread(device, context, &stop);
+    let (mut got, mut gaps, mut gap_sum, mut gap_max, mut last) = (0u32, 0u32, 0f64, 0f64, None::<i64>);
+    let mut copy: Option<ID3D11Texture2D> = None;
+    let t0 = Instant::now();
+    while t0.elapsed() < dur {
+        let Some((frame, tex)) = w.try_frame() else {
+            std::thread::sleep(Duration::from_millis(1));
+            continue;
+        };
+        got += 1;
+        if let Ok(t) = frame.SystemRelativeTime() {
+            if let Some(l) = last {
+                let ms = (t.Duration - l) as f64 / 10_000.0;
+                (gaps, gap_sum, gap_max) = (gaps + 1, gap_sum + ms, gap_max.max(ms));
+            }
+            last = Some(t.Duration);
+        }
+        if how > 0 {
+            let mut d = D3D11_TEXTURE2D_DESC::default();
+            unsafe { tex.GetDesc(&mut d) };
+            if copy.is_none() {
+                d.BindFlags = 0;
+                d.MiscFlags = 0;
+                if how == 2 {
+                    d.Usage = D3D11_USAGE_STAGING;
+                    d.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+                } else {
+                    d.Usage = D3D11_USAGE_DEFAULT;
+                }
+                let mut t = None;
+                unsafe {
+                    let _ = device.CreateTexture2D(&d, None, Some(&mut t));
+                }
+                copy = t;
+            }
+            if let Some(c) = &copy {
+                unsafe {
+                    context.CopyResource(c, &tex);
+                    if how == 2 {
+                        let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+                        if context.Map(c, 0, D3D11_MAP_READ, 0, Some(&mut m)).is_ok() {
+                            context.Unmap(c, 0);
+                        }
+                    }
+                }
+            }
+        }
+        let _ = frame.Close();
+    }
+    stop.store(true, Ordering::Relaxed);
+    let (sn, savg, smax) = side.join().unwrap_or((0, 0.0, 0.0));
+    let s = t0.elapsed().as_secs_f64();
+    format!(
+        "取到 {:.1} 帧/秒，帧间隔平均 {:.1}ms 最长 {:.1}ms｜旁路 {sn} 次 平均 {savg:.2}ms 最长 {smax:.1}ms｜开关：{}",
+        got as f64 / s,
+        if gaps > 0 { gap_sum / gaps as f64 } else { 0.0 },
+        gap_max,
+        w.note
     )
 }

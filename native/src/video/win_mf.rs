@@ -150,6 +150,10 @@ mod win_mfgpu;
 #[cfg(not(feature = "win7"))]
 #[path = "win_captest.rs"]
 mod win_captest;
+/// 桌面复制只交一半帧时改用的 Windows.Graphics.Capture 取帧，见 win_wgcfast.rs
+#[cfg(not(feature = "win7"))]
+#[path = "win_wgcfast.rs"]
+mod win_wgcfast;
 #[cfg(not(feature = "win7"))]
 pub fn capture_test(secs: u64) {
     win_captest::run(secs)
@@ -439,6 +443,16 @@ struct DdaCapture {
     color_note: String,
     /// 在显卡上画指针时，读回指针那一小块用的暂存纹理
     cur_stage: Option<(ID3D11Texture2D, u32, u32)>,
+    /// 桌面复制只交出一半的帧时（实测有的机器每两次桌面更新才给一帧）改用 WGC 取帧（见 win_wgcfast.rs）：
+    /// 在用的 WGC、判定状态、上次 WGC 出帧的时刻、WGC 建不起来后下次再试的时刻
+    #[cfg(not(feature = "win7"))]
+    wgc: Option<win_wgcfast::WgcFast>,
+    #[cfg(not(feature = "win7"))]
+    half: win_wgcfast::HalfDetect,
+    #[cfg(not(feature = "win7"))]
+    wgc_last: Instant,
+    #[cfg(not(feature = "win7"))]
+    wgc_retry: Option<Instant>,
 }
 
 /// 采集线程这一轮要产出什么：内存里的画面（给读回流水线）、显卡上的画面（给显卡直编），以及“没有新画面也补一帧”
@@ -726,6 +740,10 @@ impl DdaCapture {
             fmt8: true,
             color_note,
             cur_stage: None,
+            wgc: None,
+            half: Default::default(),
+            wgc_last: Instant::now(),
+            wgc_retry: None,
         })
     }
 
@@ -782,6 +800,13 @@ impl DdaCapture {
 
     /// 桌面切换（UAC、锁屏、登录界面）后复制句柄会失效：跟到新的输入桌面上重新建立
     fn reopen(&mut self) {
+        // 用着 WGC 时：桌面切换、HDR 变化、WGC 久不出帧都回到桌面复制（安全桌面只有桌面复制采得到），之后重新判定
+        #[cfg(not(feature = "win7"))]
+        if self.wgc.take().is_some() {
+            log::info!("停用 Windows.Graphics.Capture，回到桌面复制");
+        }
+        #[cfg(not(feature = "win7"))]
+        self.half.reset();
         self.dupl = None;
         self.staging = None; // 画面格式可能变了，暂存纹理重建
         self.gvalid = false;
@@ -848,6 +873,10 @@ impl DdaCapture {
         if want.regen && want.hdr && self.gpu_ok && !self.fmt8 && !self.g16valid && !self.bgra.is_empty() && self.dupl.is_some() {
             self.reopen();
             self.force_read = true;
+        }
+        #[cfg(not(feature = "win7"))]
+        if self.wgc.is_some() {
+            return self.wgc_next(timeout, want, t0, t1);
         }
         let Some(dupl) = self.dupl.clone() else {
             self.reopen();
@@ -925,8 +954,115 @@ impl DdaCapture {
                 if had && info.LastPresentTime == 0 && !regen && !crate::cursor::need_baked() {
                     return None;
                 }
+                // 桌面复制是不是只交出一半的帧：是就改用 WGC（这一帧照常出）
+                #[cfg(not(feature = "win7"))]
+                if info.LastPresentTime != 0 {
+                    if let Some(why) = self.half.feed(info.AccumulatedFrames, 1.0 / self.min_interval.as_secs_f64()) {
+                        self.try_wgc(&why);
+                    }
+                }
             }
         }
+        self.emit(want, t0, t1, t2)
+    }
+
+    /// 改用 WGC 取帧（显示器开着 HDR、在安全桌面上、刚失败过就不换）。成功就放掉桌面复制
+    #[cfg(not(feature = "win7"))]
+    fn try_wgc(&mut self, why: &str) {
+        if self.wgc.is_some() || !self.fmt8 || self.want_hdr || self.wgc_retry.is_some_and(|t| Instant::now() < t) {
+            return;
+        }
+        if self.desktop.as_deref().is_some_and(|d| !d.eq_ignore_ascii_case("Default")) {
+            return;
+        }
+        let monitor = match unsafe { self.output.GetDesc() } {
+            Ok(d) => d.Monitor,
+            Err(_) => return,
+        };
+        match win_wgcfast::WgcFast::new(&self.device, monitor, crate::cursor::need_baked()) {
+            Ok(w) => {
+                log::info!("桌面复制只交出一半的帧（{why}），改用 Windows.Graphics.Capture 取帧（{}）", w.note);
+                win_wgcfast::WGC_PREFER.store(true, Ordering::Relaxed);
+                self.wgc = Some(w);
+                self.wgc_last = Instant::now();
+                self.dupl = None;
+                // WGC 自己把指针画进画面（按 cursor::need_baked），桌面复制给的指针不再更新，不能再画
+                self.cursor.visible = false;
+            }
+            Err(e) => {
+                log::warn!("桌面复制只交出一半的帧（{why}），想改用 Windows.Graphics.Capture 但建不起来，10 分钟后再试：{e:#}");
+                self.wgc_retry = Some(Instant::now() + Duration::from_secs(600));
+            }
+        }
+    }
+
+    /// 用 WGC 取一帧：画面拷进显卡上的 gclean（和桌面复制那条路一样），内存那份要用时再读回
+    #[cfg(not(feature = "win7"))]
+    fn wgc_next(&mut self, timeout: Duration, want: Want, t0: Instant, t1: Instant) -> Option<CapOut> {
+        // HDR 打开了：回桌面复制（它会按 HDR 处理）
+        if self.hdr_checked.elapsed() > Duration::from_secs(3) {
+            self.hdr_checked = Instant::now();
+            if hdr_on(&self.output) {
+                self.reopen();
+                return None;
+            }
+        }
+        // 30 秒没出帧（屏幕一直静止，或者显示器变了 WGC 不再出帧）：回桌面复制核对一下，桌面再动起来会重新判定
+        if self.wgc_last.elapsed() > Duration::from_secs(30) {
+            self.wgc_last = Instant::now();
+            self.reopen();
+            return None;
+        }
+        let gen = crate::cursor::generation();
+        if gen != self.cursor_gen {
+            if let Some(w) = &self.wgc {
+                w.set_cursor(crate::cursor::need_baked());
+            }
+        }
+        let regen = (gen != self.cursor_gen || want.regen) && !self.bgra.is_empty();
+        let deadline = Instant::now() + if regen { Duration::ZERO } else { timeout };
+        let got = loop {
+            let ta = Instant::now();
+            let f = self.wgc.as_mut().and_then(|w| w.try_frame());
+            self.acq[0] += ta.elapsed().as_micros() as u64;
+            self.acq[2] += 1;
+            if f.is_some() || Instant::now() >= deadline {
+                break f;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        let t2 = Instant::now();
+        match got {
+            Some((frame, tex)) => {
+                self.acq[1] += 1;
+                self.wgc_last = Instant::now();
+                let mut desc = D3D11_TEXTURE2D_DESC::default();
+                unsafe { tex.GetDesc(&mut desc) };
+                let r = (|| -> Result<()> {
+                    if Self::tex_size(&self.gclean) != Some((desc.Width, desc.Height)) {
+                        self.gclean = Some(self.make_tex(desc.Width, desc.Height, desc.Format)?);
+                    }
+                    unsafe { self.context.CopyResource(self.gclean.as_ref().unwrap(), &tex) };
+                    Ok(())
+                })();
+                let _ = frame.Close();
+                if let Err(e) = r {
+                    log::warn!("WGC 画面拷到显卡纹理失败，回到桌面复制：{e:#}");
+                    self.wgc_retry = Some(Instant::now() + Duration::from_secs(600));
+                    self.reopen();
+                    return None;
+                }
+                (self.gvalid, self.g16valid, self.fmt8, self.cpu_stale) = (true, false, desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM, true);
+                self.size = (desc.Width as usize, desc.Height as usize);
+            }
+            None if !regen => return None,
+            None => {}
+        }
+        self.emit(want, t0, t1, t2)
+    }
+
+    /// 出一帧：按 want 给显卡上的画面（画上指针）和 / 或内存里的画面，记耗时
+    fn emit(&mut self, want: Want, t0: Instant, t1: Instant, t2: Instant) -> Option<CapOut> {
         self.cursor_gen = crate::cursor::generation();
         self.last_out = paced(self.last_out, self.min_interval, Instant::now());
         let t3 = Instant::now();
@@ -1666,8 +1802,15 @@ fn hub_open(fps: u32, device: String) -> Result<Arc<Hub>> {
                     let n = cap.timed_frames as f64 * 1000.0;
                     *h.read_ms.lock().unwrap() = (cap.timing[1] as f64 / n, (cap.timing[2] + cap.timing[3]) as f64 / n);
                     let f = cap.timed_frames as f64;
-                    *h.cap_note.lock().unwrap() =
-                        format!("（卡在取帧调用{:.1} 每帧含桌面更新{:.2} 次 轮询{:.0} 次）", cap.acq[0] as f64 / n, cap.acq[1] as f64 / f, cap.acq[2] as f64 / f);
+                    #[cfg(not(feature = "win7"))]
+                    let via_wgc = cap.wgc.is_some();
+                    #[cfg(feature = "win7")]
+                    let via_wgc = false;
+                    *h.cap_note.lock().unwrap() = if via_wgc {
+                        format!("（WGC 取帧：取帧调用{:.1} 轮询{:.0} 次）", cap.acq[0] as f64 / n, cap.acq[2] as f64 / f)
+                    } else {
+                        format!("（卡在取帧调用{:.1} 每帧含桌面更新{:.2} 次 轮询{:.0} 次）", cap.acq[0] as f64 / n, cap.acq[1] as f64 / f, cap.acq[2] as f64 / f)
+                    };
                     (cap.timing, cap.timed_frames, cap.acq) = ([0; 4], 0, [0; 3]);
                 }
                 let size = cap.size;
