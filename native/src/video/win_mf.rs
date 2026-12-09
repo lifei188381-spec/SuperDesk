@@ -120,11 +120,32 @@ mod mfdyn {
         let f: F = std::mem::transmute(sym(s!("MFTEnumEx"))?);
         f(category, flags.0 as u32, input.unwrap_or(std::ptr::null()), output.unwrap_or(std::ptr::null()), list, count).ok()
     }
+    /// 显卡直送（见 win_mfgpu.rs）用：把 D3D 设备交给编码器的管理器（Windows 8 起才有）
+    #[allow(non_snake_case)]
+    pub unsafe fn MFCreateDXGIDeviceManager() -> windows::core::Result<(u32, IMFDXGIDeviceManager)> {
+        let f: unsafe extern "system" fn(*mut u32, *mut *mut c_void) -> HRESULT = std::mem::transmute(sym(s!("MFCreateDXGIDeviceManager"))?);
+        let (mut token, mut p) = (0u32, std::ptr::null_mut());
+        f(&mut token, &mut p).ok()?;
+        Ok((token, IMFDXGIDeviceManager::from_raw(p)))
+    }
+    /// 把一张显卡纹理包成媒体缓冲区（编码器直接读显卡上的画面）
+    #[allow(non_snake_case)]
+    pub unsafe fn MFCreateDXGISurfaceBuffer(tex: &ID3D11Texture2D) -> windows::core::Result<IMFMediaBuffer> {
+        type F = unsafe extern "system" fn(*const GUID, *mut c_void, u32, i32, *mut *mut c_void) -> HRESULT;
+        let f: F = std::mem::transmute(sym(s!("MFCreateDXGISurfaceBuffer"))?);
+        let mut p = std::ptr::null_mut();
+        f(&ID3D11Texture2D::IID, tex.as_raw(), 0, 0, &mut p).ok()?;
+        Ok(IMFMediaBuffer::from_raw(p))
+    }
 }
 /// 显卡直编流水线（NVIDIA NVENC），见 win_nv.rs
 #[cfg(not(feature = "win7"))]
 #[path = "win_nv.rs"]
 pub mod win_nv;
+/// Media Foundation 的显卡直送（Intel 核显 / AMD）：显卡上转 NV12 直接交给硬件编码器，见 win_mfgpu.rs
+#[cfg(not(feature = "win7"))]
+#[path = "win_mfgpu.rs"]
+mod win_mfgpu;
 
 use mfdyn::{MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFShutdown, MFStartup, MFTEnumEx};
 
@@ -1716,6 +1737,9 @@ enum Source {
     Dda(DdaSub),
     #[cfg(not(feature = "win7"))]
     Wgc(WgcCapture),
+    /// 显卡直送：画面留在显卡上转好 NV12，直接喂硬件编码器（见 win_mfgpu.rs）。只有 WinPipeline 用
+    #[cfg(not(feature = "win7"))]
+    Gpu(win_mfgpu::D3dSub),
 }
 
 impl Source {
@@ -1741,6 +1765,9 @@ impl Source {
             Self::Dda(c) => c.next(timeout),
             #[cfg(not(feature = "win7"))]
             Self::Wgc(c) => c.next(timeout),
+            // 显卡直送的画面在显卡上，不走这里（WinPipeline 用 next_pic）
+            #[cfg(not(feature = "win7"))]
+            Self::Gpu(_) => None,
         }
     }
 }
@@ -1776,6 +1803,41 @@ struct MfEncoder {
     need_input: u32,
     /// 清事件队列时捡回来的“要输入”通知次数（只记第一次的日志，用来确认上面那种情况在哪些编码器上出现）
     saved_need: u32,
+    /// 显卡直送：编码器拿到了采集的 D3D 设备，输入是显卡上的 NV12 纹理（见 win_mfgpu.rs）
+    d3d: bool,
+}
+
+/// 硬件编码器所在显卡的 LUID（读不到 = None，不做比对）
+fn mft_luid(act: &IMFActivate) -> Option<u64> {
+    unsafe {
+        if let Ok(v) = act.GetUINT64(&MFT_ENUM_ADAPTER_LUID) {
+            return Some(v);
+        }
+        let mut b = [0u8; 8];
+        let mut n = 0u32;
+        act.GetBlob(&MFT_ENUM_ADAPTER_LUID, &mut b, Some(&mut n)).ok()?;
+        (n == 8).then(|| u64::from_le_bytes(b))
+    }
+}
+
+/// 硬件编码器所属显卡的厂商号（属性是 “VEN_8086” 这样的字符串；读不到 = None）
+fn mft_vendor(act: &IMFActivate) -> Option<u32> {
+    unsafe {
+        let mut p = windows::core::PWSTR::null();
+        let mut n = 0u32;
+        act.GetAllocatedString(&MFT_ENUM_HARDWARE_VENDOR_ID_Attribute, &mut p, &mut n).ok()?;
+        let s = p.to_string().unwrap_or_default();
+        CoTaskMemFree(Some(p.0 as *const _));
+        u32::from_str_radix(s.trim().trim_start_matches("VEN_").trim_start_matches("ven_"), 16).ok()
+    }
+}
+
+/// 一帧编码输入：内存里的 NV12（读回流水线），或显卡上的 NV12 纹理（显卡直送）
+#[derive(Clone)]
+#[cfg_attr(feature = "win7", allow(dead_code))]
+enum Pic {
+    Mem(Vec<u8>),
+    Tex(ID3D11Texture2D),
 }
 
 /// 编码参数的名字（写日志用）
@@ -2064,6 +2126,15 @@ impl MfEncoder {
 
     /// av1：输出是 AV1（format 也是 Codec::Av1）
     fn new_with(width: u32, height: u32, fps: u32, kbps: u32, format: Codec, av1: bool) -> Result<Self> {
+        Self::new_dev(width, height, fps, kbps, format, av1, None)
+    }
+
+    /// dev：显卡直送（见 win_mfgpu.rs）时交给编码器的 D3D 管理器、那块显卡的 LUID 和厂商号。
+    /// 这时只用认 D3D11 的硬件编码器，输入是显卡上的 NV12 纹理：先用 LUID 对得上的；一个都对不上时（虚拟显示器的
+    /// 输出在 DXGI 里会挂在一块同名、另有 LUID 的适配器下）再试同厂商的，真用不了会在编码时报错、退回读回。
+    /// 找不到就报错，由调用方退回读回流水线
+    #[allow(clippy::too_many_arguments)]
+    fn new_dev(width: u32, height: u32, fps: u32, kbps: u32, format: Codec, av1: bool, dev: Option<(&IMFDXGIDeviceManager, u64, u32)>) -> Result<Self> {
         let input = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: MFVideoFormat_NV12 };
         let subtype = if av1 { FORMAT_AV1 } else if format == Codec::H265 { MFVideoFormat_HEVC } else { MFVideoFormat_H264 };
         let output = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: subtype };
@@ -2074,7 +2145,8 @@ impl MfEncoder {
         let mut errors = Vec::new();
         for (flags, hardware) in candidates {
             // H.265 只用显卡的硬件编码器：系统的软件 HEVC 编码器（要另装扩展）太慢，不适合实时远控
-            if (format == Codec::H265 || av1) && !hardware {
+            // （显卡直送也只用硬件编码器）
+            if (format == Codec::H265 || av1 || dev.is_some()) && !hardware {
                 continue;
             }
             let mut list: *mut Option<IMFActivate> = std::ptr::null_mut();
@@ -2082,9 +2154,29 @@ impl MfEncoder {
             if unsafe { MFTEnumEx(MFT_CATEGORY_VIDEO_ENCODER, flags, Some(&input), Some(&output), &mut list, &mut count) }.is_err() {
                 continue;
             }
-            let acts: Vec<IMFActivate> =
+            let mut acts: Vec<IMFActivate> =
                 unsafe { std::slice::from_raw_parts_mut(list, count as usize) }.iter_mut().filter_map(|a| a.take()).collect();
             unsafe { CoTaskMemFree(Some(list as *const _)) };
+            // 显卡直送：只留采集那块显卡上的编码器；按 LUID 一个都对不上就留同厂商的（排在前面的先试）
+            if let Some((_, luid, vendor)) = dev {
+                let same: Vec<bool> = acts.iter().map(|a| mft_luid(a) == Some(luid)).collect();
+                let any = same.iter().any(|&b| b);
+                let keep: Vec<bool> = acts.iter().zip(&same).map(|(a, &s)| if any { s } else { mft_vendor(a).is_none_or(|v| v == vendor) }).collect();
+                if !any {
+                    log::info!(
+                        "显卡直送：没有编码器的 LUID 和采集显卡（{luid:x}）对得上（编码器：{}），改试同厂商的",
+                        acts.iter().map(|a| mft_luid(a).map_or("?".into(), |l| format!("{l:x}"))).collect::<Vec<_>>().join("、")
+                    );
+                }
+                let mut i = 0;
+                acts.retain(|_| {
+                    i += 1;
+                    keep[i - 1]
+                });
+                if acts.is_empty() {
+                    errors.push("采集那块显卡上没有硬件编码器".into());
+                }
+            }
             for act in acts {
                 let name = unsafe {
                     let mut p = windows::core::PWSTR::null();
@@ -2099,10 +2191,10 @@ impl MfEncoder {
                 };
                 match unsafe { act.ActivateObject::<IMFTransform>() }
                     .map_err(anyhow::Error::from)
-                    .and_then(|mft| Self::configure(mft, width, height, fps, kbps, hardware, format, av1))
+                    .and_then(|mft| Self::configure(mft, width, height, fps, kbps, hardware, format, av1, dev.map(|d| d.0)))
                 {
                     Ok(mut enc) => {
-                        log::info!("Media Foundation 编码器：{name}（{}）{}", if hardware { "硬件" } else { "软件" }, enc.readback);
+                        log::info!("Media Foundation 编码器：{name}（{}{}）{}", if hardware { "硬件" } else { "软件" }, if enc.d3d { "，显卡直送" } else { "" }, enc.readback);
                         enc.name = name;
                         enc.act = Some(act);
                         return Ok(enc);
@@ -2118,11 +2210,18 @@ impl MfEncoder {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn configure(mft: IMFTransform, width: u32, height: u32, fps: u32, kbps: u32, hardware: bool, format: Codec, av1: bool) -> Result<Self> {
+    fn configure(mft: IMFTransform, width: u32, height: u32, fps: u32, kbps: u32, hardware: bool, format: Codec, av1: bool, mgr: Option<&IMFDXGIDeviceManager>) -> Result<Self> {
         unsafe {
             if hardware {
                 // 异步硬件编码器默认是锁定的，必须先解锁才能用
                 mft.GetAttributes()?.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1)?;
+            }
+            // 显卡直送：先问它认不认 D3D11，再把采集的设备交给它（要在定输入输出格式之前）
+            if let Some(mgr) = mgr {
+                if mft.GetAttributes()?.GetUINT32(&MF_SA_D3D11_AWARE).unwrap_or(0) == 0 {
+                    bail!("编码器不认 D3D11 画面（MF_SA_D3D11_AWARE 不为 1）");
+                }
+                mft.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, mgr.as_raw() as usize).context("把 D3D 设备交给编码器失败")?;
             }
             let codec = mft.cast::<ICodecAPI>().ok();
             if let Some(c) = &codec {
@@ -2195,6 +2294,7 @@ impl MfEncoder {
                 closed: false,
                 need_input: 0,
                 saved_need: 0,
+                d3d: mgr.is_some(),
             };
             enc.refresh_seq_header();
             Ok(enc)
@@ -2230,6 +2330,39 @@ impl MfEncoder {
             s.SetSampleTime(self.index * dur)?;
             s.SetSampleDuration(dur)?;
             Ok(s)
+        }
+    }
+
+    /// 显卡上的 NV12 纹理包成一个输入样本（不拷贝）
+    #[cfg_attr(feature = "win7", allow(dead_code))]
+    fn make_sample_tex(&self, tex: &ID3D11Texture2D) -> Result<IMFSample> {
+        unsafe {
+            let buf = mfdyn::MFCreateDXGISurfaceBuffer(tex).context("包显卡纹理")?;
+            let len = buf.cast::<IMF2DBuffer>().and_then(|b| b.GetContiguousLength()).unwrap_or(self.width * self.height * 3 / 2);
+            buf.SetCurrentLength(len)?;
+            let s = MFCreateSample()?;
+            s.AddBuffer(&buf)?;
+            let dur = 10_000_000i64 / self.fps.max(1) as i64;
+            s.SetSampleTime(self.index * dur)?;
+            s.SetSampleDuration(dur)?;
+            Ok(s)
+        }
+    }
+
+    #[cfg_attr(feature = "win7", allow(dead_code))]
+    fn encode_pic(&mut self, pic: &Pic, force_key: bool) -> Result<Vec<Encoded>> {
+        match pic {
+            Pic::Mem(nv12) => self.encode(nv12, force_key),
+            Pic::Tex(t) => {
+                if self.closed {
+                    bail!("编码器已关闭，等待重建");
+                }
+                if !self.d3d {
+                    bail!("编码器没拿到显卡设备，不能喂显卡纹理");
+                }
+                let s = self.make_sample_tex(t)?;
+                self.encode_sample(s, force_key)
+            }
         }
     }
 
@@ -2292,12 +2425,17 @@ impl MfEncoder {
         if self.closed {
             bail!("编码器已关闭，等待重建");
         }
+        let sample = self.make_sample(nv12)?;
+        self.encode_sample(sample, force_key)
+    }
+
+    #[allow(non_upper_case_globals)] // 匹配 Media Foundation 的事件常量
+    fn encode_sample(&mut self, sample: IMFSample, force_key: bool) -> Result<Vec<Encoded>> {
         if force_key {
             if let Some(c) = &self.codec {
                 set_codec(c, &CODECAPI_AVEncVideoForceKeyFrame, 1);
             }
         }
-        let sample = self.make_sample(nv12)?;
         self.index += 1;
         let mut out = Vec::new();
         unsafe {
@@ -2465,7 +2603,7 @@ pub struct WinPipeline {
     cap: Source,
     enc: MfEncoder,
     pending: VecDeque<Encoded>,
-    last: Option<Vec<u8>>,
+    last: Option<Pic>,
     last_sent: Instant,
     force_key: bool,
     /// 下面几项只在编码器不支持运行时调参（Windows 7 自带的编码器）时起作用：
@@ -2486,6 +2624,10 @@ pub struct WinPipeline {
     stalls: u32,
     /// 连续编码报错的次数（Intel 核显的编码器坏掉时会一直报“灾难性故障 0x8000FFFF”，不重建就一直没画面）
     errs: u32,
+    /// 没走 / 退出显卡直送的原因（监测卡片上显示；空 = 没试过或正在走显卡直送）
+    gpu_note: String,
+    /// 输出格式（重建采集和编码器时用）
+    format: Codec,
 }
 
 /// H.265 硬件编码器在一个会话里卡住 3 次以上：这台机器上后面的会话都改用 H.264（兜底；一个会话中途换不了编码格式）
@@ -2523,7 +2665,14 @@ impl WinPipeline {
         self.rebuilt = Instant::now();
         // 先释放旧编码器，再建新的：显卡驱动能同时开的编码会话有限
         self.enc.close();
-        match MfEncoder::new(self.enc.width, self.enc.height, self.fps, self.want_kbps, self.enc.format) {
+        let (w, h, format) = (self.enc.width, self.enc.height, self.enc.format);
+        let r = match &self.cap {
+            // 显卡直送：新编码器也要拿到采集的设备
+            #[cfg(not(feature = "win7"))]
+            Source::Gpu(s) => MfEncoder::new_dev(w, h, self.fps, self.want_kbps, format, format == Codec::Av1, Some((&s.mgr, s.luid, s.vendor))),
+            _ => MfEncoder::new(w, h, self.fps, self.want_kbps, format),
+        };
+        match r {
             Ok(e) => {
                 self.enc = e;
                 self.enc_kbps = self.want_kbps;
@@ -2538,6 +2687,7 @@ impl WinPipeline {
                 self.refine_left = REFINE_FRAMES;
                 self.fed = Some(0);
             }
+            Err(e) if self.enc.d3d => self.to_readback(&format!("重建显卡直送的编码器失败：{e:#}"), true),
             Err(e) => {
                 log::warn!("重建编码器失败：{e:#}");
                 // 旧的已经关了，过 1 秒再试
@@ -2545,6 +2695,106 @@ impl WinPipeline {
             }
         }
         true
+    }
+
+    /// 试着建显卡直送（采集的 D3D 设备交给硬件编码器）。不行返回原因，由调用方走读回
+    #[cfg(not(feature = "win7"))]
+    fn open_gpu(width: u32, height: u32, fps: u32, kbps: u32, format: Codec) -> Result<(Source, MfEncoder)> {
+        if let Some(why) = win_mfgpu::off_reason() {
+            bail!("{why}");
+        }
+        let sub = win_mfgpu::D3dSub::new(width, height, fps)?;
+        match MfEncoder::new_dev(width, height, fps, kbps, format, format == Codec::Av1, Some((&sub.mgr, sub.luid, sub.vendor))) {
+            Ok(enc) => {
+                log::info!("Media Foundation 显卡直送：{}，{}", sub.adapter, enc.name);
+                Ok((Source::Gpu(sub), enc))
+            }
+            Err(e) => {
+                // 编码器不认显卡画面 / 不在这块显卡上：这台机器一段时间内都不用再试
+                let why = format!("没有能直接收显卡画面的编码器（{}）：{e:#}", sub.adapter);
+                win_mfgpu::mark_off(&why);
+                bail!("{why}")
+            }
+        }
+    }
+
+    /// 从显卡直送退回读回流水线（会话不能没画面）。hard：这台机器上这条路不行，之后的会话一段时间内也不再试
+    fn to_readback(&mut self, why: &str, hard: bool) {
+        log::warn!("Media Foundation 显卡直送停用，退回读回流水线：{why}");
+        #[cfg(not(feature = "win7"))]
+        if hard {
+            win_mfgpu::mark_off(why);
+        }
+        #[cfg(feature = "win7")]
+        let _ = hard;
+        self.gpu_note = why.to_string();
+        self.enc.close();
+        let (w, h) = (self.enc.width, self.enc.height);
+        // 先放掉显卡直送的订阅（采集线程不再为它在显卡上留画面）
+        self.cap = match Source::open(w as usize, h as usize, self.fps) {
+            Ok(c) => c,
+            Err(e) => {
+                log::error!("退回读回流水线时采集建不起来：{e:#}");
+                return;
+            }
+        };
+        self.last = None;
+        self.pending.clear();
+        self.force_key = true;
+        self.need_rebuild = false;
+        self.rebuilt = Instant::now();
+        self.flush_left = FLUSH_FRAMES;
+        self.refine_left = REFINE_FRAMES;
+        self.fed = Some(0);
+        self.errs = 0;
+        match MfEncoder::new(w, h, self.fps, self.want_kbps, self.format) {
+            Ok(e) => {
+                self.enc = e;
+                self.enc_kbps = self.want_kbps;
+            }
+            Err(e) => {
+                log::warn!("退回读回流水线时编码器建不起来，稍后重试：{e:#}");
+                self.need_rebuild = true;
+            }
+        }
+    }
+
+    /// 采集换了显卡设备（重建了桌面复制）：显卡直送整套在新设备上重建，不行就退回读回
+    #[cfg(not(feature = "win7"))]
+    fn reopen_gpu(&mut self) {
+        self.enc.close();
+        let (w, h) = (self.enc.width, self.enc.height);
+        // 旧订阅先放掉，旧设备上的纹理不能再用
+        self.last = None;
+        match Self::open_gpu(w, h, self.fps, self.want_kbps, self.format) {
+            Ok((cap, enc)) => {
+                log::info!("采集换了显卡设备，显卡直送已在新设备上重建");
+                self.cap = cap;
+                self.enc = enc;
+                self.enc_kbps = self.want_kbps;
+                self.pending.clear();
+                self.force_key = true;
+                self.rebuilt = Instant::now();
+                self.refine_left = REFINE_FRAMES;
+                self.fed = Some(0);
+            }
+            Err(e) => self.to_readback(&format!("采集换了显卡设备，新设备上建不起显卡直送：{e:#}"), false),
+        }
+    }
+
+    /// 取下一帧编码输入：显卡直送给 NV12 纹理，其余给内存里的 NV12
+    fn next_pic(&mut self, wait: Duration) -> Option<Pic> {
+        #[cfg(not(feature = "win7"))]
+        if let Source::Gpu(s) = &mut self.cap {
+            match s.next(wait) {
+                win_mfgpu::Got::Frame(t) => return Some(Pic::Tex(t)),
+                win_mfgpu::Got::Timeout => return None,
+                win_mfgpu::Got::NewDevice => self.reopen_gpu(),
+                win_mfgpu::Got::Failed(why) => self.to_readback(&why, true),
+            }
+            return None;
+        }
+        self.cap.next(wait).map(Pic::Mem)
     }
 
     /// 当前编码器是不是已经喂过帧了（全新的编码器第一帧本来就是关键帧，不用为了要关键帧再重建）
@@ -2558,12 +2808,33 @@ impl WinPipeline {
             MFStartup(MF_VERSION, MFSTARTUP_LITE)
                 .context("系统的视频编码组件 Media Foundation 不可用。Windows Server 要在“服务器管理器 → 功能”里安装“桌面体验”，N 版 Windows 要安装“媒体功能包”")?;
         }
-        let cap = Source::open(width as usize, height as usize, fps).context("屏幕采集启动失败")?;
-        let enc = MfEncoder::new(width, height, fps, kbps, format).with_context(|| format!("视频编码器启动失败（{width}x{height}）"))?;
+        // 先试显卡直送（画面不进内存），不行再走读回（显卡画面读回内存、CPU 转 NV12）
+        #[allow(unused_mut)]
+        let mut gpu_note = String::new();
+        #[cfg(not(feature = "win7"))]
+        let gpu = match Self::open_gpu(width, height, fps, kbps, format) {
+            Ok(v) => Some(v),
+            Err(e) => {
+                gpu_note = format!("{e:#}");
+                log::info!("Media Foundation 显卡直送不可用，走读回：{gpu_note}");
+                None
+            }
+        };
+        #[cfg(feature = "win7")]
+        let gpu: Option<(Source, MfEncoder)> = None;
+        let (cap, enc) = match gpu {
+            Some(v) => v,
+            None => {
+                let cap = Source::open(width as usize, height as usize, fps).context("屏幕采集启动失败")?;
+                let enc = MfEncoder::new(width, height, fps, kbps, format).with_context(|| format!("视频编码器启动失败（{width}x{height}）"))?;
+                (cap, enc)
+            }
+        };
         log::info!(
-            "Windows 流水线：{width}x{height} @{fps}fps {kbps}kbps，{}编码 {}",
+            "Windows 流水线：{width}x{height} @{fps}fps {kbps}kbps，{}编码 {}，{}",
             if enc.hardware { "硬件" } else { "软件" },
-            format.label()
+            format.label(),
+            if enc.d3d { "显卡直送" } else { "读回" }
         );
         let fixed_rate = FIXED_RATE.lock().unwrap().contains(&enc.name);
         Ok(Self {
@@ -2588,6 +2859,8 @@ impl WinPipeline {
             need_rebuild: false,
             stalls: 0,
             errs: 0,
+            gpu_note,
+            format,
         })
     }
 }
@@ -2611,7 +2884,7 @@ impl Pipeline for WinPipeline {
         let legacy = self.legacy();
         // 画面刚停下来、还在“补清晰”（见下），或者老编码器手里还压着帧时，别在采集上等太久
         let wait = if self.refine_left > 0 || (legacy && (self.flush_left > 0 || self.force_key)) { timeout.min(Duration::from_millis(33)) } else { timeout };
-        let (frame, idle) = match self.cap.next(wait) {
+        let (frame, idle) = match self.next_pic(wait) {
             Some(f) => {
                 self.flush_left = FLUSH_FRAMES;
                 self.refine_left = REFINE_FRAMES;
@@ -2648,7 +2921,7 @@ impl Pipeline for WinPipeline {
             *n += 1;
         }
         let te = Instant::now();
-        let encoded = self.enc.encode(&frame, key);
+        let encoded = self.enc.encode_pic(&frame, key);
         self.enc_us += te.elapsed().as_micros() as u64;
         self.enc_frames += 1;
         if encoded.is_ok() {
@@ -2683,11 +2956,20 @@ impl Pipeline for WinPipeline {
                 if self.stalls >= 2 && self.fixed_rate {
                     self.enc.readback = format!("，不接受运行中改码率；编码器卡住过 {} 次，不再为改码率重建", self.stalls);
                 }
+                // 喂显卡纹理时卡住两次：换回读回流水线（这台机器以后的会话照样先试显卡直送）
+                if self.enc.d3d && self.stalls >= 2 {
+                    self.to_readback(&format!("喂显卡纹理时硬件编码器卡住 {} 次（{}）", self.stalls, self.enc.name), false);
+                }
             }
             Err(e) => {
                 self.errs += 1;
                 if self.errs <= 3 || self.errs % 100 == 0 {
                     log::warn!("编码失败（连续第 {} 次）：{e:#}", self.errs);
+                }
+                // 喂显卡纹理连着报错：这条路在这台机器上不行，退回读回流水线
+                if self.errs >= 3 && self.enc.d3d {
+                    self.to_readback(&format!("喂显卡纹理编码连续报错（{}）：{e:#}", self.enc.name), true);
+                    return self.pending.pop_front();
                 }
                 // 连着坏 3 帧：编码器多半已经坏了，重建一个（1 秒内最多一次）
                 if self.errs >= 3 && !self.enc.closed {
@@ -2715,7 +2997,7 @@ impl Pipeline for WinPipeline {
         if !self.legacy() && self.last_sent.elapsed() > Duration::from_millis(100) {
             if let Some(f) = self.last.clone() {
                 self.force_key = false;
-                match self.enc.encode(&f, true) {
+                match self.enc.encode_pic(&f, true) {
                     Ok(v) => self.pending.extend(v),
                     Err(e) if e.to_string() == STALL => {
                         self.stalls += 1;
@@ -2746,13 +3028,28 @@ impl Pipeline for WinPipeline {
                 (c.timing, c.timed_frames) = ([0; 3], 0);
                 let (wait, read) = *c.hub.read_ms.lock().unwrap();
                 format!(
-                    "{}{}｜采集：等桌面{wait:.1} 读回{read:.1}｜本会话：限速{:.1} 等画面{:.1} 转换{:.1} 编码{enc:.1} 毫秒{}",
+                    "{}{}｜读回流水线｜采集：等桌面{wait:.1} 读回{read:.1}｜本会话：限速{:.1} 等画面{:.1} 转换{:.1} 编码{enc:.1} 毫秒{}{}",
                     self.enc.name, self.enc.readback,
                     t[0], t[1], t[2],
                     {
                         let h = c.hub.hdr.lock().unwrap();
                         if h.is_empty() { String::new() } else { format!(" · {h}") }
-                    }
+                    },
+                    if self.gpu_note.is_empty() { String::new() } else { format!(" · 没走显卡直送：{}", self.gpu_note) }
+                )
+            }
+            #[cfg(not(feature = "win7"))]
+            Source::Gpu(s) => {
+                let n = s.timed_frames.max(1) as f64 * 1000.0;
+                let t = s.timing.map(|v| v as f64 / n);
+                (s.timing, s.timed_frames) = ([0; 3], 0);
+                let (wait, read) = *s.hub.read_ms.lock().unwrap();
+                let hdr = s.hub.hdr.lock().unwrap().clone();
+                format!(
+                    "{}{}｜显卡直送（{}）｜采集：等桌面{wait:.1} 显卡拷贝{read:.1}｜本会话：限速{:.1} 等画面{:.1} {}{:.1} 编码{enc:.1} 毫秒{}",
+                    self.enc.name, self.enc.readback, s.adapter,
+                    t[0], t[1], s.how, t[2],
+                    if hdr.is_empty() { String::new() } else { format!(" · {hdr}") }
                 )
             }
             #[cfg(not(feature = "win7"))]
@@ -2952,7 +3249,7 @@ impl Pipeline for SoftWinPipeline {
         let hdr = match &self.cap {
             Source::Dda(c) => c.hub.hdr.lock().unwrap().clone(),
             #[cfg(not(feature = "win7"))]
-            Source::Wgc(_) => String::new(),
+            Source::Wgc(_) | Source::Gpu(_) => String::new(),
         };
         format!("内置软件编码 OpenH264 · 编码{enc:.1} 毫秒{}", if hdr.is_empty() { String::new() } else { format!(" · {hdr}") })
     }
