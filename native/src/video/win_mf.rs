@@ -392,6 +392,9 @@ struct DdaCapture {
     /// 各环节累计耗时（微秒）：限速等待、等桌面出新画面、从显卡读回、颜色转换；以及帧数
     timing: [u64; 4],
     timed_frames: u32,
+    /// 细分“等桌面”（和 timing 一起清零）：卡在 AcquireNextFrame 调用里的微秒数（设备锁被别的线程占着时这里会大）、
+    /// 拿到的帧里系统累计了几次桌面更新（大于 1 = 桌面出帧比我们取得快，瓶颈在我们；约等于 1 而等得久 = 桌面本身出帧慢）、轮询次数
+    acq: [u64; 3],
     /// 刚建立采集时遇到全黑的首帧，已经重试了几次；以及下次重试的时间
     black_tries: u32,
     retry_at: Option<Instant>,
@@ -687,6 +690,7 @@ impl DdaCapture {
             desktop_checked: Instant::now(),
             timing: [0; 4],
             timed_frames: 0,
+            acq: [0; 3],
             black_tries: 0,
             retry_at: None,
             hdr,
@@ -848,7 +852,16 @@ impl DdaCapture {
         let poll = (want.gpu || want.hdr) && self.gpu_ok && !wait.is_zero();
         let deadline = Instant::now() + wait;
         let got = loop {
+            let ta = Instant::now();
             let r = unsafe { dupl.AcquireNextFrame(if poll { 0 } else { wait.as_millis() as u32 }, &mut info, &mut res) };
+            // 不轮询时调用本身就在等桌面，不算“卡在调用里”
+            if poll {
+                self.acq[0] += ta.elapsed().as_micros() as u64;
+            }
+            self.acq[2] += 1;
+            if r.is_ok() {
+                self.acq[1] += info.AccumulatedFrames as u64;
+            }
             match &r {
                 Err(e) if poll && e.code() == DXGI_ERROR_WAIT_TIMEOUT && Instant::now() < deadline => {
                     std::thread::sleep(Duration::from_millis(2));
@@ -1487,6 +1500,8 @@ struct Hub {
     hdr: Mutex<String>,
     /// 采集线程每帧的平均耗时（毫秒）：等桌面出新画面、从显卡读回
     read_ms: Mutex<(f64, f64)>,
+    /// 细分“等桌面”的说明（见 DdaCapture::acq），给监测卡片看
+    cap_note: Mutex<String>,
     /// 在用的读回流水线、显卡直编各有几个（决定采集线程要不要读回内存、要不要在显卡上留拷贝）
     cpu_subs: AtomicU32,
     gpu_subs: AtomicU32,
@@ -1516,6 +1531,7 @@ fn hub_open(fps: u32, device: String) -> Result<Arc<Hub>> {
         fps: AtomicU32::new(fps),
         hdr: Mutex::new(String::new()),
         read_ms: Mutex::new((0.0, 0.0)),
+        cap_note: Mutex::new(String::new()),
         cpu_subs: AtomicU32::new(0),
         gpu_subs: AtomicU32::new(0),
         hdr_subs: AtomicU32::new(0),
@@ -1625,7 +1641,10 @@ fn hub_open(fps: u32, device: String) -> Result<Arc<Hub>> {
                 if cap.timed_frames >= 60 {
                     let n = cap.timed_frames as f64 * 1000.0;
                     *h.read_ms.lock().unwrap() = (cap.timing[1] as f64 / n, (cap.timing[2] + cap.timing[3]) as f64 / n);
-                    (cap.timing, cap.timed_frames) = ([0; 4], 0);
+                    let f = cap.timed_frames as f64;
+                    *h.cap_note.lock().unwrap() =
+                        format!("（卡在取帧调用{:.1} 每帧含桌面更新{:.2} 次 轮询{:.0} 次）", cap.acq[0] as f64 / n, cap.acq[1] as f64 / f, cap.acq[2] as f64 / f);
+                    (cap.timing, cap.timed_frames, cap.acq) = ([0; 4], 0, [0; 3]);
                 }
                 let size = cap.size;
                 // 建起来了却 2 秒都不出画面（没接显示器的机器停在登录界面等）：换兜底的截屏方式
@@ -1805,6 +1824,26 @@ struct MfEncoder {
     saved_need: u32,
     /// 显卡直送：编码器拿到了采集的 D3D 设备，输入是显卡上的 NV12 纹理（见 win_mfgpu.rs）
     d3d: bool,
+    /// 累计等“要输入”通知的微秒数（编码器还在忙上一帧）：大了说明编码器本身跟不上帧率
+    wait_us: u64,
+    /// 设给编码器的质量 / 速度档（CODECAPI_AVEncCommonQualityVsSpeed，0 最快 100 最好；None = 没设，用编码器默认）
+    qvs: Option<u32>,
+}
+
+/// 已经发现“默认档跟不上帧率”的硬件编码器（按名字）：之后建它都用最快档
+static FAST_ENC: Mutex<std::collections::BTreeSet<String>> = Mutex::new(std::collections::BTreeSet::new());
+
+/// 硬件编码器的质量 / 速度档：环境变量 SUPERDESK_MF_QVS 优先；跑起来发现跟不上的编码器用 0（最快）；
+/// 画面大、帧率高（每秒超过 1080p60 的像素量）时用 33（偏速度：核显上 2K 60 帧默认档会把显卡占满，
+/// 编码器和系统合成桌面一起变慢）；其余不设，用编码器默认
+fn pick_qvs(name: &str, width: u32, height: u32, fps: u32) -> Option<u32> {
+    if let Some(v) = std::env::var("SUPERDESK_MF_QVS").ok().and_then(|v| v.trim().parse::<u32>().ok()) {
+        return Some(v.min(100));
+    }
+    if FAST_ENC.lock().unwrap().contains(name) {
+        return Some(0);
+    }
+    (width as u64 * height as u64 * fps as u64 > 1920 * 1080 * 60).then_some(33)
 }
 
 /// 硬件编码器所在显卡的 LUID（读不到 = None，不做比对）
@@ -2191,7 +2230,10 @@ impl MfEncoder {
                 };
                 match unsafe { act.ActivateObject::<IMFTransform>() }
                     .map_err(anyhow::Error::from)
-                    .and_then(|mft| Self::configure(mft, width, height, fps, kbps, hardware, format, av1, dev.map(|d| d.0)))
+                    .and_then(|mft| {
+                        let qvs = if hardware { pick_qvs(&name, width, height, fps) } else { None };
+                        Self::configure(mft, width, height, fps, kbps, hardware, format, av1, dev.map(|d| d.0), qvs)
+                    })
                 {
                     Ok(mut enc) => {
                         log::info!("Media Foundation 编码器：{name}（{}{}）{}", if hardware { "硬件" } else { "软件" }, if enc.d3d { "，显卡直送" } else { "" }, enc.readback);
@@ -2210,7 +2252,18 @@ impl MfEncoder {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn configure(mft: IMFTransform, width: u32, height: u32, fps: u32, kbps: u32, hardware: bool, format: Codec, av1: bool, mgr: Option<&IMFDXGIDeviceManager>) -> Result<Self> {
+    fn configure(
+        mft: IMFTransform,
+        width: u32,
+        height: u32,
+        fps: u32,
+        kbps: u32,
+        hardware: bool,
+        format: Codec,
+        av1: bool,
+        mgr: Option<&IMFDXGIDeviceManager>,
+        qvs: Option<u32>,
+    ) -> Result<Self> {
         unsafe {
             if hardware {
                 // 异步硬件编码器默认是锁定的，必须先解锁才能用
@@ -2230,6 +2283,9 @@ impl MfEncoder {
                 set_codec(c, &CODECAPI_AVEncCommonMeanBitRate, kbps.saturating_mul(1000));
                 set_codec(c, &CODECAPI_AVEncMPVGOPSize, fps * 10);
                 set_codec(c, &CODECAPI_AVEncMPVDefaultBPictureCount, 0);
+                if let Some(q) = qvs {
+                    set_codec(c, &CODECAPI_AVEncCommonQualityVsSpeed, q);
+                }
             }
             let size = ((width as u64) << 32) | height as u64;
             let rate = ((fps as u64) << 32) | 1;
@@ -2295,7 +2351,14 @@ impl MfEncoder {
                 need_input: 0,
                 saved_need: 0,
                 d3d: mgr.is_some(),
+                wait_us: 0,
+                qvs: None,
             };
+            // 档位读回来记下（编码器不认这一项就当没设）
+            if let (Some(q), Some(c)) = (qvs, &enc.codec) {
+                enc.qvs = get_codec(c, &CODECAPI_AVEncCommonQualityVsSpeed).or(Some(q));
+                enc.readback += &format!("，速度档 {}", enc.qvs.unwrap_or(q));
+            }
             enc.refresh_seq_header();
             Ok(enc)
         }
@@ -2443,11 +2506,13 @@ impl MfEncoder {
                 // 异步硬件编码器：等它要输入再喂，期间把已经编好的帧取走。
                 // 不能无限等：驱动偶尔会不再发“要输入”的事件，以前出帧线程就永远卡在这里，画面停住、连接还在。
                 // 最多等 1 秒，等不到就报错，由流水线重建编码器
-                let deadline = Instant::now() + Duration::from_secs(1);
+                let tw = Instant::now();
+                let deadline = tw + Duration::from_secs(1);
                 loop {
                     // 手上有之前攒下的“要输入”通知就直接喂，不再等新的
                     if self.need_input > 0 {
                         self.need_input -= 1;
+                        self.wait_us += tw.elapsed().as_micros() as u64;
                         break;
                     }
                     let e = match ev.GetEvent(MF_EVENT_FLAG_NO_WAIT) {
@@ -2630,6 +2695,9 @@ pub struct WinPipeline {
     readback_at: Option<Instant>,
     /// 输出格式（重建采集和编码器时用）
     format: Codec,
+    /// 判断“编码器跟不上”的统计窗口：起点、当时编码器的已喂帧数和累计等输入时间；监测卡片上次取数时的同样两项
+    bound: (Instant, i64, u64),
+    det_seen: (i64, u64),
 }
 
 /// H.265 硬件编码器在一个会话里卡住 3 次以上：这台机器上后面的会话都改用 H.264（兜底；一个会话中途换不了编码格式）
@@ -2668,12 +2736,15 @@ impl WinPipeline {
         // 先释放旧编码器，再建新的：显卡驱动能同时开的编码会话有限
         self.enc.close();
         let (w, h, format) = (self.enc.width, self.enc.height, self.enc.format);
+        let tr = Instant::now();
         let r = match &self.cap {
             // 显卡直送：新编码器也要拿到采集的设备
             #[cfg(not(feature = "win7"))]
             Source::Gpu(s) => MfEncoder::new_dev(w, h, self.fps, self.want_kbps, format, format == Codec::Av1, Some((&s.mgr, s.luid, s.vendor))),
             _ => MfEncoder::new(w, h, self.fps, self.want_kbps, format),
         };
+        // 重建这段时间出帧线程停着（算进控制端看到的编码耗时），记下花了多久
+        log::info!("重建编码器用了 {} 毫秒（{}k）", tr.elapsed().as_millis(), self.want_kbps);
         match r {
             Ok(e) => {
                 self.enc = e;
@@ -2806,6 +2877,52 @@ impl WinPipeline {
         self.cap.next(wait).map(Pic::Mem)
     }
 
+    /// 每 3 秒看一次编码器是不是瓶颈：喂一帧前平均要等它半个帧间隔以上才“要输入”、实际帧率又明显低于目标，
+    /// 就把这个编码器记成“要用最快档”，重建一次（同一台机器之后的会话直接用最快档）
+    fn check_bound(&mut self) {
+        let (t, i0, w0) = self.bound;
+        if self.enc.index < i0 || self.enc.wait_us < w0 {
+            // 编码器重建过，计数从头来
+            self.bound = (Instant::now(), self.enc.index, self.enc.wait_us);
+            return;
+        }
+        let el = t.elapsed();
+        if el < Duration::from_secs(3) {
+            return;
+        }
+        self.bound = (Instant::now(), self.enc.index, self.enc.wait_us);
+        let frames = (self.enc.index - i0) as f64;
+        if !self.enc.hardware || frames < 10.0 || self.enc.qvs == Some(0) || std::env::var_os("SUPERDESK_MF_QVS").is_some() {
+            return;
+        }
+        let wait_ms = (self.enc.wait_us - w0) as f64 / frames / 1000.0;
+        let interval_ms = 1000.0 / self.fps.max(1) as f64;
+        let real_fps = frames / el.as_secs_f64();
+        if wait_ms > interval_ms * 0.5 && real_fps < self.fps as f64 * 0.85 {
+            log::info!(
+                "编码器跟不上帧率（{}，{}x{}，速度档 {}）：每帧要等它 {wait_ms:.1} 毫秒才收下一帧，实际 {real_fps:.1} 帧 / 目标 {} 帧。改用最快档重建",
+                self.enc.name,
+                self.enc.width,
+                self.enc.height,
+                self.enc.qvs.map_or("默认".to_string(), |q| q.to_string()),
+                self.fps
+            );
+            FAST_ENC.lock().unwrap().insert(self.enc.name.clone());
+            self.need_rebuild = true;
+        }
+    }
+
+    /// 监测卡片：上次取数以来每帧平均等编码器要输入多久（毫秒）
+    fn enc_wait_ms(&mut self) -> f64 {
+        let (i0, w0) = self.det_seen;
+        let (i, w) = (self.enc.index, self.enc.wait_us);
+        self.det_seen = (i, w);
+        if i <= i0 || w < w0 {
+            return 0.0;
+        }
+        (w - w0) as f64 / (i - i0) as f64 / 1000.0
+    }
+
     /// 当前编码器是不是已经喂过帧了（全新的编码器第一帧本来就是关键帧，不用为了要关键帧再重建）
     fn index_nonzero(&self) -> bool {
         self.enc.index > 0
@@ -2871,6 +2988,8 @@ impl WinPipeline {
             gpu_note,
             readback_at: None,
             format,
+            bound: (Instant::now(), 0, 0),
+            det_seen: (0, 0),
         })
     }
 }
@@ -2934,6 +3053,7 @@ impl Pipeline for WinPipeline {
         let encoded = self.enc.encode_pic(&frame, key);
         self.enc_us += te.elapsed().as_micros() as u64;
         self.enc_frames += 1;
+        self.check_bound();
         if encoded.is_ok() {
             self.errs = 0;
         }
@@ -3033,6 +3153,8 @@ impl Pipeline for WinPipeline {
     fn detail(&mut self) -> String {
         let enc = if self.enc_frames > 0 { self.enc_us as f64 / self.enc_frames as f64 / 1000.0 } else { 0.0 };
         (self.enc_us, self.enc_frames) = (0, 0);
+        let ew = self.enc_wait_ms();
+        let enc_wait = if self.enc.events.is_some() { format!("（其中等编码器要输入{ew:.1}）") } else { String::new() };
         match &mut self.cap {
             Source::Dda(c) => {
                 let n = c.timed_frames.max(1) as f64 * 1000.0;
@@ -3040,8 +3162,8 @@ impl Pipeline for WinPipeline {
                 (c.timing, c.timed_frames) = ([0; 3], 0);
                 let (wait, read) = *c.hub.read_ms.lock().unwrap();
                 format!(
-                    "{}{}｜读回流水线｜采集：等桌面{wait:.1} 读回{read:.1}｜本会话：限速{:.1} 等画面{:.1} 转换{:.1} 编码{enc:.1} 毫秒{}{}",
-                    self.enc.name, self.enc.readback,
+                    "{}{}｜读回流水线｜采集：等桌面{wait:.1}{} 读回{read:.1}｜本会话：限速{:.1} 等画面{:.1} 转换{:.1} 编码{enc:.1}{enc_wait} 毫秒{}{}",
+                    self.enc.name, self.enc.readback, c.hub.cap_note.lock().unwrap(),
                     t[0], t[1], t[2],
                     {
                         let h = c.hub.hdr.lock().unwrap();
@@ -3058,8 +3180,8 @@ impl Pipeline for WinPipeline {
                 let (wait, read) = *s.hub.read_ms.lock().unwrap();
                 let hdr = s.hub.hdr.lock().unwrap().clone();
                 format!(
-                    "{}{}｜显卡直送（{}）｜采集：等桌面{wait:.1} 显卡拷贝{read:.1}｜本会话：限速{:.1} 等画面{:.1} {}{:.1} 编码{enc:.1} 毫秒{}",
-                    self.enc.name, self.enc.readback, s.adapter,
+                    "{}{}｜显卡直送（{}）｜采集：等桌面{wait:.1}{} 显卡拷贝{read:.1}｜本会话：限速{:.1} 等画面{:.1} {}{:.1} 编码{enc:.1}{enc_wait} 毫秒{}",
+                    self.enc.name, self.enc.readback, s.adapter, s.hub.cap_note.lock().unwrap(),
                     t[0], t[1], s.how, t[2],
                     if hdr.is_empty() { String::new() } else { format!(" · {hdr}") }
                 )
