@@ -20,7 +20,9 @@ const wall = computed(() => wallOf(props.d));
 const blocked = computed(() => (props.d.online && (props.d.guestOk === false || props.d.gp === false) ? '对方的客户端版本太旧，请让对方先升级' : ''));
 const stateText = computed(() => (props.d.self ? '本机' : props.d.online ? '在线' : '离线'));
 const owner = computed(() => (props.d.mine ? '' : props.d.admin ? '管理员可见' : props.d.tag || '别人的设备'));
-const net = computed(() => [props.d.lan, props.d.via ? '经 ' + props.d.via + ' 桥接' : ''].filter(Boolean).join(' · '));
+// 组网：开着时显示虚拟 IP 和它开放的网段（协议 9.6）。只是显示：开放 / 关闭只能在那台设备自己的客户端或本机管理页里改
+const mesh = computed(() => (props.d.netOn && props.d.vip ? '组网 ' + props.d.vip + ((props.d.subnets || []).length ? ' · 开放 ' + props.d.subnets.join('、') : '') : ''));
+const net = computed(() => [props.d.lan, props.d.via ? '经 ' + props.d.via + ' 桥接' : '', mesh.value].filter(Boolean).join(' · '));
 const when = computed(() => {
   void props.tick;                       // 每分钟由上层拨一下，“几分钟前”跟着走
   const d = props.d, out = [];

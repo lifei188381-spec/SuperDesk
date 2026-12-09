@@ -1297,6 +1297,8 @@ const deviceList = (u) => {
       lan: (h && (h.info.lans || [])[0]) || '', parent,
       // 组网的虚拟 IP（分配过才有）；netOn：在线且开着组网
       vip: (d && d.vip) || '', netOn: !!h && !!h.info.net,
+      // 它开放给组网的内网网段（子网路由，协议 9.6）：开着组网时才有
+      subnets: (h && h.info.net && h.info.subnets) || [],
       // 公网出口只给设备的主人看
       pub: (mine && h && h.info.pub) || '', seen: (d && d.last) || 0,
       // 设备身份指纹（设备公钥的摘要，和对方客户端里显示的一致）。老版本设备没有
@@ -1363,13 +1365,34 @@ function netLinked(a, b) {
   return (!oa.length && !ob.length) || oa.some((o) => ob.includes(o));
 }
 const netCapable = (h) => !!h && h.info.caps.includes('net1');
+// 开放网段（子网路由，协议 9.6）：只认私有网段（10/8、172.16/12、192.168/16、100.64/10）里、前缀 8～32、
+// 主机位为 0、不和组网自己的网段重叠的 IPv4 网段，最多 8 个。不合格的丢掉，不整条拒绝
+const PRIVATE_NETS = [['10.0.0.0', 8], ['172.16.0.0', 12], ['192.168.0.0', 16], ['100.64.0.0', 10]].map(([a, b]) => ({ base: ipNum(a), bits: b }));
+// maskOf 在下面远程开机那一节定义（调用时才用到）
+const netsOverlap = (a, b) => { const m = maskOf(Math.min(a.bits, b.bits)); return ((a.base & m) >>> 0) === ((b.base & m) >>> 0); };
+function normSubnets(list) {
+  const out = [];
+  for (const x of Array.isArray(list) ? list.slice(0, 32) : []) {
+    const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})\/(\d{1,2})$/.exec(typeof x === 'string' ? x : '');
+    if (!m || m.slice(1, 5).some((v) => +v > 255) || +m[5] < 8 || +m[5] > 32) continue;
+    const n = { base: ipNum(m.slice(1, 5).join('.')), bits: +m[5] };
+    if (((n.base & maskOf(n.bits)) >>> 0) !== n.base) continue;
+    if (!PRIVATE_NETS.some((p) => n.bits >= p.bits && netsOverlap(n, p))) continue;
+    if (netsOverlap(n, netCidr)) continue;
+    const s = `${ipStr(n.base)}/${n.bits}`;
+    if (!out.includes(s)) out.push(s);
+    if (out.length >= 8) break;
+  }
+  return out;
+}
 // 一台设备看到的对端名单：分配过虚拟 IP 的、能互通的设备。on = 在线且开着组网
 function netPeers(id) {
   const out = [];
   for (const [pid, d] of Object.entries(data.devices)) {
     if (!d.vip || !vipInNet(d.vip) || !netLinked(id, pid)) continue;
     const h = hosts.get(pid);
-    out.push({ id: pid, ip: d.vip, name: (h && h.info.name) || d.name || '', on: netCapable(h) && !!h.info.net, pub: d.idKey || '' });
+    const on = netCapable(h) && !!h.info.net;
+    out.push({ id: pid, ip: d.vip, name: (h && h.info.name) || d.name || '', on, pub: d.idKey || '', subnets: (on && h.info.subnets) || [] });
   }
   return out.sort((x, y) => (x.id < y.id ? -1 : 1));
 }
@@ -1904,6 +1927,8 @@ wssSignal.on('connection', (ws, req) => {
             c444: m.c444 && typeof m.c444 === 'object' ? { h264: m.c444.h264 === true, h265: m.c444.h265 === true, why: String(m.c444.why || '').slice(0, 200) } : null,
             // 组网开关（报了 net1 能力的设备才看这一项）
             net: m.net === true,
+            // 开放给组网的内网网段（子网路由，协议 9.6）。运行中变了随 net-on 再报
+            subnets: m.net === true ? normSubnets(m.subnets) : [],
           },
         });
         ws.peerIp = ip;
@@ -2023,9 +2048,13 @@ wssSignal.on('connection', (ws, req) => {
       if (p && p.device === deviceId) { pendingRelays.delete(String(m.rid)); clearTimeout(p.timer); p.client.resume(); p.client.close(4003, 'norelay'); }
     } else if (m.type === 'net-on' && role === 'host') {
       const h = hosts.get(deviceId);
-      if (!h || h.ws !== ws || !netCapable(h) || h.info.net === (m.on === true)) return;
-      h.info.net = m.on === true;
-      tele.srv('net.switch', { dev: deviceId, on: h.info.net }, 'info', { rate: 'net.switch:' + deviceId, max: 20 });
+      if (!h || h.ws !== ws || !netCapable(h)) return;
+      // subnets：开放的网段（协议 9.6）。关着组网时一律当没有；老设备不带这个字段，等于没开放
+      const on = m.on === true, subnets = on ? normSubnets(m.subnets) : [];
+      if (h.info.net === on && JSON.stringify(h.info.subnets || []) === JSON.stringify(subnets)) return;
+      h.info.net = on;
+      h.info.subnets = subnets;
+      tele.srv('net.switch', { dev: deviceId, on, subnets: subnets.join(',') }, 'info', { rate: 'net.switch:' + deviceId, max: 20 });
       broadcastDevices();
     } else if (m.type === 'net' && role === 'host') {
       // 组网信令：只在能互通、都在线、都开着组网的两台设备之间原样转交；内容（SDP、签名）服务器不看

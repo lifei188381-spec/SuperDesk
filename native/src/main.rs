@@ -32,6 +32,7 @@ mod input;
 mod input;
 mod keymap;
 mod mesh;
+mod mesh_nat;
 #[cfg(windows)]
 mod mesh_win;
 #[cfg(target_os = "linux")]
@@ -598,6 +599,9 @@ fn linux_card() {
             (_, Some(url)) => println!("管理页（只有本机能开）：{url}"),
         }
         println!("组网：{}", if !mesh::supported() { "不可用（要 root，且系统有 /dev/net/tun）" } else if cfg.net { "已开启" } else { "未开启（--install --net on 开启）" });
+        if cfg.net && mesh::supported() {
+            println!("开放网段：{}", if cfg.net_subnets.is_empty() { "无（--install --net-subnets 192.168.3.0/24 开放本机所在的网段）".to_string() } else { cfg.net_subnets.clone() });
+        }
     }
     println!("\n命令：\n  superdesk --install [--server … --key …]   保存设置，装成 systemd 服务并（重新）启动\n  superdesk --uninstall                      停止并移除服务\n  superdesk --agent                          在前台运行被控端（不用 systemd 时）\n  superdesk --netdiag                        检测到服务器和中继的网络");
 }

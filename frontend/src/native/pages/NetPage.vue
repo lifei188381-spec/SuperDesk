@@ -1,7 +1,7 @@
 <script setup>
 // 组网：开关、本机的虚拟 IP、能互通的设备和每条链路的状态（直连 / 中继）。数据来自被控端写的快照（native/src/mesh.rs）
 import { ref, computed, onUnmounted } from 'vue';
-import { NCard, NSwitch, NButton, NTag } from 'naive-ui';
+import { NCard, NSwitch, NButton, NTag, NInput } from 'naive-ui';
 import { invoke } from '../store';
 import { toast } from '@/common/theme';
 
@@ -22,6 +22,41 @@ async function toggle(on) {
   } catch (e) { msg.value = String(e); }
   busy.value = false;
   load();
+}
+// 开放网段（子网路由，协议 9.6）：本机把所在的内网开放给组网里的其他设备
+const offerText = ref(null), offerBusy = ref(false), offerMsg = ref('');
+const offerVal = computed({
+  get: () => (offerText.value !== null ? offerText.value : (m.value && m.value.offerCfg) || ''),
+  set: (v) => { offerText.value = v; },
+});
+const offerDirty = computed(() => offerText.value !== null && offerText.value !== ((m.value && m.value.offerCfg) || ''));
+async function saveOffer() {
+  offerBusy.value = true; offerMsg.value = '';
+  try {
+    const v = await invoke('set_net_subnets', { subnets: offerVal.value });
+    if (m.value) m.value.offerCfg = v;
+    offerText.value = null;
+    toast(v ? '已保存，几秒后生效' : '已不再开放');
+  } catch (e) { offerMsg.value = String(e); }
+  offerBusy.value = false;
+  load();
+}
+const offerState = computed(() => {
+  const x = m.value || {};
+  if (x.offerErr) return { t: '设置不对，没有开放：' + x.offerErr, bad: true };
+  if (x.fwdErr) return { t: '开放失败：' + x.fwdErr, bad: true };
+  if ((x.subnets || []).length) return { t: '已开放 ' + x.subnets.join('、') + (x.fwd === 'kernel' ? '（系统转发）' : '（程序内转发，不改系统设置）') };
+  return null;
+});
+// 别的设备开放的网段：每条能单独关掉
+const routes = computed(() => (m.value && m.value.routes) || []);
+const ROUTE_STATE = { on: ['使用中', 'success'], standby: ['备用', 'default'], off: ['已关闭', 'default'], conflict: ['和本机网络重叠，没用', 'warning'] };
+const routeBusy = ref('');
+async function setRoute(r, on) {
+  routeBusy.value = r.net + r.via;
+  try { await invoke('set_net_route', { net: r.net, on }); r.state = on ? 'on' : 'off'; } catch (e) { toast(String(e)); }
+  routeBusy.value = '';
+  setTimeout(load, 2500);
 }
 async function copy(ip) {
   try { await navigator.clipboard.writeText(ip); toast('已复制 ' + ip); } catch { toast('复制失败'); }
@@ -65,6 +100,29 @@ function stateOf(p) {
         <n-tag size="small" :type="stateOf(p).k" :bordered="false">{{ stateOf(p).t }}</n-tag>
       </div>
       <div class="muted" style="margin-top:10px">同一个账号下、都开了组网的电脑自动互通。别的电脑能 ping 通本机；其余端口照本机的 Windows 防火墙规则（新网卡算“公用网络”）。</div>
+    </n-card>
+
+    <n-card v-if="m && m.supported && m.want" title="开放本机所在的网段">
+      <div class="muted">填上本机所在内网的网段（例如 192.168.3.0/24），组网里的其他设备就能直接访问这个网段里的电脑、打印机、NAS，流量经本机转进去，对方看到的来源是本机的内网地址。只能填私有网段；默认不开放，随时可以清空关掉。</div>
+      <div class="sw" style="margin-top:10px">
+        <n-input v-model:value="offerVal" placeholder="例如 192.168.3.0/24，多个用逗号隔开" clearable />
+        <n-button type="primary" :loading="offerBusy" :disabled="!offerDirty" @click="saveOffer">保存</n-button>
+      </div>
+      <p v-if="offerState" :class="offerState.bad ? 'err' : 'muted'">{{ offerState.t }}</p>
+      <p v-if="offerMsg" class="err">{{ offerMsg }}</p>
+    </n-card>
+
+    <n-card v-if="m && m.supported && m.want && routes.length" title="别的设备开放的网段">
+      <div v-for="r in routes" :key="r.net + r.via" class="peer">
+        <div class="grow" style="min-width:0">
+          <b><code class="ip">{{ r.net }}</code></b>
+          <small>经 {{ r.viaName || r.via }}（{{ r.viaIp }}）</small>
+          <small v-if="r.why" class="why">{{ r.why }}</small>
+        </div>
+        <n-tag size="small" :type="(ROUTE_STATE[r.state] || [])[1] || 'default'" :bordered="false">{{ (ROUTE_STATE[r.state] || [r.state])[0] }}</n-tag>
+        <n-switch :value="r.state !== 'off'" :loading="routeBusy === r.net + r.via" @update:value="(v) => setRoute(r, v)" />
+      </div>
+      <div class="muted" style="margin-top:10px">打开的网段，本机访问时自动经那台设备转进去；关掉后发往这个网段的包不再进组网。同一网段有几台设备开放时只用一台，它下线了自动换另一台。和本机所在网络重叠的网段不会用，免得本机自己的网络被接管。</div>
     </n-card>
   </section>
 </template>

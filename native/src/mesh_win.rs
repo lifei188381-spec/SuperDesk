@@ -6,7 +6,10 @@
 //! - 网卡由本进程创建（要管理员 / SYSTEM），进程退出或 `WinTun` 被丢弃时网卡连同它的地址、路由一起消失。
 //! - 地址、MTU 用 netsh 配；配地址时系统自动加上网段的直连路由。不加默认路由、不动 DNS。
 //! - 另加一条防火墙规则：放行来自组网网段的 ping（新网卡会被系统归到“公用网络”，默认不回 ping）。关网卡时删掉。
-use crate::mesh::{Tun, TunHandle, MTU};
+//! - 别人开放的网段（协议 9.6）：netsh 加 `store=active` 的路由指到这块网卡（不写进注册表，网卡没了路由跟着没）。
+//! - 本机开放网段：不打开系统的 IP 路由、不配 NAT（那些都是全局设置），由程序里的用户态 NAT 转（mesh_nat.rs），
+//!   所以这里不实现 `set_forward`。
+use crate::mesh::{Net, Tun, TunHandle, MTU};
 use anyhow::{anyhow, bail, Context, Result};
 use std::ffi::c_void;
 use std::net::Ipv4Addr;
@@ -121,9 +124,32 @@ pub struct WinTun {
     inner: RwLock<Option<Inner>>,
     stop: isize,
     reader: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
+    routes: std::sync::Mutex<Vec<Net>>,
 }
 
 impl Tun for WinTun {
+    fn set_routes(&self, nets: &[Net]) -> Result<()> {
+        let mut cur = self.routes.lock().unwrap();
+        let iface = format!("interface={ADAPTER}");
+        for n in cur.iter().filter(|n| !nets.contains(n)) {
+            let _ = netsh(&["interface", "ipv4", "delete", "route", &format!("prefix={n}"), &iface, "store=active"]);
+        }
+        let mut now = Vec::new();
+        let mut err = None;
+        for n in nets {
+            if cur.contains(n) {
+                now.push(*n);
+                continue;
+            }
+            match netsh(&["interface", "ipv4", "add", "route", &format!("prefix={n}"), &iface, "nexthop=0.0.0.0", "store=active"]) {
+                Ok(()) => now.push(*n),
+                Err(e) => err = Some(e),
+            }
+        }
+        *cur = now;
+        err.map_or(Ok(()), Err)
+    }
+
     fn send(&self, pkt: &[u8]) {
         let g = self.inner.read().unwrap();
         let Some(i) = g.as_ref() else { return };
@@ -237,6 +263,6 @@ pub fn open(ip: Ipv4Addr, bits: u8) -> Result<TunHandle> {
             }
             fail(anyhow!("起读包线程失败：{e}"))
         })?;
-    let dev = WinTun { api, inner: RwLock::new(Some(Inner { adapter, session })), stop: stop.0 as isize, reader: std::sync::Mutex::new(Some(reader)) };
+    let dev = WinTun { api, inner: RwLock::new(Some(Inner { adapter, session })), stop: stop.0 as isize, reader: std::sync::Mutex::new(Some(reader)), routes: Default::default() };
     Ok(TunHandle { dev: std::sync::Arc::new(dev), rx })
 }

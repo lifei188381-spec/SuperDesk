@@ -2,7 +2,7 @@
 # SuperDesk Linux 服务器版一键安装（远程终端、文件传输、端口隧道、组网；没有画面）。
 #
 #   curl -fsSL http://服务器:8765/install.sh | sudo sh -s -- --server ws://服务器:8765 \
-#        [--name 名称] [--access-pass 固定密码 --access-mode fixed] [--net on]
+#        [--name 名称] [--access-pass 固定密码 --access-mode fixed] [--net on [--net-subnets 192.168.3.0/24]]
 #
 # 做的事：从 --server 那台服务器的 /releases/ 下载对应架构的程序，放到 /usr/local/bin/superdesk，
 # 然后 superdesk --install（保存设置、装成 systemd 服务并启动）。重复运行就是升级。
