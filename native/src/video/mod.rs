@@ -153,6 +153,12 @@ pub fn capture_test(secs: u64) {
     win_mf::capture_test(secs)
 }
 
+/// `--wgc-helper …`：作为以登录用户身份运行的 WGC 采集辅助进程（见 win_wgchelper.rs）
+#[cfg(all(windows, not(feature = "win7")))]
+pub fn wgc_helper(args: &[String]) {
+    win_mf::wgc_helper(args)
+}
+
 /// `--hdr-selftest`：在显卡上跑一遍 HDR 转换并核对数值（见 win_nv::hdr_selftest）
 #[cfg(all(windows, not(feature = "win7")))]
 pub fn hdr_selftest() -> Vec<String> {

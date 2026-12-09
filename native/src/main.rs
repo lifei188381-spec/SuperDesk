@@ -188,6 +188,13 @@ fn main() -> anyhow::Result<()> {
             return service::win::run_service();
         }
     }
+    // 内部参数：以登录用户身份运行的 WGC 采集辅助进程（SYSTEM 身份的工作进程建不了 WGC 时拉起，见 video/win_wgchelper.rs）。
+    // 标准输出是和工作进程之间的通道，这里不能先打印别的
+    #[cfg(all(windows, not(feature = "win7")))]
+    if let Some(i) = args.iter().position(|a| a == "--wgc-helper") {
+        video::wgc_helper(&args[i + 1..]);
+        return Ok(());
+    }
     #[cfg(not(windows))]
     {
         // 装成登录自启 / 移除。可以和 --server --key 一起用，先把配置存好

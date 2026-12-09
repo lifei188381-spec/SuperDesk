@@ -154,10 +154,43 @@ mod win_captest;
 #[cfg(not(feature = "win7"))]
 #[path = "win_wgcfast.rs"]
 mod win_wgcfast;
+/// SYSTEM 身份建不了 WGC 时，以登录用户身份运行的采集辅助进程，见 win_wgchelper.rs
+#[cfg(not(feature = "win7"))]
+#[path = "win_wgchelper.rs"]
+mod win_wgchelper;
 #[cfg(not(feature = "win7"))]
 pub fn capture_test(secs: u64) {
     win_captest::run(secs)
 }
+/// `--wgc-helper` 内部参数：作为采集辅助进程运行（由 SYSTEM 身份的工作进程以登录用户身份拉起）
+#[cfg(not(feature = "win7"))]
+pub fn wgc_helper(args: &[String]) {
+    win_wgchelper::helper_main(args)
+}
+
+/// 在用的 WGC 取帧来源
+#[cfg(not(feature = "win7"))]
+enum WgcSrc {
+    /// 本进程建的；第二项：是靠模拟登录用户身份建起来的（要真出帧才算数）
+    Local(win_wgcfast::WgcFast, bool),
+    /// 登录用户身份的辅助进程
+    Helper(win_wgchelper::Helper),
+}
+
+#[cfg(not(feature = "win7"))]
+impl WgcSrc {
+    fn note(&self) -> String {
+        match self {
+            WgcSrc::Local(w, false) => w.note.clone(),
+            WgcSrc::Local(w, true) => format!("模拟登录用户身份建的，{}", w.note),
+            WgcSrc::Helper(h) => h.note.clone(),
+        }
+    }
+}
+
+/// 模拟登录用户身份建起的 WGC 在本机不出帧：以后直接用辅助进程
+#[cfg(not(feature = "win7"))]
+static WGC_IMP_BAD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 use mfdyn::{MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFShutdown, MFStartup, MFTEnumEx};
 
@@ -446,7 +479,14 @@ struct DdaCapture {
     /// 桌面复制只交出一半的帧时（实测有的机器每两次桌面更新才给一帧）改用 WGC 取帧（见 win_wgcfast.rs）：
     /// 在用的 WGC、判定状态、上次 WGC 出帧的时刻、WGC 建不起来后下次再试的时刻
     #[cfg(not(feature = "win7"))]
-    wgc: Option<win_wgcfast::WgcFast>,
+    wgc: Option<WgcSrc>,
+    /// 这次 WGC 出过帧没有；WGC 连续失败几次了（决定多久后再试）
+    #[cfg(not(feature = "win7"))]
+    wgc_got: bool,
+    #[cfg(not(feature = "win7"))]
+    wgc_fails: u32,
+    #[cfg(not(feature = "win7"))]
+    wgc_since: Instant,
     #[cfg(not(feature = "win7"))]
     half: win_wgcfast::HalfDetect,
     #[cfg(not(feature = "win7"))]
@@ -741,6 +781,9 @@ impl DdaCapture {
             color_note,
             cur_stage: None,
             wgc: None,
+            wgc_got: false,
+            wgc_fails: 0,
+            wgc_since: Instant::now(),
             half: Default::default(),
             wgc_last: Instant::now(),
             wgc_retry: None,
@@ -966,7 +1009,8 @@ impl DdaCapture {
         self.emit(want, t0, t1, t2)
     }
 
-    /// 改用 WGC 取帧（显示器开着 HDR、在安全桌面上、刚失败过就不换）。成功就放掉桌面复制
+    /// 改用 WGC 取帧（显示器开着 HDR、在安全桌面上、刚失败过就不换）。成功就放掉桌面复制。
+    /// 先在本进程建；本进程是 SYSTEM 身份建不了时，模拟登录用户身份再建，还不行就拉起登录用户身份的辅助进程
     #[cfg(not(feature = "win7"))]
     fn try_wgc(&mut self, why: &str) {
         if self.wgc.is_some() || !self.fmt8 || self.want_hdr || self.wgc_retry.is_some_and(|t| Instant::now() < t) {
@@ -975,16 +1019,25 @@ impl DdaCapture {
         if self.desktop.as_deref().is_some_and(|d| !d.eq_ignore_ascii_case("Default")) {
             return;
         }
-        let monitor = match unsafe { self.output.GetDesc() } {
-            Ok(d) => d.Monitor,
+        let od = match unsafe { self.output.GetDesc() } {
+            Ok(d) => d,
             Err(_) => return,
         };
-        match win_wgcfast::WgcFast::new(&self.device, monitor, crate::cursor::need_baked()) {
+        let cursor = crate::cursor::need_baked();
+        let src = match win_wgcfast::WgcFast::new(&self.device, od.Monitor, cursor) {
+            Ok(w) => Ok(WgcSrc::Local(w, false)),
+            Err(e) if win_wgchelper::running_as_system() => {
+                log::info!("本进程是 SYSTEM 身份，建不了 Windows.Graphics.Capture（{e:#}），改用登录用户身份");
+                self.wgc_user(&od, cursor)
+            }
+            Err(e) => Err(e),
+        };
+        match src {
             Ok(w) => {
-                log::info!("桌面复制只交出一半的帧（{why}），改用 Windows.Graphics.Capture 取帧（{}）", w.note);
+                log::info!("桌面复制只交出一半的帧（{why}），改用 Windows.Graphics.Capture 取帧（{}）", w.note());
                 win_wgcfast::WGC_PREFER.store(true, Ordering::Relaxed);
                 self.wgc = Some(w);
-                self.wgc_last = Instant::now();
+                (self.wgc_last, self.wgc_since, self.wgc_got) = (Instant::now(), Instant::now(), false);
                 self.dupl = None;
                 // WGC 自己把指针画进画面（按 cursor::need_baked），桌面复制给的指针不再更新，不能再画
                 self.cursor.visible = false;
@@ -994,6 +1047,40 @@ impl DdaCapture {
                 self.wgc_retry = Some(Instant::now() + Duration::from_secs(600));
             }
         }
+    }
+
+    /// SYSTEM 身份时以登录用户身份建 WGC：先试模拟身份（本机试过不出帧就跳过），再试辅助进程
+    #[cfg(not(feature = "win7"))]
+    fn wgc_user(&self, od: &windows::Win32::Graphics::Dxgi::DXGI_OUTPUT_DESC, cursor: bool) -> Result<WgcSrc> {
+        if !WGC_IMP_BAD.load(Ordering::Relaxed) {
+            match win_wgchelper::with_user(|| win_wgcfast::WgcFast::new(&self.device, od.Monitor, cursor))? {
+                Ok(w) => return Ok(WgcSrc::Local(w, true)),
+                Err(e) => {
+                    log::info!("模拟登录用户身份也建不了 WGC（{e:#}），改用登录用户身份的辅助进程");
+                    WGC_IMP_BAD.store(true, Ordering::Relaxed);
+                }
+            }
+        }
+        let luid = unsafe {
+            let l = self.device.cast::<IDXGIDevice>()?.GetAdapter()?.GetDesc()?.AdapterLuid;
+            ((l.HighPart as u32 as u64) << 32) | l.LowPart as u64
+        };
+        let name = String::from_utf16_lossy(&od.DeviceName[..od.DeviceName.iter().position(|&c| c == 0).unwrap_or(32)]);
+        Ok(WgcSrc::Helper(win_wgchelper::Helper::spawn(luid, &name, cursor)?))
+    }
+
+    /// WGC 失败（辅助进程退出、拷贝出错、不出帧）：回桌面复制，过一阵再试（连着失败就隔得越久，最多 10 分钟）
+    #[cfg(not(feature = "win7"))]
+    fn wgc_failed(&mut self, what: &str) {
+        // 这次稳定跑过 5 分钟以上的，不算连续失败
+        if self.wgc_since.elapsed() > Duration::from_secs(300) {
+            self.wgc_fails = 0;
+        }
+        self.wgc_fails += 1;
+        let wait = (60 * self.wgc_fails as u64).min(600);
+        log::warn!("{what}，回到桌面复制，{wait} 秒后再试");
+        self.wgc_retry = Some(Instant::now() + Duration::from_secs(wait));
+        self.reopen();
     }
 
     /// 用 WGC 取一帧：画面拷进显卡上的 gclean（和桌面复制那条路一样），内存那份要用时再读回
@@ -1007,6 +1094,18 @@ impl DdaCapture {
                 return None;
             }
         }
+        // 刚建起来 3 秒还没出第一帧：模拟身份建的就当这条路在本机不行（以后直接用辅助进程，马上换），别的算一次失败
+        if !self.wgc_got && self.wgc_last.elapsed() > Duration::from_secs(3) {
+            if matches!(self.wgc, Some(WgcSrc::Local(_, true))) {
+                log::info!("模拟登录用户身份建的 WGC 3 秒没出帧，改用登录用户身份的辅助进程");
+                WGC_IMP_BAD.store(true, Ordering::Relaxed);
+                self.reopen();
+                self.try_wgc("模拟身份的 WGC 不出帧");
+            } else {
+                self.wgc_failed("Windows.Graphics.Capture 3 秒没出第一帧");
+            }
+            return None;
+        }
         // 30 秒没出帧（屏幕一直静止，或者显示器变了 WGC 不再出帧）：回桌面复制核对一下，桌面再动起来会重新判定
         if self.wgc_last.elapsed() > Duration::from_secs(30) {
             self.wgc_last = Instant::now();
@@ -1015,48 +1114,60 @@ impl DdaCapture {
         }
         let gen = crate::cursor::generation();
         if gen != self.cursor_gen {
-            if let Some(w) = &self.wgc {
-                w.set_cursor(crate::cursor::need_baked());
+            match &mut self.wgc {
+                Some(WgcSrc::Local(w, _)) => w.set_cursor(crate::cursor::need_baked()),
+                Some(WgcSrc::Helper(h)) => h.set_cursor(crate::cursor::need_baked()),
+                None => {}
             }
         }
         let regen = (gen != self.cursor_gen || want.regen) && !self.bgra.is_empty();
         let deadline = Instant::now() + if regen { Duration::ZERO } else { timeout };
+        // 新画面拷进 gclean，返回尺寸
         let got = loop {
             let ta = Instant::now();
-            let f = self.wgc.as_mut().and_then(|w| w.try_frame());
+            let r: Result<Option<(u32, u32)>> = match &mut self.wgc {
+                Some(WgcSrc::Local(w, _)) => match w.try_frame() {
+                    Some((frame, tex)) => {
+                        let mut d = D3D11_TEXTURE2D_DESC::default();
+                        unsafe { tex.GetDesc(&mut d) };
+                        let r = win_wgchelper::ensure_tex(&self.device, &mut self.gclean, d.Width, d.Height).map(|g| {
+                            unsafe { self.context.CopyResource(&g, &tex) };
+                            Some((d.Width, d.Height))
+                        });
+                        let _ = frame.Close();
+                        r
+                    }
+                    None => Ok(None),
+                },
+                Some(WgcSrc::Helper(h)) => h.copy_next(&self.device, &self.context, |w, ht| win_wgchelper::ensure_tex(&self.device, &mut self.gclean, w, ht)),
+                None => Ok(None),
+            };
             self.acq[0] += ta.elapsed().as_micros() as u64;
             self.acq[2] += 1;
-            if f.is_some() || Instant::now() >= deadline {
-                break f;
+            if !matches!(r, Ok(None)) || Instant::now() >= deadline {
+                break r;
             }
             std::thread::sleep(Duration::from_millis(1));
         };
         let t2 = Instant::now();
         match got {
-            Some((frame, tex)) => {
+            Ok(Some((w, h))) => {
                 self.acq[1] += 1;
                 self.wgc_last = Instant::now();
-                let mut desc = D3D11_TEXTURE2D_DESC::default();
-                unsafe { tex.GetDesc(&mut desc) };
-                let r = (|| -> Result<()> {
-                    if Self::tex_size(&self.gclean) != Some((desc.Width, desc.Height)) {
-                        self.gclean = Some(self.make_tex(desc.Width, desc.Height, desc.Format)?);
-                    }
-                    unsafe { self.context.CopyResource(self.gclean.as_ref().unwrap(), &tex) };
-                    Ok(())
-                })();
-                let _ = frame.Close();
-                if let Err(e) = r {
-                    log::warn!("WGC 画面拷到显卡纹理失败，回到桌面复制：{e:#}");
-                    self.wgc_retry = Some(Instant::now() + Duration::from_secs(600));
-                    self.reopen();
-                    return None;
+                if !self.wgc_got {
+                    self.wgc_got = true;
+                    log::info!("Windows.Graphics.Capture 出第一帧了（{w}x{h}）");
                 }
-                (self.gvalid, self.g16valid, self.fmt8, self.cpu_stale) = (true, false, desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM, true);
-                self.size = (desc.Width as usize, desc.Height as usize);
+                (self.gvalid, self.g16valid, self.fmt8, self.cpu_stale) = (true, false, true, true);
+                self.size = (w as usize, h as usize);
             }
-            None if !regen => return None,
-            None => {}
+            Err(e) => {
+                let what = if matches!(self.wgc, Some(WgcSrc::Helper(_))) { "WGC 辅助进程不能用了" } else { "WGC 画面拷到显卡纹理失败" };
+                self.wgc_failed(&format!("{what}：{e:#}"));
+                return None;
+            }
+            Ok(None) if !regen => return None,
+            Ok(None) => {}
         }
         self.emit(want, t0, t1, t2)
     }
@@ -1803,11 +1914,15 @@ fn hub_open(fps: u32, device: String) -> Result<Arc<Hub>> {
                     *h.read_ms.lock().unwrap() = (cap.timing[1] as f64 / n, (cap.timing[2] + cap.timing[3]) as f64 / n);
                     let f = cap.timed_frames as f64;
                     #[cfg(not(feature = "win7"))]
-                    let via_wgc = cap.wgc.is_some();
+                    let via_wgc = match &cap.wgc {
+                        Some(WgcSrc::Helper(_)) => Some("WGC 辅助进程取帧"),
+                        Some(_) => Some("WGC 取帧"),
+                        None => None,
+                    };
                     #[cfg(feature = "win7")]
-                    let via_wgc = false;
-                    *h.cap_note.lock().unwrap() = if via_wgc {
-                        format!("（WGC 取帧：取帧调用{:.1} 轮询{:.0} 次）", cap.acq[0] as f64 / n, cap.acq[2] as f64 / f)
+                    let via_wgc: Option<&str> = None;
+                    *h.cap_note.lock().unwrap() = if let Some(how) = via_wgc {
+                        format!("（{how}：取帧调用{:.1} 轮询{:.0} 次）", cap.acq[0] as f64 / n, cap.acq[2] as f64 / f)
                     } else {
                         format!("（卡在取帧调用{:.1} 每帧含桌面更新{:.2} 次 轮询{:.0} 次）", cap.acq[0] as f64 / n, cap.acq[1] as f64 / f, cap.acq[2] as f64 / f)
                     };

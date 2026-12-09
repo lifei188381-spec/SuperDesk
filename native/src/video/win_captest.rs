@@ -66,6 +66,13 @@ fn adapter_desc(a: &IDXGIAdapter1) -> String {
 pub(super) fn run(secs: u64) {
     prepare_thread();
     crate::winutil::attach_input_desktop();
+    // SYSTEM 身份的进程里 WGC 会报“不支持”（被控端工作进程就是 SYSTEM），所以先说清楚是以谁的身份在测
+    println!(
+        "本进程：{}；Windows.Graphics.Capture IsSupported = {}",
+        win_wgchelper::identity(),
+        GraphicsCaptureSession::IsSupported().map(|b| b.to_string()).unwrap_or_else(|e| format!("查询失败 {e}"))
+    );
+    let system = win_wgchelper::running_as_system();
     let outs = outputs();
     if outs.is_empty() {
         println!("没有接在桌面上的显示输出");
@@ -109,17 +116,30 @@ pub(super) fn run(secs: u64) {
             drop(dupl);
             std::thread::sleep(Duration::from_millis(300));
         }
-        let monitor = match unsafe { output.GetDesc() } {
-            Ok(d) => d.Monitor,
-            Err(_) => continue,
-        };
+        let Ok(od) = (unsafe { output.GetDesc() }) else { continue };
+        let monitor = od.Monitor;
+        let dur = Duration::from_secs(secs);
         for (label, how) in [("WGC 只拿帧（留在显卡上）", 0), ("WGC 拷到自己的纹理", 1), ("WGC 读回内存", 2)] {
+            // 建不起来时分得清是“系统不支持”（IsSupported 为 false）、“按显示器建采集项”还是“开始采集”失败
             let line = match win_wgcfast::WgcFast::new(&device, monitor, false) {
-                Ok(w) => wgc_one(&device, &context, w, how, Duration::from_secs(secs)),
+                Ok(w) => wgc_one(&device, &context, w, how, dur),
                 Err(e) => format!("建不起来：{e:#}"),
             };
             println!("  {label:<24} {line}");
             std::thread::sleep(Duration::from_millis(300));
+        }
+        // SYSTEM 身份时再测被控端会用的两条退路：模拟登录用户身份建、登录用户身份的辅助进程
+        if system {
+            let line = match win_wgchelper::with_user(|| win_wgcfast::WgcFast::new(&device, monitor, false)) {
+                Ok(Ok(w)) => wgc_one(&device, &context, w, 1, dur),
+                Ok(Err(e)) => format!("模拟身份后仍建不起来：{e:#}"),
+                Err(e) => format!("模拟不了登录用户身份：{e:#}"),
+            };
+            println!("  {:<24} {line}", "WGC 模拟登录用户身份建");
+            std::thread::sleep(Duration::from_millis(300));
+            let luid = unsafe { adapter.GetDesc1() }.map(|d| ((d.AdapterLuid.HighPart as u32 as u64) << 32) | d.AdapterLuid.LowPart as u64).unwrap_or(0);
+            let line = helper_one(&device, &context, luid, &name, dur);
+            println!("  {:<24} {line}", "WGC 登录用户身份辅助进程");
         }
     }
     println!("说明（WGC）：帧间隔 = 相邻两帧 SystemRelativeTime 之差；开关 = 黄框 / 指针 / 最小出帧间隔是否设上");
@@ -250,6 +270,37 @@ fn side_thread(device: &ID3D11Device, context: &ID3D11DeviceContext, stop: &Arc<
             }
             (n, if n > 0 { sum / n as f64 } else { 0.0 }, max)
         })
+}
+
+/// 辅助进程（登录用户身份的 WGC）跑一段时间：共享纹理拷到本进程的纹理里，和被控端的做法一样
+fn helper_one(device: &ID3D11Device, context: &ID3D11DeviceContext, luid: u64, name: &str, dur: Duration) -> String {
+    let mut h = match win_wgchelper::Helper::spawn(luid, name, false) {
+        Ok(h) => h,
+        Err(e) => return format!("建不起来：{e:#}"),
+    };
+    let stop = Arc::new(AtomicBool::new(false));
+    let side = side_thread(device, context, &stop);
+    let (mut dst, mut got, mut err) = (None, 0u32, None);
+    let t0 = Instant::now();
+    while t0.elapsed() < dur {
+        match h.copy_next(device, context, |w, ht| win_wgchelper::ensure_tex(device, &mut dst, w, ht)) {
+            Ok(Some(_)) => got += 1,
+            Ok(None) => std::thread::sleep(Duration::from_millis(1)),
+            Err(e) => {
+                err = Some(format!("{e:#}"));
+                break;
+            }
+        }
+    }
+    stop.store(true, Ordering::Relaxed);
+    let (sn, savg, smax) = side.join().unwrap_or((0, 0.0, 0.0));
+    let s = t0.elapsed().as_secs_f64();
+    format!(
+        "取到 {:.1} 帧/秒｜旁路 {sn} 次 平均 {savg:.2}ms 最长 {smax:.1}ms｜{}{}",
+        got as f64 / s,
+        h.note,
+        err.map(|e| format!("｜中途出错：{e}")).unwrap_or_default()
+    )
 }
 
 /// WGC 跑一段时间：how 0 = 只拿帧马上还，1 = 拷到自己的纹理，2 = 拷到暂存纹理并读回内存
