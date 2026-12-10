@@ -521,21 +521,55 @@ async fn ensure_link(device: &str) -> Result<Link, String> {
     if let Some((_, msg)) = NEED_PASS.lock().unwrap().get(device).filter(|(t, _)| t.elapsed() < Duration::from_secs(60)) {
         return Err(msg.clone());
     }
+    if let Some(msg) = backing_off(device) {
+        return Err(msg);
+    }
     // 同一台设备同时只让一个任务去建通道，其余的等它建好直接用
     let lock = BUILDING.lock().unwrap().entry(device.to_string()).or_default().clone();
     let _guard = lock.lock().await;
     if let Some(l) = live() {
         return Ok(l);
     }
+    // 排队等锁的那些：前一个刚失败，不要接着再敲一遍门
+    if let Some(msg) = backing_off(device) {
+        return Err(msg);
+    }
     // 经服务器转发的隧道已经停用（带不了控制端身份、核对不了密码）：只走点对点（含打洞失败时的 TURN 中继）
-    match p2p(device, P2P_WAIT).await {
+    let r = match p2p(device, P2P_WAIT).await {
         Ok(l) => {
             c.inner.lock().unwrap().links.insert(device.to_string(), l.clone());
-            Ok(l)
+            FAILS.lock().unwrap().remove(device);
+            return Ok(l);
         }
-        Err(e) if e.starts_with(DENIED) => Err(denied(device, &e)),
-        Err(e) => Err(e),
-    }
+        Err(e) if e.starts_with(DENIED) => denied(device, &e),
+        Err(e) => e,
+    };
+    let n = {
+        let mut f = FAILS.lock().unwrap();
+        let e = f.entry(device.to_string()).or_insert((Instant::now(), 0, String::new()));
+        *e = (Instant::now(), e.1 + 1, r.clone());
+        e.1
+    };
+    log::warn!("到 {device} 的隧道通道没建成（第 {n} 次）：{r}；{} 秒内不再重试", backoff(n).as_secs());
+    Err(r)
+}
+
+/// 建通道失败过的设备：(上次失败的时间, 连续失败次数, 原因)。
+/// 隧道每来一条本地连接就建一次通道，本地程序自己隔几十秒重连一次的话，失败了就会一直重试：
+/// 每次都要过一遍设备的密码核对，撞上服务器“每台设备每分钟 10 轮、每个账号 10 分钟 20 次”的限额后，连远控也会被挡
+static FAILS: std::sync::LazyLock<Mutex<HashMap<String, (Instant, u32, String)>>> = std::sync::LazyLock::new(Default::default);
+
+/// 连续失败 n 次后隔多久再试：15 秒起逐次加倍，最长 5 分钟
+fn backoff(n: u32) -> Duration {
+    Duration::from_secs((15u64 << n.saturating_sub(1).min(5)).min(300))
+}
+
+/// 还在退避期内就返回给调用方的说明
+fn backing_off(device: &str) -> Option<String> {
+    let f = FAILS.lock().unwrap();
+    let (t, n, why) = f.get(device)?;
+    let wait = backoff(*n).checked_sub(t.elapsed())?;
+    Some(format!("{why}（{} 秒后再试）", wait.as_secs().max(1)))
 }
 
 /// 建直连最多等多久
@@ -633,9 +667,20 @@ async fn p2p_inner(device: &str, wait: Duration) -> Result<Link, String> {
         // 点对点多数一两秒就通，但有的机器打洞要好几秒：给足时间（这段时间里隧道已经先走服务器转发，不耽误用）
         let mut deadline = tokio::time::Instant::now() + wait;
         let mut hold = crate::tunnel::Hold::default();
+        // 卡在哪一步（超时时写进原因）：收到对方的 offer 没有、连接状态到了哪
+        let mut got_offer = false;
+        let mut last_state: Option<RTCPeerConnectionState> = None;
         loop {
             tokio::select! {
-                _ = tokio::time::sleep_until(deadline) => return Err::<_, String>(format!("{} 秒内没有连通", wait.as_secs())),
+                _ = tokio::time::sleep_until(deadline) => {
+                    let stage = match (got_offer, &last_state) {
+                        (false, _) => "没收到对方的连接信息，对方可能没响应",
+                        (true, None) => "交换了连接信息，但没开始连",
+                        (true, Some(RTCPeerConnectionState::Connecting)) => "打洞和服务器中继都没通",
+                        (true, Some(_)) => "通了但数据通道没打开",
+                    };
+                    return Err::<_, String>(format!("{} 秒内没有连通：{stage}", wait.as_secs()));
+                }
                 d = sig_rx.recv() => {
                     let d = d.ok_or("对端结束了会话")?;
                     // 对方核对访问密码没通过
@@ -659,6 +704,9 @@ async fn p2p_inner(device: &str, wait: Duration) -> Result<Link, String> {
                         Some("denied") => return Err(format!("{DENIED}{}", d["message"].as_str().unwrap_or("对方拒绝了"))),
                         _ => {}
                     }
+                    if d["sdp"]["type"] == "offer" {
+                        got_offer = true;
+                    }
                     crate::identity::check_offer(device, &sid, &d)?;
                     if apply_signal(&pc, &d, &mut hold).await.map_err(|e| e.to_string())? {
                         let answer = pc.create_answer(None).await.map_err(|e| e.to_string())?;
@@ -675,6 +723,9 @@ async fn p2p_inner(device: &str, wait: Duration) -> Result<Link, String> {
                     }
                 }
                 s = state_rx.recv() => {
+                    if let Some(st) = s {
+                        last_state = Some(st);
+                    }
                     if matches!(s, Some(RTCPeerConnectionState::Connecting)) {
                         hold.release(&pc);
                     }

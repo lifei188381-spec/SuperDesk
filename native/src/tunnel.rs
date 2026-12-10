@@ -62,20 +62,21 @@ impl Drop for SessionGuard {
 }
 
 /// 只带数据通道、不带音视频的连接（两端共用）
+/// 端口隧道用的连接。0.12.93 起隧道没有“经服务器转发”这条退路了（docs/protocol.md），打不了洞（对方在对称 NAT 后面）
+/// 只能靠服务器中继，所以和文件传输一样保留 TURN。以前这里把 TURN 滤掉，结果硬 NAT 后面的设备隧道永远连不上；
+/// 反复重试占中继端口的问题改由控制端失败退避（tunnel_client::ensure_link）解决
 pub async fn new_pc(ice: Vec<RTCIceServer>, handler: Handler) -> Result<Arc<dyn PeerConnection>> {
-    new_pc_with(ice, handler, false).await
+    build_pc(ice, handler, false).await
 }
 
-/// 文件传输用的连接：和隧道一样只有数据通道，但保留服务器中继（它没有“经服务器转发”那条退路，打不了洞时只能靠中继）
+/// 文件传输、终端、组网用的连接：只有数据通道，保留服务器中继
 pub async fn new_pc_keep_turn(ice: Vec<RTCIceServer>, handler: Handler) -> Result<Arc<dyn PeerConnection>> {
     build_pc(ice, handler, false).await
 }
 
 /// `relay_only`：只用中继地址，不用本机地址（自测中继时用，保证数据真的是从中继走的）
 pub async fn new_pc_with(ice: Vec<RTCIceServer>, handler: Handler, relay_only: bool) -> Result<Arc<dyn PeerConnection>> {
-    // 隧道不用 UDP 中继（TURN）：点对点打不通时有“经服务器转发”这条更稳的退路。
-    // 而每次尝试都会在服务器上占住中继端口 10 分钟，隧道反复重连能把那几十个端口占光，连带远控也用不了中继。
-    // 例外：桥上的精简中继不在服务器上、不占那些端口，而且借桥上线的设备只有靠它才能打洞，留着
+    // 只留桥上的精简中继（自测桥中继用），服务器的 TURN 滤掉
     let ice: Vec<RTCIceServer> =
         ice.into_iter().filter(|s| s.username == crate::bridge_turn::USER || !s.urls.iter().any(|u| u.starts_with("turn"))).collect();
     build_pc(ice, handler, relay_only).await
