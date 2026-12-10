@@ -1384,6 +1384,9 @@ function verifyIdent(id, ident) {
     return crypto.verify(null, Buffer.from(`sd1-register\n${id}\n${ts}`), key, sig) ? pub.toString('base64url') : '';
   } catch { return ''; }
 }
+// 设备自报的网络可达性（规范 5.4）：{ nat: open|easy|hard|unknown, v6: bool }，不合规的当没报（null）
+const REACH_NAT = ['open', 'easy', 'hard', 'unknown'];
+const normReach = (r) => (r && typeof r === 'object' && REACH_NAT.includes(r.nat) ? { nat: r.nat, v6: r.v6 === true } : null);
 const idFp = (pub) => (pub ? sha256(Buffer.from(pub, 'base64url')).slice(0, 20).match(/.{4}/g).join('-') : '');
 // 每个人的设备列表 = 自己账号名下的设备（不在线的也列出来） + 设备簿里记着的别人的设备（标记过 / 连接过）
 const deviceList = (u) => {
@@ -1407,6 +1410,8 @@ const deviceList = (u) => {
       norelay: true,
       // c444：它能编哪几种真彩 4:4:4（null = 没报 / 不在线）：控制端连接前据此决定请不请求真彩
       c444: (h && h.info.c444) || null,
+      // reach：它自报的网络适不适合点对点直连（规范 5.4；null = 没报 / 不在线）：控制端据此在列表里标“直连 / 中继”
+      reach: (h && h.info.reach) || null,
       lan: (h && (h.info.lans || [])[0]) || '', parent,
       // 组网的虚拟 IP（分配过才有）；netOn：在线且开着组网
       vip: (d && d.vip) || '', netOn: !!h && !!h.info.net,
@@ -2195,12 +2200,14 @@ wssSignal.on('connection', (ws, req) => {
             net: m.net === true,
             // 开放给组网的内网网段（子网路由，协议 9.6）。运行中变了随 net-on 再报
             subnets: m.net === true ? normSubnets(m.subnets) : [],
+            // 网络可达性（规范 5.4）。刚启动还没测出来时不带，之后用 reach 消息再报
+            reach: normReach(m.reach),
           },
         });
         ws.peerIp = ip;
         const hi = hosts.get(deviceId).info;
         // 注册信息并进这台设备的环境记录：离线以后也查得到它是什么系统、哪一版
-        tele.noteHost(deviceId, { name: hi.name, platform: hi.platform, version: hi.version, os: hi.os, arch: hi.arch, via: hi.via, caps: hi.caps }, hi.version);
+        tele.noteHost(deviceId, { name: hi.name, platform: hi.platform, version: hi.version, os: hi.os, arch: hi.arch, via: hi.via, caps: hi.caps, ...(hi.reach ? { reach: hi.reach.nat + (hi.reach.v6 ? '+v6' : '') } : {}) }, hi.version);
         tele.srv('host.online', { dev: deviceId, name: hi.name, ver: hi.version, platform: hi.platform, os: hi.os, arch: hi.arch, via: hi.via, ...(old ? { replaced: true } : {}) }, 'info', { ip, rate: 'host:' + deviceId, max: 60 });
         const teleCfg = tele.cfgFor({ id: deviceId, users: ownerNames(deviceId) });
         hosts.get(deviceId).teleCfg = JSON.stringify(teleCfg);
@@ -2321,6 +2328,17 @@ wssSignal.on('connection', (ws, req) => {
       // 设备不接受这次经服务器转发的隧道（锁定模式）：马上关掉等着的那一头，不让它干等 15 秒
       const p = pendingRelays.get(String(m.rid || ''));
       if (p && p.device === deviceId) { pendingRelays.delete(String(m.rid)); clearTimeout(p.timer); p.client.resume(); p.client.close(4003, 'norelay'); }
+    } else if (m.type === 'reach' && role === 'host') {
+      // 设备的网络可达性变了（换了网络、刚测出来）：更新设备列表。不合规的当没报
+      const h = hosts.get(deviceId);
+      if (!h || h.ws !== ws) return;
+      const r = normReach(m);
+      if (JSON.stringify(r) === JSON.stringify(h.info.reach)) return;
+      // 正常只在换网络时才变；一条连接上变太多次的不再理会（每次都要重发所有人的设备列表）
+      if ((ws.reachN = (ws.reachN || 0) + 1) > 60) return;
+      h.info.reach = r;
+      tele.srv('host.reach', { dev: deviceId, nat: r ? r.nat : '', v6: !!(r && r.v6) }, 'info', { rate: 'host.reach:' + deviceId, max: 20 });
+      broadcastDevices();
     } else if (m.type === 'net-on' && role === 'host') {
       const h = hosts.get(deviceId);
       if (!h || h.ws !== ws || !netCapable(h)) return;

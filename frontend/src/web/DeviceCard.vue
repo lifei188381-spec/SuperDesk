@@ -10,6 +10,7 @@ import { osKind, OS_LABEL } from './icons';
 import { wantWall, wallOf } from './walls';
 import SvgIcon from './SvgIcon.vue';
 import OsCover from '@/common/OsCover.vue';
+import ReachTag from '@/common/ReachTag.vue';
 
 const props = defineProps({ d: { type: Object, required: true }, waking: Boolean, tick: { type: Number, default: 0 } });
 const emit = defineEmits(['connect', 'wake', 'fav', 'copy', 'pass']);
@@ -64,6 +65,7 @@ watch(seen, (v) => { if (!v) return; wantWall(props.d); wallT = setInterval(() =
       <div class="t1">
         <b class="ell" :title="d.remark && d.name && d.remark !== d.name ? d.title + '（设备名：' + d.name + '）' : d.title">{{ d.title }}</b>
         <span v-if="d.version" class="ver">v{{ d.version }}</span>
+        <reach-tag :d="d" />
         <span v-if="owner" class="chip">{{ owner }}</span>
       </div>
       <div class="t2">

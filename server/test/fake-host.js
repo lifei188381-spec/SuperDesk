@@ -10,6 +10,7 @@
 //   node server/test/fake-host.js --server http://127.0.0.1:18765 [--key <接入密钥>] [--id 123456789] [--secret …]
 //        [--code 424242]（验证码，不给随机）  [--pass <固定密码>]  [--acct-only]（仅同账号）
 //        [--old]（装成不认识新消息的旧版本：不报 caps）  [--incident]（多发一次事故）  [--exit-after 毫秒]
+//        [--reach open|easy|hard|unknown] [--v6]（自报网络可达性，设备列表里显示“直连 / 中继”）
 // 接入密钥：SUPERDESK_DATA_DIR=<数据目录> node server/index.js --show-host-key
 const crypto = require('node:crypto');
 const { Device, identity, access } = require('../../sdk/js');
@@ -44,6 +45,8 @@ const dev = new Device({
   code: arg('code', access.newCode()),
   fixed: pass ? { salt, hash: access.hashPass(salt, pass) } : undefined,
   acctOnly: has('acct-only'),
+  // --reach open|easy|hard|unknown [--v6]：自报网络可达性（规范 5.4）
+  ...(arg('reach', '') ? { reach: { nat: arg('reach', ''), v6: has('v6') } } : {}),
   ...(old ? { rawCaps: [], ident: false } : { caps: ['tele1'] }),
   extra: { lans: ['192.168.1.50'], ...(old ? {} : { os: 'macOS 15.2 (24C101)', arch: 'aarch64' }) },
 });

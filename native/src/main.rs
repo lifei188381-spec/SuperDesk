@@ -58,6 +58,7 @@ mod winplace;
 mod perms;
 mod plugins;
 mod pty;
+mod reach;
 mod service;
 mod session;
 mod signaling;

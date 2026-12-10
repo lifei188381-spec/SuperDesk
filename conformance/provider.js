@@ -7,7 +7,7 @@
 // 每条结果：{ id, title, ref, status: 'pass' | 'fail' | 'skip', detail }
 //
 // 会在对方站点留下的痕迹：登记两三个随机设备码（名字以“一致性测试”开头）；记 2 次失败的接入
-// （P-2、P-3，样板实现同一地址 15 分钟内满 5 次会锁，所以别连着跑三遍）；P-17 会让两个测试设备码各占一个组网地址；P-10 会把测试账号的
+// （P-2、P-3，样板实现同一地址 15 分钟内满 5 次会锁，所以别连着跑三遍）；P-17 会让两个测试设备码各占一个组网地址；P-18 要账号令牌（管理员账号才看得到测试设备）；P-10 会把测试账号的
 // 密码核对限额用掉一部分。
 const crypto = require('node:crypto');
 const WebSocket = require('ws');
@@ -283,6 +283,29 @@ async function run(o) {
       a.shut();
       e = await seen((x) => !x.on);
       must(same(e.subnets, []), '设备下线了，网段还在：' + JSON.stringify(e.subnets));
+    });
+
+    await check('P-18', '5.4', '网络可达性：设备自报的 reach 合规的原样进设备列表、变了跟着变，不合规的当没报', async () => {
+      if (!ctx.token) skip('没有账号令牌（设备列表要登录才有）');
+      const h = await host({ msg: { reach: { nat: 'easy', v6: true } } });
+      const c = await ctl('auth');
+      // 列表里找这台测试设备：只有管理员账号（或把它记进了设备簿的账号）看得到别人挂上来的设备，看不到就跳过
+      const entry = (f, ms = 3000) => c.next((m) => m.type === 'devices' && (m.list || []).some((x) => x.id === h.id && f(x)), ms).then((m) => m.list.find((x) => x.id === h.id));
+      let e;
+      try { e = await entry(() => true); } catch { skip('测试设备不在这个账号的设备列表里（管理员账号才看得到）'); }
+      must('reach' in e, '设备列表的条目里没有 reach');
+      must(same(e.reach, { nat: 'easy', v6: true }), '注册时报的 reach 没有原样进列表：' + JSON.stringify(e.reach));
+      h.put({ type: 'reach', nat: 'hard', v6: false });
+      e = await entry((x) => x.reach && x.reach.nat === 'hard');
+      must(same(e.reach, { nat: 'hard', v6: false }), 'reach 消息之后列表不对：' + JSON.stringify(e.reach));
+      h.put({ type: 'reach', nat: 'x-unknown-kind', v6: 'yes' });
+      e = await entry((x) => x.reach === null);
+      // 下线后不再声称它能直连
+      h.put({ type: 'reach', nat: 'open', v6: false });
+      await entry((x) => x.reach && x.reach.nat === 'open');
+      h.shut();
+      e = await entry((x) => !x.online);
+      must(!e.reach, '设备下线了，reach 还在：' + JSON.stringify(e.reach));
     });
 
     await check('P-12', '5.2', '下发的中继凭证符合 5.2 的格式', async () => {

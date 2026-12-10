@@ -249,9 +249,12 @@ async fn extra_once(cfg: &Config, server: &str, key: &str) -> Result<()> {
     out_tx.send(
         json!({ "type": "host", "key": key, "id": cfg.id, "secret": cfg.secret, "name": cfg.name, "platform": platform, "version": crate::update::VERSION,
                 "via": "", "lans": [], "os": crate::status::os_version(), "arch": std::env::consts::ARCH, "caps": ["gpake1", "norelay"], "c444": c444_value(), "net": false,
+                "reach": crate::reach::current(),
                 "ident": crate::identity::register_proof(&cfg.sk, &cfg.id) })
             .to_string(),
     )?;
+    // 网络可达性（规范 5.4）：上线时报了当时的结论，之后变了再报
+    let mut reach_gen = crate::reach::gen();
     let mut ice: Vec<RTCIceServer> = Vec::new();
     let mut sessions: HashMap<String, mpsc::UnboundedSender<Value>> = HashMap::new();
     let mut tunnel_sids: std::collections::HashSet<String> = Default::default();
@@ -271,6 +274,12 @@ async fn extra_once(cfg: &Config, server: &str, key: &str) -> Result<()> {
                 tunnel_sids.retain(|s| sessions.contains_key(s));
                 if online {
                     crate::status::set_extra(server, "online", "", sessions.len() - tunnel_sids.len());
+                    if crate::reach::gen() != reach_gen {
+                        reach_gen = crate::reach::gen();
+                        if let Some(r) = crate::reach::current() {
+                            let _ = out_tx.send(json!({ "type": "reach", "nat": r["nat"], "v6": r["v6"] }).to_string());
+                        }
+                    }
                 }
                 continue;
             }
@@ -594,9 +603,12 @@ async fn connect_once(cfg: &mut Config, via: Option<crate::bridge::Found>) -> Re
                 "os": crate::status::os_version(), "arch": std::env::consts::ARCH, "caps": caps, "c444": c444,
                 // 组网开关的当前值；网卡真开起来之后 mesh.rs 还会用 net-on 报一次
                 "net": cfg.net && crate::mesh::supported(),
+                // 网络可达性（规范 5.4）：适不适合点对点直连。刚启动还没测出来时是 null，测出来后用 reach 消息再报
+                "reach": crate::reach::current(),
                 "ident": crate::identity::register_proof(&cfg.sk, &cfg.id) })
             .to_string(),
     )?;
+    let mut reach_gen = crate::reach::gen();
 
     let mut ice: Vec<RTCIceServer> = Vec::new();
     let mut sessions: HashMap<String, mpsc::UnboundedSender<Value>> = HashMap::new();
@@ -633,6 +645,13 @@ async fn connect_once(cfg: &mut Config, via: Option<crate::bridge::Found>) -> Re
                 }
                 // 不属于某个会话的诊断（桥接中继的统计等）：归在 “bridge” 名下报给服务器
                 if online {
+                    // 网络可达性变了（换了网络、刚测出来）：报给服务器，设备列表里的“直连 / 中继”跟着变
+                    if crate::reach::gen() != reach_gen {
+                        reach_gen = crate::reach::gen();
+                        if let Some(r) = crate::reach::current() {
+                            let _ = out_tx.send(json!({ "type": "reach", "nat": r["nat"], "v6": r["v6"] }).to_string());
+                        }
+                    }
                     for (ev, d) in crate::status::take_reports() {
                         let _ = out_tx.send(json!({ "type": "diag", "sid": "bridge", "ev": ev, "d": d }).to_string());
                     }
@@ -718,6 +737,9 @@ async fn connect_once(cfg: &mut Config, via: Option<crate::bridge::Found>) -> Re
                     None => {}
                 }
                 crate::status::set_ice(ice.iter().flat_map(|s| s.urls.clone()).collect());
+                // 测网络可达性用服务器给的 STUN；借桥上线的不测（结论由桥定）
+                let stun: Vec<String> = parse_ice(&m["ice"]).iter().flat_map(|s| s.urls.iter()).filter_map(|u| u.strip_prefix("stun:")).map(|u| u.split('?').next().unwrap_or(u).to_string()).collect();
+                crate::reach::start(stun, via.as_ref().map(|b| b.turn > 0));
                 online = true;
                 log::info!("已上线，设备码 {}，ICE 服务器 {} 个", cfg.id, ice.len());
                 // 组网：把打洞 / 中继地址和服务器分的虚拟 IP 交给它（借桥上线时地址已经改成指向桥的了）

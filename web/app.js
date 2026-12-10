@@ -686,7 +686,64 @@ async function wakeDevice(d, btn) {
 const OS = { darwin: 'Mac', win32: 'Win', linux: 'Linux' };
 // 一体客户端打开控制台时会带上 ?self=本机设备码
 const SELF_ID = new URLSearchParams(location.search).get('self') || '';
+// ---- 设备列表上的“直连 / 中继”（规范 5.4；和 frontend/src/common/reach.js 是同一套判断，改一边要改另一边）----
+// 依据：设备自报的 reach、本机这一端的 NAT（reachSelf）、本机最近一次连这台实际走的通路（sd_path，下面 notePath 记）。只是提示
+const RELAY_TIP = '远控将会走服务器中继，会受中继服务器带宽限制速率';
+const lsJson = (k, d) => { try { return JSON.parse(localStorage.getItem(k) || 'null') || d; } catch { return d; } };
+const lsPut = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch {} };
+// 远控时记下这台设备实际走的路：{ <设备码>: { p: 'direct' | 'relay', at } }，7 天内有效。手动固定走中继的不记
+function notePath(id, relay) {
+  if (!id) return;
+  const m = lsJson('sd_path', {}), p = relay ? 'relay' : 'direct', old = m[id];
+  if (old && old.p === p && Date.now() - old.at < 3600e3) return;
+  m[id] = { p, at: Date.now() };
+  const ids = Object.keys(m).sort((a, b) => m[b].at - m[a].at);
+  for (const k of ids.slice(200)) delete m[k];
+  lsPut('sd_path', m);
+}
+// 本机这一端：'hard'（对称型 NAT）/ 'ok' / null（没测出来）。建一个空连接向几台 STUN 问映射，同一个本地端口出来的映射端口不同就是对称型
+let reachSelf = null, reachProbing = null;
+function probeSelfNat() {
+  if (reachProbing || typeof RTCPeerConnection !== 'function') return;
+  const c = lsJson('sd_selfnat', null);
+  if (c && Date.now() - c.at < 30 * 60e3) { reachSelf = c.v; reachProbing = true; return; }
+  const stun = [...new Set([...ice.flatMap((x) => [].concat(x.urls || [])).filter((u) => /^stun:/.test(u)), 'stun:stun.chat.bilibili.com:3478', 'stun:stun.hitv.com:3478', 'stun:stun.l.google.com:19302'])];
+  reachProbing = (async () => {
+    let pc;
+    try {
+      pc = new RTCPeerConnection({ iceServers: stun.map((u) => ({ urls: u })) });
+      const lines = [];
+      pc.onicecandidate = (e) => { if (e.candidate && e.candidate.candidate) lines.push(e.candidate.candidate); };
+      pc.createDataChannel('probe');
+      await pc.setLocalDescription(await pc.createOffer());
+      await new Promise((r) => { const t = setTimeout(r, 5000); pc.onicegatheringstatechange = () => { if (pc.iceGatheringState === 'complete') { clearTimeout(t); r(); } }; });
+      const cs = lines.map((l) => { const p = l.replace(/^a=/, '').split(/\s+/), i = p.indexOf('rport'); return { proto: (p[2] || '').toLowerCase(), addr: p[4] || '', port: p[5], type: p[7], rport: i > 0 ? p[i + 1] : '' }; }).filter((x) => x.proto === 'udp');
+      const hosts = cs.filter((x) => x.type === 'host').length, g = new Map();
+      for (const x of cs) {
+        if (x.type !== 'srflx' || !/^\d+\.\d+\.\d+\.\d+$/.test(x.addr)) continue;
+        const k = x.rport && x.rport !== '0' ? x.rport : hosts <= 1 ? 'one' : '';
+        if (k) (g.get(k) || g.set(k, new Set()).get(k)).add(x.addr + ':' + x.port);
+      }
+      reachSelf = !g.size ? null : [...g.values()].some((v) => v.size > 1) ? 'hard' : 'ok';
+      if (reachSelf) lsPut('sd_selfnat', { v: reachSelf, at: Date.now() });
+      if (reachSelf === 'hard' && lastList) renderDevices(lastList);
+    } catch {} finally { try { pc && pc.close(); } catch {} }
+  })();
+}
+// 这台设备标什么：null = 不标；否则 { direct, tip }
+function reachTag(d) {
+  if (!d || d.online === false || d.id === SELF_ID) return null;
+  const last = lsJson('sd_path', {})[d.id];
+  if (last && Date.now() - last.at < 7 * 86400e3) return last.p === 'direct' ? { direct: true, tip: '上次连接走的是点对点直连' } : { direct: false, tip: RELAY_TIP + '（上次连接就是走的中继）' };
+  const r = d.reach;
+  if (!r || !r.nat || r.nat === 'unknown') return null;
+  if (r.nat === 'open') return { direct: true, tip: '对方有公网地址，可以点对点直连' };
+  if (r.nat === 'easy') { probeSelfNat(); if (reachSelf !== 'hard') return { direct: true, tip: '对方的网络适合打洞，一般能点对点直连' }; return { direct: false, tip: RELAY_TIP + '（本机所在的网络不适合打洞）' }; }
+  return { direct: false, tip: RELAY_TIP + '（对方的网络不适合打洞' + (r.v6 ? '；两边都有 IPv6 时仍可能直连' : '') + '）' };
+}
+let lastList = null;
 function renderDevices(list) {
+  lastList = list;
   const box = $('#device-list');
   box.textContent = '';
   // 列表里现在也带着不在线的和别人的设备（备注、分组在客户端里管理）；网页版只列在线的
@@ -716,6 +773,21 @@ function renderDevices(list) {
     el.querySelector('.os').textContent = OS[d.platform] || 'PC';
     el.querySelector('.name').textContent = d.name + (d.id === SELF_ID ? '（本机）' : '') + (d.via ? '（经 ' + d.via + ' 桥接）' : '');
     el.querySelector('.id').textContent = d.id.replace(/(\d{3})(?=\d)/g, '$1 ');
+    // 直连 / 中继：中继的带个提示图标，悬停看说明，触屏点一下弹出来
+    const rt = reachTag(d);
+    if (rt) {
+      const t = document.createElement('span');
+      t.className = 'reach ' + (rt.direct ? 'direct' : 'relay');
+      t.textContent = rt.direct ? '直连' : '中继';
+      t.title = rt.tip;
+      if (!rt.direct) {
+        const i = document.createElement('i');
+        i.textContent = 'i';
+        t.appendChild(i);
+        t.onclick = (e) => { e.stopPropagation(); toast(rt.tip, 4000); };
+      }
+      el.querySelector('.id').appendChild(t);
+    }
     el.querySelectorAll('button').forEach((b) => {
       if (d.id === SELF_ID) {
         b.disabled = true;
@@ -1981,6 +2053,8 @@ const remote = (() => {
       if (hs.fec) codec.push(['纠错', `${hs.fec}%${extra.fecFix ? `，补回 ${extra.fecFix} 包` : ''}`]);
     } else if (extra.codec) codec.push(['编码格式', extra.codec.replace(/^H26/, 'H.26')]);
     curRelay = relay;
+    // 设备列表上的“直连 / 中继”以实测为准：画面在走了才记，固定走中继、内网副屏、页内预览不记
+    if (fps > 0 && !forceRelay && !EXTEND && !PREVIEW && lastDev) notePath(lastDev.id, relay);
     qualLive(hs, Math.round(fps || (hs ? hs.fps : 0)), hs ? hs.kbps : mbps * 1000);
     // 各环节耗时这类排障细节不再占面板：放到“编码格式”那一行的悬停提示里
     const pipeTip = hs && hs.pipe ? hs.pipe : '';
