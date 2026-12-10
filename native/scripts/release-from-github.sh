@@ -18,7 +18,7 @@ rm -rf "$DL" "$BIN"; mkdir -p "$DL" "$BIN"
 run_of() { gh run list --workflow "$1" --commit "$SHA" --status success --limit 1 --json databaseId -q '.[0].databaseId'; }
 D=$(run_of desktop.yml)
 [ -n "$D" ] || { echo "提交 $SHA 上没有跑成功的“桌面版”构建：到 GitHub 的 Actions 页手动运行，或打 v* 标签"; exit 1; }
-echo "== 桌面版构建 $D（$FLAVOR）=="
+echo "== 桌面版构建 ${D}（${FLAVOR}）=="
 gh run download "$D" -D "$DL" -p "desktop-$FLAVOR-*"
 L=$(run_of linux.yml)
 if [ -n "$L" ]; then

@@ -40,7 +40,7 @@ if [ -z "$BIN_DIR" ]; then
   ( cd ../frontend && { [ -d node_modules ] || npm ci; } && npm run build )
   [ -f ui/v/index.html ] && [ -f ui/v/files.html ] || { echo "界面构建失败：ui/v/ 下没有产物"; exit 1; }
 
-  echo "== 编译 $VER（$ONLY）=="
+  echo "== 编译 ${VER}（${ONLY}）=="
   if want mac; then
     cargo build --release
     cp "$CARGO_TARGET_DIR/release/superdesk" "$BIN/superdesk-mac-arm64"
@@ -51,7 +51,7 @@ if [ -z "$BIN_DIR" ]; then
   fi
   # Windows 7 兼容版（不带界面，只能被控）。需要 nightly 工具链和标准库源码：
   #   rustup toolchain install nightly --profile minimal --component rust-src
-  # .cargo/config.toml 里这两个目标的库搜索路径写死了本机的仓库位置，这里按实际位置重新给一遍（环境变量盖过配置文件）
+  # 这两个目标的库搜索路径只在这里按仓库的实际位置给（.cargo/config.toml 里不写，原因见那里的注释）
   NIGHTLY="${NIGHTLY:-nightly}"
   MINGW="$(brew --prefix mingw-w64 2>/dev/null || echo /opt/homebrew/opt/mingw-w64)"
   W7FLAGS="-C link-arg=-static-libgcc -C link-arg=-static-libstdc++ -C link-arg=-static -C link-arg=-mcrtdll=msvcrt-os"
@@ -73,7 +73,7 @@ if [ -z "$BIN_DIR" ]; then
     [ -f "$f" ] || continue
     if x86_64-w64-mingw32-objdump -p "$f" | grep -q 'DLL Name: api-ms-win-crt'; then
       echo "错误：$f 依赖 Windows 10 才有的通用 C 运行库，Windows 7 上起不来"
-      echo "-- 线索：仓库位置 $PWD，mingw $MINGW"
+      echo "-- 线索：仓库位置 ${PWD}，mingw $MINGW"
       ls -l win/mingw-msvcrt/*/libmsvcrt.a
       env | grep -E 'RUSTFLAGS|CFLAGS' || true
       x86_64-w64-mingw32-objdump -p "$f" | grep 'DLL Name' | sort -u

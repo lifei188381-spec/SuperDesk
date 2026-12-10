@@ -15,13 +15,16 @@ value = "static=stdc++"
 # win/mingw-msvcrt/ 下放的是 mingw 的 libmsvcrt-os.a（改名成 libmsvcrt.a），排在搜索路径最前面：
 # Rust 链接时点名要 -lmsvcrt，而 mingw 自带的那份 libmsvcrt.a 实际指向通用 C 运行库。
 # -mcrtdll=msvcrt-os：链接系统自带的老 C 运行库 msvcrt.dll。mingw 默认用的“通用 C 运行库”在没打补丁的 Windows 7 上不存在
+# 库搜索路径（-L）不写在这里，由 scripts/release.sh 按仓库的实际位置给：cargo 会把这里的和环境变量里的拼在一起、这里的在前，
+# 这里写死本机路径的话，换个位置（比如 GitHub 上）这条路径不存在，mingw 自带的那份 libmsvcrt.a 就排到了前面，
+# 编出来的包依赖 Windows 10 才有的通用 C 运行库（0.12.108～0.12.110 的 Win7 包就是这样坏的）。手动编 Win7 版请走 release.sh
 [target.x86_64-win7-windows-gnu]
 linker = "x86_64-w64-mingw32-gcc"
-rustflags = ["-L", "native=/Volumes/数据/SuperDesk/native/win/mingw-msvcrt/x86_64", "-L", "native=/opt/homebrew/opt/mingw-w64/toolchain-x86_64/x86_64-w64-mingw32/lib", "-C", "link-arg=-static-libgcc", "-C", "link-arg=-static-libstdc++", "-C", "link-arg=-static", "-C", "link-arg=-mcrtdll=msvcrt-os"]
+rustflags = ["-C", "link-arg=-static-libgcc", "-C", "link-arg=-static-libstdc++", "-C", "link-arg=-static", "-C", "link-arg=-mcrtdll=msvcrt-os"]
 
 [target.i686-win7-windows-gnu]
 linker = "i686-w64-mingw32-gcc"
-rustflags = ["-L", "native=/Volumes/数据/SuperDesk/native/win/mingw-msvcrt/i686", "-L", "native=/opt/homebrew/opt/mingw-w64/toolchain-i686/i686-w64-mingw32/lib", "-C", "link-arg=-static-libgcc", "-C", "link-arg=-static-libstdc++", "-C", "link-arg=-static", "-C", "link-arg=-mcrtdll=msvcrt-os"]
+rustflags = ["-C", "link-arg=-static-libgcc", "-C", "link-arg=-static-libstdc++", "-C", "link-arg=-static", "-C", "link-arg=-mcrtdll=msvcrt-os"]
 
 # 依赖里的 C 代码也按老 C 运行库编译，和链接时保持一致
 [env.CFLAGS_x86_64_win7_windows_gnu]
