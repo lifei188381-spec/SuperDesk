@@ -67,6 +67,19 @@ if [ -z "$BIN_DIR" ]; then
       cargo "+$NIGHTLY" build --release -Zbuild-std=std,panic_abort --target i686-win7-windows-gnu --no-default-features --features win7
     cp "$CARGO_TARGET_DIR/i686-win7-windows-gnu/release/superdesk.exe" "$BIN/superdesk-win7-x86.exe"
   fi
+  # Windows 7 兼容版只能依赖系统自带的老 C 运行库 msvcrt.dll；链上了 Windows 10 才有的通用 C 运行库（api-ms-win-crt-*.dll），
+  # 在没打补丁的 Windows 7 上一启动就报“丢失 api-ms-win-crt-….dll”。0.12.108 起在 GitHub 上编出过这种包，这里拦住，并把线索打出来
+  for f in "$BIN/superdesk-win7-x64.exe" "$BIN/superdesk-win7-x86.exe"; do
+    [ -f "$f" ] || continue
+    if x86_64-w64-mingw32-objdump -p "$f" | grep -q 'DLL Name: api-ms-win-crt'; then
+      echo "错误：$f 依赖 Windows 10 才有的通用 C 运行库，Windows 7 上起不来"
+      echo "-- 线索：仓库位置 $PWD，mingw $MINGW"
+      ls -l win/mingw-msvcrt/*/libmsvcrt.a
+      env | grep -E 'RUSTFLAGS|CFLAGS' || true
+      x86_64-w64-mingw32-objdump -p "$f" | grep 'DLL Name' | sort -u
+      exit 1
+    fi
+  done
   BIN_DIR="$BIN"
 fi
 if [ -n "$BUILD_ONLY" ]; then
