@@ -375,7 +375,7 @@ mod imp {
         CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, GetObjectW, ReleaseDC, SelectObject, BITMAP, BITMAPINFO,
         BITMAPINFOHEADER, DIB_RGB_COLORS,
     };
-    use windows::Win32::UI::WindowsAndMessaging::{DrawIconEx, GetCursorInfo, GetIconInfo, CURSORINFO, CURSOR_SHOWING, DI_NORMAL, HCURSOR, ICONINFO};
+    use windows::Win32::UI::WindowsAndMessaging::{DrawIconEx, GetCursorInfo, GetIconInfo, LoadCursorW, CURSORINFO, CURSOR_SHOWING, DI_NORMAL, HCURSOR, ICONINFO, IDC_ARROW};
 
     /// 软件指针（系统把指针画进了画面，见 IN_FRAME）时，把系统的标准指针换成透明的：画面里就没有指针了，
     /// 控制端照常用指针形状自己画，一动就跟。换之前把每种标准指针的样子画好存着（换掉以后句柄不变、内容变成透明，
@@ -616,6 +616,25 @@ mod imp {
         out
     }
 
+    /// 这台机器上一个鼠标（含触控板）都没有。取不到设备列表时当作有（保持原来的行为）
+    fn no_mouse() -> bool {
+        use windows::Win32::UI::Input::{GetRawInputDeviceList, RAWINPUTDEVICELIST, RIM_TYPEMOUSE};
+        let sz = std::mem::size_of::<RAWINPUTDEVICELIST>() as u32;
+        let mut n = 0u32;
+        unsafe {
+            if GetRawInputDeviceList(None, &mut n, sz) == u32::MAX || n == 0 {
+                return false;
+            }
+            let mut v = vec![RAWINPUTDEVICELIST::default(); n as usize + 4];
+            let mut cap = v.len() as u32;
+            let got = GetRawInputDeviceList(Some(v.as_mut_ptr()), &mut cap, sz);
+            if got == u32::MAX || got == 0 {
+                return false;
+            }
+            !v[..got as usize].iter().any(|d| d.dwType == RIM_TYPEMOUSE)
+        }
+    }
+
     /// 起一个线程盯着指针：形状变了、显隐变了就告诉控制端
     pub fn watch(stop: Arc<AtomicBool>, send: Box<dyn Fn(String) + Send>, sel: crate::displays::Selection) {
         let _ = std::thread::Builder::new().name("cursor".into()).spawn(move || {
@@ -624,6 +643,7 @@ mod imp {
             let mut last: Option<(isize, bool, bool)> = None;
             let mut last_id: Option<u32> = None;
             let mut attached = Instant::now() - Duration::from_secs(1);
+            let (mut nomouse, mut mouse_at) = (false, Instant::now() - Duration::from_secs(60));
             let mut screen = OnScreen::new(sel);
             while !stop.load(Ordering::Relaxed) {
                 let (on, switched) = screen.poll();
@@ -644,7 +664,21 @@ mod imp {
                     let typed = super::moved_after_typing();
                     // 打字时系统藏起指针，有时连句柄都给空的：那就沿用上一次的形状
                     let reuse = on && typed && ci.hCursor.is_invalid() && last_id.is_some();
-                    let showing = reuse || (on && (ci.flags == CURSOR_SHOWING || typed) && !ci.hCursor.is_invalid());
+                    // 没接鼠标的机器：系统一直报指针“不显示”，画面里也没有，可远端照样在移动它（不是程序藏了指针）。
+                    // 当作显示，形状照发、控制端自己画；系统没给形状就用标准箭头。接着鼠标的机器不受影响
+                    if mouse_at.elapsed() > Duration::from_secs(3) {
+                        mouse_at = Instant::now();
+                        let n = no_mouse();
+                        if n != nomouse {
+                            nomouse = n;
+                            log::info!("{}", if n { "这台机器没有接鼠标：系统会藏起指针，改由控制端照常画指针" } else { "检测到鼠标" });
+                        }
+                    }
+                    let bare = on && nomouse && ci.flags.0 == 0 && !typed;
+                    if bare && ci.hCursor.is_invalid() {
+                        ci.hCursor = unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default();
+                    }
+                    let showing = reuse || (on && (ci.flags == CURSOR_SHOWING || typed || bare) && !ci.hCursor.is_invalid());
                     // 软件指针：先把系统指针换成透明的（画面里就没有指针了），控制端照常自己画。
                     // 换不了，或者当前是程序自己画的特殊指针（不在换掉的那批里，照样在画面里）：
                     // 对控制端说藏起来，并注明原因（它据此不当成“远端藏了指针”去自动锁鼠）

@@ -1,6 +1,6 @@
 [package]
 name = "superdesk"
-version = "0.12.109"
+version = "0.12.110"
 edition = "2021"
 description = "SuperDesk 远程桌面（被控端 + 界面一体）"
 
@@ -100,6 +100,7 @@ windows = { version = "0.62", features = [
   "Win32_Devices_DeviceAndDriverInstallation",
   "Win32_Security_Cryptography",
   "Win32_UI_HiDpi",
+  "Win32_UI_Input",
   "Win32_UI_Input_KeyboardAndMouse",
   "Win32_Media_MediaFoundation",
   "Win32_System_Com",
