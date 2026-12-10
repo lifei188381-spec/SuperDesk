@@ -644,6 +644,7 @@ mod imp {
             let mut last_id: Option<u32> = None;
             let mut attached = Instant::now() - Duration::from_secs(1);
             let (mut nomouse, mut mouse_at) = (false, Instant::now() - Duration::from_secs(60));
+            let mut last_flags = 1u32;
             let mut screen = OnScreen::new(sel);
             while !stop.load(Ordering::Relaxed) {
                 let (on, switched) = screen.poll();
@@ -674,7 +675,14 @@ mod imp {
                             log::info!("{}", if n { "这台机器没有接鼠标：系统会藏起指针，改由控制端照常画指针" } else { "检测到鼠标" });
                         }
                     }
-                    let bare = on && nomouse && ci.flags.0 == 0 && !typed;
+                    // 触屏 / 手写笔用过之后，系统把指针标成“压住”（CURSOR_SUPPRESSED = 2）直到真鼠标动一下，远端注入的移动不算。
+                    // 这个状态只有系统会设（程序藏指针是另一种），当显示处理不影响游戏里的自动锁鼠
+                    let suppressed = ci.flags.0 & 2 != 0;
+                    let bare = on && ((nomouse && ci.flags.0 == 0) || suppressed) && !typed;
+                    if on && ci.flags != CURSOR_SHOWING && ci.flags.0 != last_flags {
+                        log::info!("系统报指针不显示（标志 {}，{}）{}", ci.flags.0, if suppressed { "触屏后被压住" } else if nomouse { "没接鼠标" } else { "程序藏了或打字时藏" }, if bare { "：照常由控制端画" } else { "" });
+                    }
+                    last_flags = ci.flags.0;
                     if bare && ci.hCursor.is_invalid() {
                         ci.hCursor = unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default();
                     }
