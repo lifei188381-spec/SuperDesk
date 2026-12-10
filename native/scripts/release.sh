@@ -77,6 +77,13 @@ if [ -z "$BIN_DIR" ]; then
       ls -l win/mingw-msvcrt/*/libmsvcrt.a
       env | grep -E 'RUSTFLAGS|CFLAGS' || true
       x86_64-w64-mingw32-objdump -p "$f" | grep 'DLL Name' | sort -u
+      echo "-- locale: $(locale 2>/dev/null | tr '\n' ' ')"
+      if [ "$f" = "$BIN/superdesk-win7-x64.exe" ]; then
+        echo "-- 重新链接一次，看链接器实际收到的参数和用了哪些库"
+        CARGO_TARGET_X86_64_WIN7_WINDOWS_GNU_RUSTFLAGS="-L native=$PWD/win/mingw-msvcrt/x86_64 -L native=$MINGW/toolchain-x86_64/x86_64-w64-mingw32/lib $W7FLAGS" \
+          cargo "+$NIGHTLY" rustc --release -Zbuild-std=std,panic_abort --target x86_64-win7-windows-gnu --no-default-features --features win7 --bin superdesk -- --print link-args -C link-arg=-Wl,--trace 2>&1 \
+          | tr ' ' '\n' | grep -E 'msvcrt|ucrt|api-ms|mcrtdll|^-L|^"-L|\.a\)?$' | sort -u | head -80
+      fi
       exit 1
     fi
   done
