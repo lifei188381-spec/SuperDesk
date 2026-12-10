@@ -36,6 +36,9 @@ table { border-collapse: collapse; width: 100%; } td, th { text-align: left; pad
 <div class="wrap">
   <h1>SuperDesk 本机管理 <span id="who" class="sub"></span></h1>
   <div class="sub" id="ver"></div>
+  <noscript><div class="card bad">这个浏览器禁止了网页脚本，管理页用不了。Windows Server 自带的 IE 默认开着“IE 增强的安全配置”，会这样：
+    在 IE 的“工具 → Internet 选项 → 安全 → 受信任的站点 → 站点”里加上 http://127.0.0.1 后刷新；
+    或者在“服务器管理器”里关掉“IE 增强的安全配置”。</div></noscript>
 
   <div id="login" class="card hide">
     <h2>登录</h2>
