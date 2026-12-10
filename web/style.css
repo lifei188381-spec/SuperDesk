@@ -305,7 +305,8 @@ html.extend #bar, html.extend #bar-handle { display: none !important; }
 .card.device.off { opacity: .72; }
 /* 设备列表上的“直连 / 中继”（规范 5.4） */
 .device .reach { display: inline-flex; align-items: center; gap: 3px; margin-left: 8px; padding: 0 6px; border-radius: 999px; font-size: 11px; line-height: 16px; letter-spacing: 0; border: 1px solid transparent; vertical-align: 1px; }
-.device .reach.direct { color: #2fb344; border-color: rgba(47,179,68,.38); }
+.device .reach::before { content: ""; width: 7px; height: 7px; border-radius: 50%; margin-right: 2px; background: currentColor; }
+.device .reach.on, .device .reach.direct { color: #2fb344; border-color: rgba(47,179,68,.38); }
 .device .reach.relay { color: #e8a33d; border-color: rgba(232,163,61,.42); cursor: help; }
 .device .reach i { display: inline-flex; align-items: center; justify-content: center; width: 11px; height: 11px; border-radius: 50%; border: 1px solid currentColor; font: italic 600 8px/1 Georgia, serif; }
 

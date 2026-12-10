@@ -781,14 +781,14 @@ function renderDevices(list) {
     el.querySelector('.os').textContent = OS[d.platform] || 'PC';
     el.querySelector('.name').textContent = d.name + (d.id === SELF_ID ? '（本机）' : '') + (d.via ? '（经 ' + d.via + ' 桥接）' : '');
     el.querySelector('.id').textContent = d.id.replace(/(\d{3})(?=\d)/g, '$1 ');
-    // 直连 / 中继：中继的带个提示图标，悬停看说明，触屏点一下弹出来
+    // 在线状态和直连 / 中继合在一个标记里：圆点绿 = 能直连，橙 = 会走中继；中继的带个提示图标，悬停看说明，触屏点一下弹出来
     const rt = reachTag(d);
-    if (rt) {
+    if (d.id !== SELF_ID) {
       const t = document.createElement('span');
-      t.className = 'reach ' + (rt.direct ? 'direct' : 'relay');
-      t.textContent = rt.direct ? '直连' : '中继';
-      t.title = rt.tip;
-      if (!rt.direct) {
+      t.className = 'reach ' + (!rt ? 'on' : rt.direct ? 'direct' : 'relay');
+      t.textContent = '在线' + (rt ? ' · ' + (rt.direct ? '直连' : '中继') : '');
+      if (rt) t.title = rt.tip;
+      if (rt && !rt.direct) {
         const i = document.createElement('i');
         i.textContent = 'i';
         t.appendChild(i);

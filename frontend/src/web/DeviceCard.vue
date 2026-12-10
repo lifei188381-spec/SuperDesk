@@ -10,7 +10,7 @@ import { osKind, OS_LABEL } from './icons';
 import { wantWall, wallOf } from './walls';
 import SvgIcon from './SvgIcon.vue';
 import OsCover from '@/common/OsCover.vue';
-import ReachTag from '@/common/ReachTag.vue';
+import StateTag from '@/common/StateTag.vue';
 
 const props = defineProps({ d: { type: Object, required: true }, waking: Boolean, tick: { type: Number, default: 0 } });
 const emit = defineEmits(['connect', 'wake', 'fav', 'copy', 'pass']);
@@ -19,7 +19,6 @@ const os = computed(() => osKind(props.d.platform));
 const wall = computed(() => wallOf(props.d));
 // 别人的设备：对方版本太旧就不支持凭密码访问
 const blocked = computed(() => (props.d.online && (props.d.guestOk === false || props.d.gp === false) ? '对方的客户端版本太旧，请让对方先升级' : ''));
-const stateText = computed(() => (props.d.self ? '本机' : props.d.online ? '在线' : '离线'));
 const owner = computed(() => (props.d.mine ? '' : props.d.admin ? '管理员可见' : props.d.tag || '别人的设备'));
 // 组网：开着时显示虚拟 IP 和它开放的网段（协议 9.6）。只是显示：开放 / 关闭只能在那台设备自己的客户端或本机管理页里改
 const mesh = computed(() => (props.d.netOn && props.d.vip ? '组网 ' + props.d.vip + ((props.d.subnets || []).length ? ' · 开放 ' + props.d.subnets.join('、') : '') : ''));
@@ -57,7 +56,7 @@ watch(seen, (v) => { if (!v) return; wantWall(props.d); wallT = setInterval(() =
       <img v-if="wall" :src="wall" alt="" decoding="async" draggable="false">
       <os-cover v-else :os="os" />
       <div class="shade"></div>
-      <span class="state"><span class="dot" :class="{ on: d.online }"></span>{{ stateText }}</span>
+      <state-tag class="state" :d="d" :self="d.self" />
       <button type="button" class="fav" :class="{ on: d.fav }" :title="d.fav ? '取消收藏' : '收藏'" :aria-label="d.fav ? '取消收藏' : '收藏'" :aria-pressed="d.fav" @click="emit('fav')"><svg-icon name="star" :size="17" /></button>
       <span class="os-badge" :title="OS_LABEL[os]"><svg-icon :name="os" :size="14" />{{ OS_LABEL[os] }}</span>
     </div>
@@ -65,7 +64,6 @@ watch(seen, (v) => { if (!v) return; wantWall(props.d); wallT = setInterval(() =
       <div class="t1">
         <b class="ell" :title="d.remark && d.name && d.remark !== d.name ? d.title + '（设备名：' + d.name + '）' : d.title">{{ d.title }}</b>
         <span v-if="d.version" class="ver">v{{ d.version }}</span>
-        <reach-tag :d="d" />
         <span v-if="owner" class="chip">{{ owner }}</span>
       </div>
       <div class="t2">
@@ -110,9 +108,8 @@ watch(seen, (v) => { if (!v) return; wantWall(props.d); wallT = setInterval(() =
 .dc:hover .cover .oscv{transform:scale(1.04)}
 .dc.off .cover img,.dc.off .cover .oscv{filter:grayscale(.85) brightness(.55)}
 .dc.off .cover{color:rgba(255,255,255,.2)}
-.state{position:absolute;left:10px;top:10px;display:inline-flex;align-items:center;gap:6px;padding:2px 10px 2px 8px;border-radius:999px;background:rgba(10,12,16,.62);color:#fff;font-size:12px;line-height:1.6;backdrop-filter:blur(6px);-webkit-backdrop-filter:blur(6px)}
-.state .dot{width:8px;height:8px;background:#9aa1ab;box-shadow:none}
-.state .dot.on{background:#40c057;box-shadow:0 0 6px rgba(64,192,87,.8)}
+/* 在线状态和直连 / 中继合在一起（StateTag），叠在封面左上角 */
+.state{position:absolute;left:10px;top:10px}
 .fav{position:absolute;right:8px;top:8px;width:30px;height:30px;border-radius:50%;border:0;display:flex;align-items:center;justify-content:center;background:rgba(10,12,16,.5);color:rgba(255,255,255,.82);cursor:pointer;opacity:0;transition:opacity .15s,background .15s,color .15s,transform .15s;backdrop-filter:blur(6px);-webkit-backdrop-filter:blur(6px)}
 .dc:hover .fav,.fav.on,.fav:focus-visible{opacity:1}
 .fav:hover{background:rgba(10,12,16,.75);transform:scale(1.08)}

@@ -6,7 +6,7 @@ import { st, loggedIn, selfId, select, toggleFold } from '../store';
 import { grouped, cur } from '../devices';
 import { fmtCode, ago } from '@/common/fmt';
 import DevicePane from '../components/DevicePane.vue';
-import ReachTag from '@/common/ReachTag.vue';
+import StateTag from '@/common/StateTag.vue';
 
 const tnCount = (id) => (st.t ? st.t.tunnels.filter((x) => x.device === id).length : 0);
 // 经另一台设备桥接上线的子内网设备，折叠到它的桥接点下面
@@ -59,11 +59,10 @@ onBeforeUnmount(() => ro?.disconnect());
             <div v-if="r.head" class="tg" @click="toggleFold(r.key)"><i>{{ r.closed ? '▸' : '▾' }}</i><span>{{ r.title }}</span></div>
             <div v-else class="tr" :class="{ off: !r.d.online || r.d.unk, on: cur && r.d.id === cur.id, child: r.child }" :title="tip(r.d)" @click="open(r.d.id)">
               <i class="fold" @click.stop="r.kids && toggleFold('d:' + r.d.id)">{{ r.kids ? (st.folded.has('d:' + r.d.id) ? '▸' : '▾') : '' }}</i>
-              <span class="dot" :class="{ on: r.d.online && !r.d.unk }" :title="r.d.unk ? '没登录，不知道在不在线' : r.d.online ? '在线' : '离线'"></span>
+              <state-tag class="sdot" variant="dot" :d="r.d" :self="r.d.id === selfId" :unk="r.d.unk" />
               <div class="body">
                 <div class="l1">
                   <span class="tn1">{{ (r.d.remark || r.d.name) + (r.d.id === selfId ? '（本机）' : '') }}</span>
-                  <reach-tag v-if="r.d.id !== selfId && !r.d.unk" :d="r.d" />
                   <span v-if="r.kids" class="muted" :title="r.kids + ' 台子内网设备'">+{{ r.kids }}</span>
                   <span v-if="tnCount(r.d.id)" class="cnt" title="隧道数">{{ tnCount(r.d.id) }}</span>
                   <span v-if="when(r.d)" class="muted w" :title="r.d.last ? '上次连接' : ''">{{ when(r.d) }}</span>
@@ -99,8 +98,8 @@ onBeforeUnmount(() => ro?.disconnect());
 .tr:hover{background:var(--hover)}
 .tr.on{background:rgba(163,41,49,.16)}
 .tr.child{margin-left:18px}
-.dot{width:9px;height:9px;border-radius:50%;background:#5c6570;flex:none;margin-top:6px}
-.dot.on{background:var(--ok);box-shadow:0 0 6px rgba(47,179,68,.6)}
+/* 圆点：绿 = 在线能直连，橙 = 在线但会走中继，灰 = 离线（StateTag） */
+.sdot{margin-top:2px}
 .body{min-width:0;flex:1}
 .l1{display:flex;align-items:baseline;gap:6px}
 .tn1{flex:1;font-weight:600;font-size:13.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}

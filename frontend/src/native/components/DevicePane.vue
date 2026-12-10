@@ -29,7 +29,7 @@ import { toast } from '@/common/theme';
 import { fmtCode, ago, OSFULL } from '@/common/fmt';
 import TunnelList from './TunnelList.vue';
 import WolSetup from '@/common/WolSetup.vue';
-import ReachTag from '@/common/ReachTag.vue';
+import StateTag from '@/common/StateTag.vue';
 
 const props = defineProps({ d: { type: Object, required: true } });
 const d = computed(() => props.d);
@@ -239,8 +239,7 @@ watch(() => wallCache.get(d.value.id), () => loadBg());
                 <div v-for="r in tipRows" :key="r[0]" class="pr"><span>{{ r[0] }}</span><span>{{ r[1] }}</span></div>
               </div>
             </span>
-            <span class="pill" :class="{ ok: d.online && !d.unk }">{{ isSelf ? '本机' : d.unk ? '状态未知' : d.online ? '在线' : '离线' }}</span>
-            <reach-tag v-if="!isSelf && !d.unk" :d="d" />
+            <state-tag :d="d" :self="isSelf" :unk="d.unk" />
           </div>
           <div class="info">{{ info }}</div>
         </div>
