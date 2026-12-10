@@ -250,6 +250,7 @@ html.extend #bar, html.extend #bar-handle { display: none !important; }
 #hud-ico[data-l="2"] rect:nth-child(-n+2) { fill: #ffb340; }
 #hud-ico[data-l="1"] rect:nth-child(-n+1) { fill: #ff6b6b; }
 #hud-ico .relay { color: #ffb340; }
+#hud-ico .lan { color: #4cd9a0; }
 /* 详情面板：宽度固定，不随内容变；只在点了图标（#hudw.open）时显示，不再悬停弹出 */
 #hud { display: none; position: absolute; top: calc(100% + 8px); right: 0; box-sizing: border-box; width: 300px; max-width: calc(100vw - 16px);
   padding: 10px 14px; border-radius: 12px; background: rgba(12, 16, 22, 0.86); color: #e6edf3;
