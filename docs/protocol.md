@@ -303,6 +303,17 @@ auth = { v: 1, pub: <新公钥>, sig: <新钥匙对 "sd1-handshake-answer\n<sid>
 
 参考实现：`native/src/signaling.rs` 的 `normalize_ice_extra` / `parse_ice_extra` / `parse_ice`，`web/app.js` 的 `iceOwn` / `iceAll`。
 
+### 5.3 网络可达性与设备列表上的“直连 / 中继”（规范 5.4）
+
+为什么要：走服务器中继会按档位限速（5.1），用户想在连接前就知道对方能不能直连。
+
+- **被控端**（`native/src/reach.rs`，所有版本都有，含 Linux 服务器版和 Windows 7 兼容版）：拿到服务器下发的 STUN 后测一次，之后每 30 分钟一次，每 30 秒看一眼网卡地址、变了马上重测。测法：同一个 UDP 端口向服务器下发的 STUN 和两台公共 STUN（`stun.chat.bilibili.com`、`stun.hitv.com`、`stun.l.google.com:19302`，凑够两台不同 IP 就停）问映射地址（`bridge_turn::nat_probe`），按规范 5.4 的表分出 `open / easy / hard / unknown`，另看有没有 `2000::/3` 的 IPv6。借桥上线的不测：桥带精简中继（桥的路由器适合打洞）算 `easy`，否则 `hard`。注册消息里带当时的结论（刚启动还没测完是 `null`），之后变了发 `reach` 消息。联调自检 `--bridge-turn-test` 打印的“路由器适合打洞”是同一套测法（只比两台的映射）。
+- **服务器**（`server/index.js` 的 `normReach`）：存进在线设备的 `info.reach`，随设备列表下发（字段 `reach`，离线为 `null`）；变了重发列表，一条连接最多理会 60 次。诊断库里记 `host.reach` 事件，环境指纹里有 `reach`。
+- **控制端**（网页控制台、客户端界面共用 `frontend/src/common/reach.js`；远控舞台首页 `web/app.js` 的 `reachTag`）：
+  - 本机这一端：用两台 STUN 建一个空的 RTCPeerConnection，看同一个本地端口的两个公网映射端口是否相同（`hard` / 不是 `hard`），一个页面只测一次（结果缓存 30 分钟）。浏览器拿不到本机网卡地址，所以不区分 `open` 和 `easy`。
+  - 本机最近一次连这台设备实际走的通路（远控舞台在连接信息里判定，存 localStorage `sd_path`：`{ <设备码>: { p: 'direct'|'relay', at } }`，7 天内有效；手动“固定走中继”的不记）。
+  - 显示：最近实测过的以实测为准；否则设备 `open` → 直连，两端都不是 `hard` → 直连，否则中继；设备没报（老版本）不显示。显示“中继”时旁边一个提示图标：“远控将会走服务器中继，会受中继服务器带宽限制速率”（本机网络是原因时另加一句）。
+
 ## 6. 远控通道（现状已实现，尚未冻结为标准）
 
 媒体：一路视频（H.264 / H.265，控制端要了且设备能硬件编时用 AV1；两头都是 HDR 屏且设备能编 10 位时按 HDR10 发，见规范）、一路音频（Opus）。数据通道按 `label` 区分：

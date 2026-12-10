@@ -38,15 +38,17 @@ test('有账号、不开放免登录：除免登录的两条跳过，其余全�
     const rs = await run({ site: s.base, hostKey: s.hostKey, username: 'admin', password: s.pw, turnSecret: s.turnSecret });
     assert.deepStrictEqual(rs.filter((r) => r.status === 'fail').map((r) => `${r.id}：${r.detail}`), []);
     assert.deepStrictEqual(rs.filter((r) => r.status === 'skip').map((r) => r.id), ['P-11']);
+    assert.strictEqual(rs.find((r) => r.id === 'P-18').status, 'pass');
     assert.ok(rs.length >= 16, '条数不对：' + rs.map((r) => r.id).join(' '));
   } finally { s.stop(); }
 });
 
-test('开放免登录、公布接入密钥、不给账号：全过', async () => {
+test('开放免登录、公布接入密钥、不给账号：除要账号的 P-18 跳过，其余全过', async () => {
   const s = await startServer({ guest: true, publishKey: true });
   try {
     const rs = await run({ site: s.base, turnSecret: s.turnSecret });
-    assert.deepStrictEqual(brief(rs), []);
+    assert.deepStrictEqual(brief(rs.filter((r) => r.id !== 'P-18')), []);
+    assert.strictEqual(rs.find((r) => r.id === 'P-18').status, 'skip');
   } finally { s.stop(); }
 });
 

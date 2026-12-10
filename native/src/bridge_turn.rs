@@ -202,21 +202,30 @@ async fn resolve(hostport: &str) -> Option<SocketAddr> {
 /// 这台机器的路由器是不是“对不同目的地用同一个映射”：同一个端口向两台不同的 STUN 服务器问，两边看到的公网端口一样才算。
 /// 只有这样，向服务器问来的公网地址对控制端才同样有效。问不到两台就当作不满足
 pub async fn nat_friendly(stun: &[String]) -> bool {
-    let Ok(sock) = UdpSocket::bind("0.0.0.0:0").await else { return false };
-    let mut seen: Vec<(IpAddr, SocketAddr)> = Vec::new();
+    let (_, seen) = nat_probe(stun).await;
+    seen.len() >= 2 && seen[0] == seen[1]
+}
+
+/// 从同一个端口向最多两台不同 IP 的 STUN 服务器问公网映射地址。
+/// 返回（解析出地址的服务器个数，问到的映射地址，按应答顺序）。reach.rs 据此判断能不能打洞
+pub async fn nat_probe(stun: &[String]) -> (usize, Vec<SocketAddr>) {
+    let Ok(sock) = UdpSocket::bind("0.0.0.0:0").await else { return (0, vec![]) };
+    let mut tried: Vec<IpAddr> = Vec::new();
+    let mut seen: Vec<SocketAddr> = Vec::new();
     for s in stun {
         let Some(server) = resolve(s).await else { continue };
-        if seen.iter().any(|(ip, _)| *ip == server.ip()) {
+        if tried.contains(&server.ip()) {
             continue;
         }
+        tried.push(server.ip());
         if let Some(m) = mapped(&sock, server, Duration::from_millis(600)).await {
-            seen.push((server.ip(), m));
+            seen.push(m);
             if seen.len() >= 2 {
                 break;
             }
         }
     }
-    seen.len() >= 2 && seen[0].1 == seen[1].1
+    (tried.len(), seen)
 }
 
 // ---------------- 中继本体 ----------------

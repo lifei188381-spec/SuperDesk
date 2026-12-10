@@ -195,6 +195,7 @@ class Device extends Peer {
    * @param {string[]} [o.caps] 另外要报的能力位（gpake1、norelay 总是报）
    * @param {string[]} [o.rawCaps] 原样报这些能力位（只给测试装旧版本用）；o.ident = false 不带身份证明
    * @param {object} [o.extra]  注册消息里另外要带的字段（规范之外的，如 os、arch）
+   * @param {{nat: 'open'|'easy'|'hard'|'unknown', v6: boolean}} [o.reach] 网络可达性（规范 5.4）；还没测出来就不给，测出来后用 setReach 报
    */
   constructor(o) {
     super();
@@ -211,7 +212,7 @@ class Device extends Peer {
       try {
         const { ws, ok } = await enter(o.ws, {
           type: 'host', key: o.hostKey, id: this.id, secret: this.secret, name: o.name || 'SuperDesk SDK', platform: o.platform || process.platform, version: o.version || '0.0.0',
-          caps: o.rawCaps || [...new Set(['gpake1', 'norelay', ...(o.caps || [])])], ...(o.ident === false ? {} : { ident: identity.registerProof(this.key, this.id) }), ...(o.extra || {}),
+          caps: o.rawCaps || [...new Set(['gpake1', 'norelay', ...(o.caps || [])])], ...(o.ident === false ? {} : { ident: identity.registerProof(this.key, this.id) }), ...(o.reach ? { reach: o.reach } : {}), ...(o.extra || {}),
         });
         this.okMsg = ok;
         this._attach(ws, ok);
@@ -224,6 +225,11 @@ class Device extends Peer {
         this.emit('id', this.id);
       }
     }
+  }
+  /** 网络可达性变了（规范 5.4）：报给服务方。在线时马上发，并记下来，重新上线时带在注册消息里 */
+  setReach(r) {
+    this.o.reach = r && { nat: r.nat, v6: r.v6 === true };
+    if (this.o.reach) this.send({ type: 'reach', ...this.o.reach });
   }
   _message(m) {
     if (m.type === 'pair') {
