@@ -740,7 +740,9 @@ impl DdaCapture {
         if !hdr.is_empty() {
             log::info!("显示器处于 HDR 模式：{hdr}");
         }
-        crate::cursor::set_in_frame(false, "重建桌面复制，重新判定");
+        // 软件指针的判定不在这里清掉：它是这台机器的性质（没接鼠标），重建采集不会改变它；
+        // 以前这里一清，改用 WGC 取帧（重建后不再走桌面复制的判定）后指针就又画回画面里了。
+        // 真接上了鼠标，桌面复制下一次报“指针可见”时会撤销（check_soft_cursor）
         Ok(Self {
             device,
             context,

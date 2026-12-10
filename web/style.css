@@ -242,8 +242,8 @@ html.extend #bar, html.extend #bar-handle { display: none !important; }
 #hud-ico { margin-left: auto; width: max-content; display: flex; align-items: center; gap: 6px; padding: 5px 8px; border-radius: 9px; background: rgba(12, 16, 22, 0.5);
   color: #e6edf3; font: 11.5px/1 ui-monospace, Menlo, Consolas, monospace; cursor: pointer; opacity: .72; transition: opacity .15s; backdrop-filter: blur(6px); -webkit-backdrop-filter: blur(6px); }
 #hud-ico:hover, #hudw.open #hud-ico { opacity: 1; }
-/* 延时那段字给固定宽度（按“中继 999ms”留）：1ms → 120ms 位数变了，左边的工具按钮不跟着挪 */
-#hud-tag { display: inline-block; min-width: calc(2em + 6ch); text-align: left; white-space: nowrap; }
+/* 延时那段字给固定宽度（按“公网直连 999ms”留）：1ms → 120ms 位数变了，左边的工具按钮不跟着挪 */
+#hud-tag { display: inline-block; min-width: calc(4em + 6ch); text-align: left; white-space: nowrap; }
 #hud-ico rect { fill: rgba(255,255,255,.28); }
 #hud-ico[data-l="4"] rect { fill: #4cd9a0; }
 #hud-ico[data-l="3"] rect:nth-child(-n+3) { fill: #a9e34b; }
@@ -575,3 +575,16 @@ html:not(.mobile) .bar:has(#r-tabs:not([hidden])) { border-bottom: 2px solid var
 .bar .q-live { display: flex; flex-direction: column; gap: 2px; margin-top: 1px; padding: 8px 2px 1px; border-top: 1px solid var(--line); font-size: 12px; line-height: 1.5; color: var(--muted); white-space: normal; font-variant-numeric: tabular-nums; }
 .bar .q-live[hidden] { display: none; }
 .bar .q-live .warn { color: #ffb340; }
+
+/* 中继用量条：一根条，本月之前用掉的（蓝）+ 这次用掉的（绿）叠在一起，剩下是空槽；不限量画条纹 */
+#hud .relay-meter p { margin: 0; display: flex; align-items: center; justify-content: space-between; gap: 8px; white-space: nowrap; }
+#hud .relay-meter .rm-title span:first-child { color: #ffb340; font-weight: 600; }
+#hud .relay-meter > i { display: flex; height: 10px; margin: 4px 0 3px; border-radius: 5px; background: rgba(255,255,255,.12); overflow: hidden; }
+#hud .relay-meter > i b { height: 100%; transition: width .6s ease; }
+#hud .relay-meter > i b.before { background: #4c8dff; }
+#hud .relay-meter > i b.sess { background: #4cd9a0; }
+#hud .relay-meter > i.free { background: repeating-linear-gradient(90deg, rgba(76,217,160,.35) 0 6px, rgba(76,217,160,.12) 6px 12px); }
+#hud .relay-meter .rm-legend { font-size: 11.5px; color: #9aa7b4; }
+#hud .relay-meter .rm-legend em { display: inline-block; width: 8px; height: 8px; margin-right: 4px; border-radius: 2px; background: rgba(255,255,255,.18); vertical-align: 0; }
+#hud .relay-meter .rm-legend em.before { background: #4c8dff; }
+#hud .relay-meter .rm-legend em.sess { background: #4cd9a0; }

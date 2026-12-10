@@ -259,6 +259,14 @@ const bgCaused = () => document.hidden || Date.now() - visibleAt < 5000;
 let ice = [], relayInfo = null;
 // 档位里的“控制端多久没操作自动暂停画面”（分钟，null = 不暂停）：服务器在 ok / plan 消息里给，只对走中继的会话生效
 let idlePauseMin = null;
+// 走中继时连接信息面板里显示的档位限速和流量（服务器 usage-mine 接口，走中继期间每 10 秒问一次）
+let relayPlan = null, relayPlanAt = 0;
+function pollRelayPlan(on) {
+  if (!on || ANON || !sigReady || Date.now() - relayPlanAt < 10000) return;
+  relayPlanAt = Date.now();
+  sigCall({ type: 'usage-mine', days: 1 }).then((v) => { relayPlan = v; }, () => {});
+}
+const fmtBytes = (b) => (b >= 1e9 ? (b / 1e9).toFixed(2) + ' GB' : (b / 1e6).toFixed(b >= 1e8 ? 0 : 1) + ' MB');
 const setIdlePause = (v) => { idlePauseMin = v == null ? null : Number(v) || null; };
 // 对方那一侧走的是我们服务器的中继：对端地址是中继的 IP（或浏览器拿不到地址）且端口落在中继端口段里
 function viaOurRelay(rc) {
@@ -1830,7 +1838,7 @@ const remote = (() => {
   async function stats() {
     if (!pc) return;
     const rep = await pc.getStats();
-    let fps = 0, bytes = 0, rtt = null, relay = false, w = 0, h = 0, decoded = null, extra = {}, exit = '', chan = null, hwDec;
+    let fps = 0, bytes = 0, rtt = null, relay = false, lan = false, w = 0, h = 0, decoded = null, extra = {}, exit = '', chan = null, hwDec;
     // 当前实际在用的那条通路：以传输层选中的为准。不能要求它的状态是“通”——线路抖动时状态会暂时变成“探测中”，
     // 以前那样写会在中继线路丢包时把“中继”误显示成“直连”
     let selId = null;
@@ -1847,10 +1855,15 @@ const remote = (() => {
       } else if (r.type === 'candidate-pair' && (selId ? r.id === selId : r.nominated)) {
         rtt = r.currentRoundTripTime;
         const lc = rep.get(r.localCandidateId), rc = rep.get(r.remoteCandidateId);
-        relay = (lc && lc.candidateType === 'relay') || (rc && rc.candidateType === 'relay') || viaOurRelay(rc);
+        // 固定走中继时浏览器只许用中继地址（iceTransportPolicy: 'relay'），一定是中继。
+        // 有的内核（Safari / 客户端内嵌的 WebKit）把本端的中继地址报成 prflx（端口是中继端口），只看类型会误判成直连
+        relay = forceRelay || (lc && lc.candidateType === 'relay') || (rc && rc.candidateType === 'relay') || viaOurRelay(rc) || viaOurRelay(lc);
         // 本端被对方看到的出口地址：正常应该是自己宽带的公网地址；如果是个陌生地址，说明流量被代理绕走了
         exit = (lc && (lc.address || lc.ip)) || '';
         // 连接信息面板用：走的是 UDP 还是 TCP，两端的地址
+        // 局域网：没走中继，且两端地址都是内网地址（对端地址被浏览器隐藏时，看它是不是本机网卡地址 host）
+        const ra = (rc && (rc.address || rc.ip)) || '';
+        lan = !relay && !!exit && lanAddr(exit) && (ra ? lanAddr(ra) : !!rc && rc.candidateType === 'host');
         chan = { proto: (lc && (lc.relayProtocol || lc.protocol)) || 'udp', local: exit, remote: (rc && (rc.address || rc.ip)) || '' };
         if (!relay) { lastExit = `${exit || '?'}（${(lc && lc.candidateType) || '?'}）`; lastRemote = `${(rc && (rc.address || rc.ip)) || '?'}（${(rc && rc.candidateType) || '?'}）`; }
       }
@@ -1942,7 +1955,8 @@ const remote = (() => {
     }
     const mbps = last ? ((bytes - last) * 8) / 1e6 : 0;
     last = bytes;
-    const path = relay ? '中继' : '直连';
+    // 三种通路：局域网 / 公网直连（打洞） / 公网中继（经服务器）
+    const path = relay ? '公网中继' : lan ? '局域网' : '公网直连';
     const hs = hstat && Date.now() - hstat.at < 6000 ? { ...hostInfo, ...hstat } : null;
     // 连接信息面板：顶上一行网络延时，下面分三段（画面 / 连接 / 编码），只列看得懂、用得上的。
     // 被控端上报的数据优先（发送码率、丢包、往返、编码耗时），浏览器这边补收到的帧率、解码方式、通道
@@ -1962,6 +1976,24 @@ const remote = (() => {
       // 走的是 IPv6（对端地址带冒号）：标出来，方便看 IPv6 打洞有没有起作用
       ['通道', `${(chan ? chan.proto : 'udp').toUpperCase()} ${path}${chan && !relay && /:.*:/.test(chan.remote || '') ? '（IPv6）' : ''}${forceRelay ? '（已固定）' : ''}`, relay ? 'warn' : ''],
     ];
+    // 走中继：档位的限速和流量画成能量管（见下面 meter），否则看不出码率被限住了，也看不出用了多少流量
+    pollRelayPlan(relay);
+    let meter = null;
+    if (relay && relayPlan) {
+      const rp = relayPlan, cap = rp.exempt ? null : rp.relayKbps;
+      const live = (rp.live || []).filter((x) => x.active);
+      const rateK = live.length ? live.reduce((a, x) => a + x.rate, 0) * 8 / 1000 : (hs ? hs.kbps : mbps * 1000);
+      const quota = !rp.exempt && rp.limits && rp.limits.relayGBMonth != null ? rp.limits.relayGBMonth * 1e9 : null;
+      const month = (rp.usage && rp.usage.relay) || 0;
+      const sess = live.reduce((a, x) => a + x.total, 0);
+      // 一根用量条：本月之前用掉的一种颜色、这次用掉的另一种颜色叠在一起，剩下的是空槽；速率写在标题行
+      meter = {
+        title: `中继 · ${rp.exempt ? '不限（管理员）' : rp.planName || '档位'}${rp.relayOver ? ' · 本月已超，降速' : ''}`,
+        rate: cap ? `${bw(rateK)} / ${bw(cap)}` : `${bw(rateK)}`,
+        rateHigh: cap ? rateK >= cap * 0.8 : false,
+        quota, before: Math.max(0, month - sess), sess, month, gb: quota ? rp.limits.relayGBMonth : null,
+      };
+    }
     if (chan && chan.local) link.push(['本端地址', chan.local]);
     if (chan && chan.remote) link.push(['对端地址', chan.remote]);
     if (hs && hs.ver) link.push(['对方版本', hs.ver]);
@@ -2035,7 +2067,25 @@ const remote = (() => {
       }
       return g;
     };
-    hud.replaceChildren(head, ...[pic, link, codec].filter((x) => x.length).map(sec));
+    // 中继能量管：每根管子按“用了上限的几成”填色，八成以上变橙、满了变红；没有上限的只写数
+    const meterSec = () => {
+      const g = document.createElement('div');
+      g.className = 'sec relay-meter';
+      const t = document.createElement('p'), tn = document.createElement('span'), tr = document.createElement('span');
+      t.className = 'rm-title'; tn.textContent = meter.title; tr.textContent = meter.rate; if (meter.rateHigh) tr.className = 'warn';
+      t.append(tn, tr);
+      const tube = document.createElement('i');
+      const seg = (cls, v) => { const b = document.createElement('b'); b.className = cls; b.style.width = ((meter.quota ? Math.min(1, v / meter.quota) : 0) * 100).toFixed(2) + '%'; return b; };
+      if (meter.quota) tube.append(seg('before', meter.before), seg('sess', meter.sess)); else tube.className = 'free';
+      const lg = document.createElement('p');
+      lg.className = 'rm-legend';
+      const left = meter.quota ? Math.max(0, meter.quota - meter.month) : null;
+      lg.innerHTML = `<span><em class="before"></em>本月 ${fmtBytes(meter.before)}</span><span><em class="sess"></em>本次 ${fmtBytes(meter.sess)}</span>` +
+        (meter.quota ? `<span><em></em>剩 ${fmtBytes(left)} / ${meter.gb} GB</span>` : '<span>不限量</span>');
+      g.append(t, tube, lg);
+      return g;
+    };
+    hud.replaceChildren(head, ...[pic, link, codec].filter((x) => x.length).map(sec), ...(meter ? [meterSec()] : []));
     if (hudNote) { const n = document.createElement('div'); n.className = 'note'; n.textContent = hudNote; hud.append(n); }
     {
       // 诊断模式开关：卡片每秒重画，所以用“按下”而不是“点击”来响应
@@ -2054,13 +2104,13 @@ const remote = (() => {
       };
       hud.append(t);
     }
-    // 右上角的信号图标：按丢包和往返时间分四档；走中继时旁边标一个“中继”
+    // 右上角的信号图标：按丢包和往返时间分四档；旁边标通路：局域网 / 公网直连 / 公网中继
     {
       const loss = hs ? hs.loss : null, r = hs && hs.rtt ? hs.rtt : rtt == null ? null : Math.round(rtt * 1000);
       const lv = loss == null && r == null ? 0 : (loss || 0) < 1 && (r || 0) < 80 ? 4 : (loss || 0) < 3 && (r || 0) < 150 ? 3 : (loss || 0) < 8 && (r || 0) < 300 ? 2 : 1;
       $('#hud-ico').dataset.l = lv;
-      const tag = (relay ? '中继 ' : '直连 ') + (r == null ? '' : r + 'ms');
-      $('#hud-tag').textContent = tag; $('#hud-tag').className = relay ? 'relay' : '';
+      const tag = path + ' ' + (r == null ? '' : r + 'ms');
+      $('#hud-tag').textContent = tag; $('#hud-tag').className = relay ? 'relay' : lan ? 'lan' : '';
       // 窗口标题也带上连接状态（Windows 上显示在系统标题栏里；macOS 的标题栏由本页自己画，不显示这行字）
       if (EMBED && lastDev) { const t = shownName(lastDev) + ' · ' + tag.trim(); if (document.title !== t) document.title = t; }
       $('#hudw').hidden = false;
