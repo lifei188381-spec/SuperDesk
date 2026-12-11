@@ -2089,6 +2089,8 @@ struct MfEncoder {
     index: i64,
     hardware: bool,
     seq_header: Vec<u8>,
+    /// AV1 的序列头（从带了它的关键帧里记下来，或者从格式描述里取），补给没带序列头的关键帧，见 av1obu
+    av1_seq: Vec<u8>,
     /// 编码器的名字，以及它对“固定码率、目标码率”这两项设置的回读结果（排查“码率上不去、画面一直糊”用）
     name: String,
     readback: String,
@@ -2626,6 +2628,7 @@ impl MfEncoder {
                 index: 0,
                 hardware,
                 seq_header: Vec::new(),
+                av1_seq: Vec::new(),
                 name: String::new(),
                 readback,
                 format,
@@ -2754,6 +2757,18 @@ impl MfEncoder {
                 let mut data = std::slice::from_raw_parts(p, len as usize).to_vec();
                 buf.Unlock()?;
                 let key = sample.GetUINT32(&MFSampleExtension_CleanPoint).unwrap_or(0) == 1;
+                // AV1：Intel 的编码器按 IVF 文件格式包了一层，去掉；没带序列头的关键帧补上（见 av1obu）
+                if self.av1 {
+                    if key && self.av1_seq.is_empty() {
+                        if self.seq_header.is_empty() {
+                            self.refresh_seq_header();
+                        }
+                        if let Some(s) = super::av1obu::seq_from_config(&self.seq_header) {
+                            self.av1_seq = s;
+                        }
+                    }
+                    data = super::av1obu::normalize(&data, key, &mut self.av1_seq);
+                }
                 if key && !self.av1 && !has_param_sets(&data, self.format) {
                     if self.seq_header.is_empty() {
                         self.refresh_seq_header();
@@ -2852,7 +2867,7 @@ fn has_param_sets(d: &[u8], format: Codec) -> bool {
     match format {
         Codec::H264 => has_sps(d),
         Codec::H265 => d.windows(4).any(|w| w[0] == 0 && w[1] == 0 && w[2] == 1 && matches!((w[3] >> 1) & 0x3f, 32 | 33)),
-        // AV1 的关键帧自带序列头（实测 NVIDIA 的编码器如此），没有要补的
+        // AV1 不在这里补：输出时由 av1obu::normalize 去 IVF 包装、给没带序列头的关键帧补上
         Codec::Av1 => true,
     }
 }

@@ -99,7 +99,8 @@ onBeforeUnmount(() => ro?.disconnect());
 .tr.on{background:rgba(163,41,49,.16)}
 .tr.child{margin-left:18px}
 /* 圆点：绿 = 在线能直连，橙 = 在线但会走中继，灰 = 离线（StateTag） */
-.sdot{margin-top:2px}
+/* 圆点框和名字那一行一样高（13.5px × 行高 1.6），竖直居中，跟名字对齐 */
+.sdot{height:21.6px}
 .body{min-width:0;flex:1}
 .l1{display:flex;align-items:baseline;gap:6px}
 .tn1{flex:1;font-weight:600;font-size:13.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}

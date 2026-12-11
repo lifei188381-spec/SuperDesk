@@ -64,9 +64,7 @@ impl Diag {
 
 /// 每 2 秒报一次各条候选通路的状态（哪对地址在试、通没通、收发了多少）
 async fn diag_loop(pc: Arc<dyn PeerConnection>, diag: Diag, stop: Arc<AtomicBool>) {
-    use rtc::statistics::report::RTCStatsReportEntry;
     use rtc::statistics::StatsSelector;
-    let brief = |v: &Value| format!("{} {}:{}", v["candidateType"].as_str().unwrap_or("?"), v["address"].as_str().unwrap_or("?"), v["port"]);
     // 会话开始前 1 分钟内的报错也带上（序号从 0 起，第一次会把缓冲里现有的都发出去）
     let mut seen = 0u64;
     while !stop.load(Ordering::Relaxed) {
@@ -80,34 +78,9 @@ async fn diag_loop(pc: Arc<dyn PeerConnection>, diag: Diag, stop: Arc<AtomicBool
         if !lines.is_empty() {
             diag.say("log", json!(lines));
         }
+        // 候选地址的类型和地址由 rtcpath 统一去查（统计里编号带前缀，直接查会全是空的）
         let report = pc.get_stats(Instant::now(), StatsSelector::None).await;
-        let mut cands = std::collections::HashMap::new();
-        let mut pairs = Vec::new();
-        for e in report.iter() {
-            match e {
-                RTCStatsReportEntry::LocalCandidate(c) | RTCStatsReportEntry::RemoteCandidate(c) => {
-                    if let Ok(v) = serde_json::to_value(c) {
-                        cands.insert(c.stats.id.clone(), brief(&v));
-                    }
-                }
-                RTCStatsReportEntry::IceCandidatePair(p) => pairs.push(p),
-                _ => {}
-            }
-        }
-        let list: Vec<Value> = pairs
-            .iter()
-            .take(24)
-            .map(|p| {
-                let st = serde_json::to_value(&p.state).unwrap_or(Value::Null);
-                json!({
-                    "l": cands.get(&p.local_candidate_id), "r": cands.get(&p.remote_candidate_id),
-                    "st": st, "nom": p.nominated,
-                    "tx": p.requests_sent, "rx": p.responses_received, "reqIn": p.requests_received,
-                    "rtt": (p.current_round_trip_time * 1000.0).round(),
-                    "out": p.bytes_sent, "in": p.bytes_received,
-                })
-            })
-            .collect();
+        let list = crate::rtcpath::pairs_brief(&report, 24);
         diag.say("pairs", json!(list));
     }
 }
@@ -1259,11 +1232,17 @@ async fn input_loop(
                             f.want(w);
                         }
                     }
-                    // 手动开关虚拟屏 / 安装虚拟屏驱动（Windows）
+                    // 手动开关虚拟屏 / 安装虚拟屏驱动（Windows）/ 拆掉留着备用的虚拟屏（macOS，unpark）
                     "vd" => {
-                        let (install, on) = (m["install"] == true, m["on"] == true);
+                        let (install, on, unpark) = (m["install"] == true, m["on"] == true, m["unpark"] == true);
                         let r = tokio::task::spawn_blocking(move || {
-                            if install { crate::vdisplay::install() } else { crate::vdisplay::set_manual(on) }
+                            if unpark {
+                                crate::vdisplay::remove_spare()
+                            } else if install {
+                                crate::vdisplay::install()
+                            } else {
+                                crate::vdisplay::set_manual(on)
+                            }
                         })
                         .await
                         .unwrap_or_else(|e| Err(e.to_string()));
@@ -1726,6 +1705,14 @@ fn display_info(sel: &crate::displays::Selection, sid_key: &str, error: Option<S
             let id = x["id"].as_str().map(str::to_string).or_else(|| x["id"].as_u64().map(|n| n.to_string())).unwrap_or_default();
             if x["dedi"] != json!(true) && crate::vdisplay::is_virtual(&id) {
                 x["virt"] = json!(true);
+            }
+        }
+    }
+    // 留着备用的虚拟屏（会话结束时没拆的那块）：标 spare，控制端在它的标签上给一个 × 手动拆
+    if let (Some(sp), Some(list)) = (crate::vdisplay::spare_display(), d["displays"].as_array_mut()) {
+        for x in list.iter_mut() {
+            if x["id"].as_str() == Some(sp.as_str()) || x["id"].as_u64().map(|n| n.to_string()) == Some(sp.clone()) {
+                x["spare"] = json!(true);
             }
         }
     }

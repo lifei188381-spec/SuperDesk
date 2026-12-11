@@ -65,6 +65,28 @@ pub fn active_virtual_display() -> Option<String> {
     None
 }
 
+/// 留着备用的那块虚拟屏（macOS：会话结束时不拆、等下一个会话接手的那块），没有就是 None
+pub fn spare_display() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    return mac::parked_id().map(|id| id.to_string());
+    #[allow(unreachable_code)]
+    None
+}
+
+/// 控制端手动拆掉备用的虚拟屏（备用逻辑照旧：不点就一直留着，等下一个会话接手或本机有人解锁时拆）
+pub fn remove_spare() -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        if !mac::has_parked() {
+            return Err("没有备用的虚拟屏".into());
+        }
+        mac::unpark("控制端手动拆除");
+        return Ok(());
+    }
+    #[allow(unreachable_code)]
+    Err("这台设备没有备用的虚拟屏".into())
+}
+
 /// 现在接着的虚拟屏是哪一块，不管它是不是主屏（给屏幕列表打“虚拟屏”标记用）。
 /// `active_virtual_display` 只在它不是主屏时才有值（那是给“点名切过去”用的）；没接真显示器的服务器上虚拟屏就是主屏，
 /// 用那个来打标记就漏了：它显示成“显示器 1”，旁边还多出一个认不出是谁的“虚拟屏 ×”

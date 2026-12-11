@@ -6,7 +6,6 @@ use crate::mux::{self, Mux};
 use crate::tunnel::{apply_signal, new_pc, Handler};
 use crate::{config, update};
 use futures_util::{SinkExt, StreamExt};
-use rtc::statistics::StatsSelector;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -39,7 +38,7 @@ pub struct Def {
 #[derive(Clone)]
 struct Link {
     mux: Arc<Mux>,
-    /// direct 点对点直连 / relay 经 UDP 中继 / tcp 经服务器 TCP 转发
+    /// direct 点对点直连 / relay 经 UDP 中继 / up 已连通但查不出通路 / tcp 经服务器 TCP 转发（rtcpath 判断）
     kind: &'static str,
     /// 对方限时授权的到期时间（Unix 秒）；对方设置了免同意时为空
     until: Option<u64>,
@@ -750,11 +749,9 @@ async fn p2p_inner(device: &str, wait: Duration) -> Result<Link, String> {
         }
     };
 
-    // 走的是直连还是 TURN 中继：看最终选中的那对候选地址里有没有中继类型
-    let report = pc.get_stats(Instant::now(), StatsSelector::None).await;
-    let relayed = report.candidate_pairs().filter(|p| p.nominated).any(|p| {
-        format!("{:?}{:?}", report.get(&p.local_candidate_id), report.get(&p.remote_candidate_id)).contains("Relay")
-    });
+    // 走的是直连还是 TURN 中继：统一由 rtcpath 判断（查不到时不冒充直连）
+    let picked = crate::rtcpath::detect(&pc).await;
+    log::info!("到 {device} 的隧道通道已连通，走{}（本端 {}，对端 {}）", match picked.path { crate::rtcpath::Path::Relay => "中继", crate::rtcpath::Path::Direct => "直连", _ => "未知通路" }, picked.local.brief(), picked.remote.brief());
     let m = Mux::new(tx);
     let m2 = m.clone();
     // 第二阶段：后台维持这条通道，断了就收尾
@@ -781,7 +778,7 @@ async fn p2p_inner(device: &str, wait: Duration) -> Result<Link, String> {
         let _ = out.send(json!({ "type": "end", "sid": sid }).to_string());
         client().inner.lock().unwrap().routes.remove(&sid);
     });
-    Ok(Link { mux: m, kind: if relayed { "relay" } else { "direct" }, until })
+    Ok(Link { mux: m, kind: if picked.path == crate::rtcpath::Path::Unknown { "up" } else { picked.path.word() }, until })
 }
 
 // ---------------- 本地端口 ----------------

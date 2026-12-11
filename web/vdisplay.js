@@ -1,7 +1,7 @@
 // 远端分辨率和虚拟屏。
 // 控制端不再手动改被控端的分辨率：电脑上一律“原始”（以前记下的“跟随窗口 / 自定义”不再生效），
 // 只有落到虚拟屏上的自动适配（手机连上时建同比例的虚拟屏、无线副屏）还会发 fit。画面小了由本机等比放大铺满窗口（app.js 的“适应窗口”）。
-// 虚拟屏的新建 / 关闭在屏幕标签上（app.js 画标签，点了调这里的 vdAdd / vdClose）。
+// 虚拟屏的新建 / 关闭在屏幕标签上（app.js 画标签，点了调这里的 vdAdd / vdClose / vdUnpark）。
 // app.js 只在三处调它：收到被控端 info 时 vdFit.onInfo(m, send)、连接关闭时 vdFit.detach()。
 // 跟随窗口：上报画面区域的 CSS 尺寸 + 设备像素比（窗口停下 400ms 后才发，和上次一样就不发）；
 // 手机：没有“专属屏”这个说法了。连上就请对方建一块和手机画面同比例的虚拟屏（2 倍高清），横竖由菜单里的方向按钮定
@@ -429,6 +429,12 @@ window.vdFit = (() => {
     tx({ t: 'vd', on: false }, 'vd-tab-close');
     say('正在关闭虚拟屏…');
   }
+  // 拆掉对方留着备用的虚拟屏（macOS：上个会话结束时没拆、等下次接手的那块）
+  function vdUnpark() {
+    if (!send) return;
+    tx({ t: 'vd', unpark: true }, 'vd-tab-unpark');
+    say('正在拆掉备用的虚拟屏…');
+  }
   // 装驱动的结果到了（被控端装完才回 info）：装上了就接着打开虚拟屏
   function afterInstall(m) {
     if (!addInstalling || !m.vd) return;
@@ -476,7 +482,7 @@ window.vdFit = (() => {
   sdt('state', 'vd', () => ({ mode: mode(), temp, manual, mobile, extend: isExtend(), attached, lastSent, orient: orient(), kind: hostKind(), installing, space: space(), fixed: store.fixed, stored: store.mode, vd: info && info.vd, cur: info && info.cur, now: info && info.now }));
   return { onInfo, detach, setTemp, setSpace, keepSpace, spaces: SPACES, setPos, setRot, toggleRot, get align() { return typeof store.extAlign === 'number' ? store.extAlign : 0.5; }, get rot() { return store.extRot || 'auto'; }, get pos() { return store.pos || 'right'; }, get space() { return space(); }, get mode() { return mode(); },
     // 屏幕标签上的虚拟屏 ＋ / ×（app.js 用）
-    vdAdd, vdClose, addLook,
+    vdAdd, vdClose, vdUnpark, addLook,
     // 手机方向按钮（mobile.js 用）
     ui, setOrient, onOrient: (f) => orientCbs.push(f), get orient() { return orient(); }, get phone() { return phone(); }, get kind() { return hostKind(); }, get fitting() { return mode() === 'fit'; } };
 })();

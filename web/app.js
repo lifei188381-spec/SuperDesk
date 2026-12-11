@@ -268,11 +268,13 @@ function pollRelayPlan(on) {
 }
 const fmtBytes = (b) => (b >= 1e9 ? (b / 1e9).toFixed(2) + ' GB' : (b / 1e6).toFixed(b >= 1e8 ? 0 : 1) + ' MB');
 const setIdlePause = (v) => { idlePauseMin = v == null ? null : Number(v) || null; };
-// 对方那一侧走的是我们服务器的中继：对端地址是中继的 IP（或浏览器拿不到地址）且端口落在中继端口段里
+// 对方那一侧走的是我们服务器的中继：对端反射地址（prflx）的 IP 就是中继的 IP，端口也在中继端口段里。
+// 必须确认 IP：浏览器藏起地址时只看端口不行——中继端口段和系统随机分的端口重叠，会把直连误判成中继
+// （和客户端 native/src/rtcpath.rs 同一套规则：查不出来就不当中继）。只看对端：本端走中继时本端自己就是 relay 类型
 function viaOurRelay(rc) {
   if (!rc || !relayInfo || rc.candidateType !== 'prflx') return false;
   const ip = rc.address || rc.ip || '', port = rc.port || 0;
-  return port >= relayInfo.min && port <= relayInfo.max && (!ip || relayInfo.ips.includes(ip));
+  return !!ip && relayInfo.ips.includes(ip) && port >= relayInfo.min && port <= relayInfo.max;
 }
 let retry = 0;
 function embedMsg(t, retry) {
@@ -1650,12 +1652,12 @@ const remote = (() => {
         setTimeout(profHost, 0);
       }
       let closable = false;
-      const closeX = () => {
+      const closeX = (spare) => {
         const x = document.createElement('span');
         x.className = 'x';
         x.textContent = '×';
-        x.title = '关闭虚拟屏';
-        x.onclick = (e) => { e.stopPropagation(); vdFit.vdClose(); };
+        x.title = spare ? '拆掉这块备用的虚拟屏' : '关闭虚拟屏';
+        x.onclick = (e) => { e.stopPropagation(); spare ? vdFit.vdUnpark() : vdFit.vdClose(); };
         return x;
       };
       // 虚拟屏（这个会话的那块；没接显示器的机器上虚拟屏就是唯一的屏，也算）：标签上的分辨率能点，直接选一个改（见 resMenu）
@@ -1688,13 +1690,15 @@ const remote = (() => {
         const b = document.createElement('button');
         b.type = 'button';
         // virt：别的会话开的虚拟屏（这个会话不能关它，所以没有 ×）
-        const isVd = d.dedi || d.virt || soleVd;
-        tabTitle(b, isVd ? '虚拟屏' : d.name || (d.primary ? '主屏' : `屏幕 ${i + 1}`), d.w && d.h ? `${d.w}×${d.h}` : '', isVd && resOk ? d : null);
-        b.title = label(d, i) + (d.name ? '（' + d.name + '）' : '');
+        // spare：上一个会话留着备用的虚拟屏（不拆是为了下次不用重建），这里能手动拆
+        const isVd = d.dedi || d.virt || d.spare || soleVd;
+        tabTitle(b, d.spare ? '备用虚拟屏' : isVd ? '虚拟屏' : d.name || (d.primary ? '主屏' : `屏幕 ${i + 1}`), d.w && d.h ? `${d.w}×${d.h}` : '', isVd && !d.spare && resOk ? d : null);
+        b.title = d.spare ? `上一个会话留着备用的虚拟屏 ${d.w}×${d.h}（下次开虚拟屏直接接手，不用重建）。点 × 拆掉` : label(d, i) + (d.name ? '（' + d.name + '）' : '');
         if (d.id === m.cur) b.className = 'on';
         b.onclick = () => { if (d.id !== m.cur) send({ t: 'disp', id: d.id }); };
         // 对方还接着别的显示器时才能关（没接显示器时虚拟屏就是唯一的屏）
         if (d.dedi && vdUi && vd.on && vd.phys) { b.append(closeX()); closable = true; }
+        else if (d.spare && !VIEW) b.append(closeX(true));
         tabs.append(b);
       });
       // 虚拟屏开着、却认不出是哪一块（比如它当上了主屏）：单独给一个“虚拟屏 ×”
@@ -1929,7 +1933,7 @@ const remote = (() => {
         const lc = rep.get(r.localCandidateId), rc = rep.get(r.remoteCandidateId);
         // 固定走中继时浏览器只许用中继地址（iceTransportPolicy: 'relay'），一定是中继。
         // 有的内核（Safari / 客户端内嵌的 WebKit）把本端的中继地址报成 prflx（端口是中继端口），只看类型会误判成直连
-        relay = forceRelay || (lc && lc.candidateType === 'relay') || (rc && rc.candidateType === 'relay') || viaOurRelay(rc) || viaOurRelay(lc);
+        relay = forceRelay || (lc && lc.candidateType === 'relay') || (rc && rc.candidateType === 'relay') || viaOurRelay(rc);
         // 本端被对方看到的出口地址：正常应该是自己宽带的公网地址；如果是个陌生地址，说明流量被代理绕走了
         exit = (lc && (lc.address || lc.ip)) || '';
         // 连接信息面板用：走的是 UDP 还是 TCP，两端的地址

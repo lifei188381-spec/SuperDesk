@@ -270,6 +270,11 @@ pub fn has_parked() -> bool {
     PARKED.lock().unwrap().is_some()
 }
 
+/// 备用的那块虚拟屏的编号（控制端的屏幕标签上标“备用”、给它一个 × 手动拆）
+pub fn parked_id() -> Option<u32> {
+    PARKED.lock().unwrap().as_ref().map(|v| v.id)
+}
+
 /// 拆掉备用的虚拟屏
 pub fn unpark(why: &str) {
     if let Some(v) = PARKED.lock().unwrap().take() {

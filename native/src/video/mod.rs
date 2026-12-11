@@ -12,6 +12,9 @@ use std::time::Duration;
 use std::time::Instant;
 
 pub mod hevcwrap;
+// AV1 码流整理（去 IVF 包装、补序列头）：Windows 的 Media Foundation 编码输出用；纯函数，各平台都编、能测
+#[cfg_attr(not(windows), allow(dead_code))]
+mod av1obu;
 #[cfg(target_os = "macos")]
 mod mac_vt;
 #[cfg(windows)]

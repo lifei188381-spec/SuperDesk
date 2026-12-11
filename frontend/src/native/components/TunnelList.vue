@@ -32,7 +32,8 @@ const APPS = {
   445: ['文件共享（SMB）', 'file', '#f59f00'], 139: ['文件共享（SMB）', 'file', '#f59f00'], 21: ['FTP 文件传输', 'file', '#f59f00'], 5000: ['NAS 管理页', 'web', '#0c8599'], 5001: ['NAS 管理页', 'web', '#0c8599'],
 };
 const appOf = (x) => (x.kind === 'socks' ? ['SOCKS5 代理 · 整个内网', 'net', '#5f3dc4'] : APPS[Number(String(x.target).split(':').pop())] || ['端口转发', 'plug', '#868e96']);
-const LINK = { direct: ['点对点直连', 'ok'], relay: ['经 UDP 中继', 'warn'], tcp: ['经服务器转发', 'warn'] };
+// up：已连通但查不出走的哪条路（不冒充直连；通路判断统一在 native/src/rtcpath.rs）
+const LINK = { direct: ['点对点直连', 'ok'], relay: ['经 UDP 中继', 'warn'], tcp: ['经服务器转发', 'warn'], up: ['已连通', 'ok'] };
 const status = (x) => (x.waiting ? ['等待对方同意…', 'wait'] : x.error ? ['出错：' + x.error, 'fail'] : !x.online ? ['设备离线', 'fail'] : LINK[x.link] || ['空闲，用到时自动连接', '']);
 const line2 = (x) => { const [txt] = status(x); return appOf(x)[0] + ' · ' + (x.link ? `${txt} · ↑${fmtBytes(x.sent)} ↓${fmtBytes(x.received)}` : txt); };
 const line2Tip = (x) => line2(x) + (x.link && x.until ? '\n对方授权到 ' + new Date(x.until * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '') + (x.link ? `\n${x.conns} 个连接` : '');

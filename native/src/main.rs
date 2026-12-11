@@ -71,6 +71,7 @@ mod textfocus;
 #[cfg(feature = "ui")]
 mod termc;
 mod tunnel;
+mod rtcpath;
 mod tunnel_client;
 #[cfg(feature = "ui")]
 mod ui;

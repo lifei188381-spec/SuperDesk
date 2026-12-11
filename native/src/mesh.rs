@@ -431,28 +431,12 @@ impl LinkCtx {
 
 /// 连通后看一眼选中的那对地址：有一头是中继地址就算中继
 async fn detect_path(pc: Arc<dyn PeerConnection>, shared: Arc<Shared>, peer: String) {
-    use rtc::statistics::report::RTCStatsReportEntry;
-    use rtc::statistics::StatsSelector;
+    // 统一由 rtcpath 判断；查不到类型时保持“未知”，不冒充直连
     tokio::time::sleep(Duration::from_millis(800)).await;
-    let report = pc.get_stats(Instant::now(), StatsSelector::None).await;
-    let mut kinds: HashMap<String, String> = HashMap::new();
-    let mut picked = None;
-    for e in report.iter() {
-        match e {
-            RTCStatsReportEntry::LocalCandidate(c) | RTCStatsReportEntry::RemoteCandidate(c) => {
-                if let Ok(v) = serde_json::to_value(c) {
-                    kinds.insert(c.stats.id.clone(), v["candidateType"].as_str().unwrap_or("").to_string());
-                }
-            }
-            RTCStatsReportEntry::IceCandidatePair(p) if p.nominated => picked = Some((p.local_candidate_id.clone(), p.remote_candidate_id.clone())),
-            _ => {}
-        }
-    }
-    let Some((l, r)) = picked else { return };
-    let (l, r) = (kinds.get(&l).cloned().unwrap_or_default(), kinds.get(&r).cloned().unwrap_or_default());
-    let relay = l == "relay" || r == "relay";
-    shared.path.store(if relay { 2 } else { 1 }, Ordering::Relaxed);
-    log::info!("组网：和 {peer} 的链路走{}（本端 {l}，对端 {r}）", if relay { "中继" } else { "直连" });
+    let p = crate::rtcpath::detect(&pc).await;
+    let (code, word) = match p.path { crate::rtcpath::Path::Direct => (1, "直连"), crate::rtcpath::Path::Relay => (2, "中继"), crate::rtcpath::Path::Unknown => (0, "未知通路") };
+    shared.path.store(code, Ordering::Relaxed);
+    log::info!("组网：和 {peer} 的链路走{word}（本端 {}，对端 {}）", p.local.brief(), p.remote.brief());
 }
 
 async fn link_run(c: &mut LinkCtx) -> Result<(), Stop> {
