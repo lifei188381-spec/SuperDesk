@@ -673,8 +673,8 @@ async fn connect_once(cfg: &mut Config, via: Option<crate::bridge::Found>) -> Re
                     let cur = via.as_ref().unwrap().ip;
                     let all = crate::bridge::discover_all(&crate::bridge::group(cfg)).await;
                     if let (Some(best), Some(mine)) = (all.first(), all.iter().find(|b| b.ip == cur)) {
-                        // 至少好 30% 且差 20 分以上才换，避免在差不多的桥之间来回跳
-                        if best.ip != cur && mine.score() - best.score() > 20.max(mine.score() * 3 / 10) {
+                        // 常开的桥（网关）分数更好就换；其余要明显更好才换（bridge::should_switch）
+                        if crate::bridge::should_switch(mine, best) {
                             log::info!("发现更好的桥 {}（{}），当前 {}（{}），切换", best.ip, best.describe(), cur, mine.describe());
                             break Ok(());
                         }

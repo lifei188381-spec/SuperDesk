@@ -6,6 +6,9 @@
 //!   3. 开一个 UDP 端口，把包原样转给服务器的 STUN / TURN，让借道的机器能拿到中继地址传画面。
 //! 桥只往它自己配置的那台服务器转发，不是通用代理；借道的机器仍然要通过服务器的接入密钥和设备私钥校验。
 //! 借道的机器没有公网出口，远控画面只能走服务器中继（需要服务器的 TURN 端口可用）。
+//!
+//! 选哪台桥：按对外网络质量打分，但常开的桥（不带画面的服务器版：网关、小主机，不会关机睡眠）优先——
+//! 普通电脑当桥，它一关机借道的设备全要重新找桥。常开的桥有固定加分，发现了就换过去，不受“明显更好才换”的门槛限制。
 use crate::netdiag::is_private;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -57,15 +60,38 @@ pub struct Found {
     pub rtt: u32,
     pub loss: u32,
     pub clients: u32,
+    /// 桥自己报的：是常开的设备（见 `steady`）。旧版本的桥不报，当成不是
+    pub steady: bool,
+}
+
+/// 常开的桥的加分（毫秒）：外网质量差不多时选它；它的线路明显差（慢 50 毫秒以上、丢包、连不上服务器）时照样不选
+const STEADY_BONUS: u32 = 50;
+
+/// 本机算不算常开的设备：不带画面的服务器版（网关、小主机）。带画面的是人在用的电脑，会关机、睡眠
+pub fn steady() -> bool {
+    cfg!(target_os = "linux")
+}
+
+/// 已经挂在 `mine` 上的设备该不该换到 `best`（候选里分数最好的那台）
+pub fn should_switch(mine: &Found, best: &Found) -> bool {
+    if best.ip == mine.ip || best.score() >= mine.score() {
+        return false;
+    }
+    // 从普通电脑换到常开的桥：分数更好就换，不设门槛（来回跳不了：常开的不会反过来让给普通的，除非它明显差）
+    if best.steady && !mine.steady {
+        return true;
+    }
+    // 其余：至少好 30% 且差 20 分以上才换，避免在差不多的桥之间来回跳
+    mine.score() - best.score() > 20.max(mine.score() * 3 / 10)
 }
 
 impl Found {
-    /// 综合分，越小越好：延迟为主，丢包重罚（1% 折 20 毫秒），已经带的设备多的稍微靠后（每台折 5 毫秒）
+    /// 综合分，越小越好：延迟为主，丢包重罚（1% 折 20 毫秒），已经带的设备多的稍微靠后（每台折 5 毫秒），常开的桥减 `STEADY_BONUS`
     pub fn score(&self) -> u32 {
-        self.rtt + self.loss * 20 + self.clients * 5
+        (self.rtt + self.loss * 20 + self.clients * 5).saturating_sub(if self.steady { STEADY_BONUS } else { 0 })
     }
     pub fn describe(&self) -> String {
-        format!("到服务器 {} 毫秒，丢包 {}%，已带 {} 台", self.rtt, self.loss, self.clients)
+        format!("到服务器 {} 毫秒，丢包 {}%，已带 {} 台{}", self.rtt, self.loss, self.clients, if self.steady { "，常开" } else { "" })
     }
 }
 
@@ -119,7 +145,8 @@ pub async fn discover_all(key: &str) -> Vec<Found> {
                 // 旧版本的桥不报质量：按“未知”排在后面
                 let (rtt, loss, clients) = (num().unwrap_or(9999), num().unwrap_or(0), num().unwrap_or(0));
                 let turn = num().unwrap_or(0) as u16;
-                found.push(Found { ip: from.ip(), tcp: tcp as u16, udp: udp as u16, turn, rtt, loss, clients });
+                let steady = num() == Some(1);
+                found.push(Found { ip: from.ip(), tcp: tcp as u16, udp: udp as u16, turn, rtt, loss, clients, steady });
             }
         }
         if !found.is_empty() {
@@ -227,8 +254,10 @@ pub async fn serve(server: String, key: String, relay: Option<String>, stun: Vec
                 let mut p = text.split_whitespace();
                 if p.next() == Some("SDESK?1") && p.next() == Some(t.as_str()) && is_private(from.ip()) {
                     let reply = format!(
-                        "SDESK!1 {t} {tcp_port} {udp_port} {} {} {} {}",
-                        rtt.load(Ordering::Relaxed), loss.load(Ordering::Relaxed), clients.load(Ordering::Relaxed), turn_port.load(Ordering::Relaxed)
+                        "SDESK!1 {t} {tcp_port} {udp_port} {} {} {} {} {}",
+                        rtt.load(Ordering::Relaxed), loss.load(Ordering::Relaxed), clients.load(Ordering::Relaxed), turn_port.load(Ordering::Relaxed),
+                        // 最后一项：常开的设备报 1。旧版本的借道设备不认，多出来的字段会忽略
+                        steady() as u8
                     );
                     let _ = disc.send_to(reply.as_bytes(), from).await;
                 }
@@ -281,5 +310,35 @@ pub async fn serve(server: String, key: String, relay: Option<String>, stun: Vec
                 table.remove(&addr);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn f(last: u8, rtt: u32, loss: u32, clients: u32, steady: bool) -> Found {
+        Found { ip: IpAddr::V4(Ipv4Addr::new(192, 168, 0, last)), tcp: 8766, udp: 8766, turn: 0, rtt, loss, clients, steady }
+    }
+
+    #[test]
+    fn steady_bridge_preferred() {
+        // 同一条外线上的普通电脑（已带 3 台）和网关：延迟一样，以前差 15 分过不了门槛，现在换过去
+        let (pc, gw) = (f(125, 40, 0, 3, false), f(253, 40, 0, 0, true));
+        assert!(gw.score() < pc.score());
+        assert!(should_switch(&pc, &gw));
+        // 换过去以后不会再让回普通电脑，哪怕网关带的设备多了
+        let (pc2, gw2) = (f(125, 40, 0, 0, false), f(253, 40, 0, 3, true));
+        assert!(!should_switch(&gw2, &pc2));
+        // 网关的线路明显差（慢、丢包、连不上服务器）时不选它
+        assert!(!should_switch(&pc, &f(253, 200, 0, 0, true)));
+        assert!(!should_switch(&pc, &f(253, 40, 10, 0, true)));
+        assert!(!should_switch(&pc, &f(253, 9999, 0, 0, true)));
+        // 网关坏了、普通电脑明显更好：照老门槛换回去
+        assert!(should_switch(&f(253, 9999, 0, 0, true), &pc));
+        // 两台普通电脑之间照旧要明显更好才换；自己不换自己
+        assert!(!should_switch(&f(125, 40, 0, 3, false), &f(126, 40, 0, 0, false)));
+        assert!(should_switch(&f(125, 120, 0, 0, false), &f(126, 40, 0, 0, false)));
+        assert!(!should_switch(&pc, &pc));
     }
 }
