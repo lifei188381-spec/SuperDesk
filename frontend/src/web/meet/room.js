@@ -1,0 +1,418 @@
+// 会议的连接和媒体（server/meet.js 的另一头）：信令走 /meet 的 WebSocket，音视频经服务器转发（mediasoup）。
+// 页面只管显示：这里维护一份响应式状态 st，界面照着画。不记录任何音视频内容、聊天内容。
+//
+// 人多的时候省流量靠两条：
+//   画面按需订阅——只收界面上正显示着的那几格摄像头（setVisible），翻走的过几秒退订；共享的屏幕一直收。
+//   声音由服务器把关——开着麦的人多了，服务器只转最近在出声的几路（页面这边照常订阅，不用管）。
+import { reactive, markRaw } from 'vue';
+import { Device } from 'mediasoup-client';
+
+const T = () => window.SDT;
+const log = (ev, d, lvl) => { try { T() && T().log('meet.' + ev, d || {}, lvl); } catch (e) {} };
+const lsGet = (k) => { try { return localStorage.getItem(k) || ''; } catch (e) { return ''; } };
+const lsPut = (k, v) => { try { localStorage.setItem(k, v); } catch (e) {} };
+
+export const st = reactive({
+  phase: 'home', // home 没带房间号 / lobby 进门前 / waiting 等主持人放行 / room 会议中 / ended 结束了
+  room: '', title: '', needPass: false, count: 0, max: 0,
+  err: '', ended: '', busy: false,
+  logged: !!lsGet('sd_token'),
+  name: lsGet('sd_meet_name'),
+  me: '', host: '', speaker: '', lastSpeaker: '',
+  settings: { lock: false, waiting: false, allowUnmute: true, muteOnJoin: false },
+  peers: [], // 别人：{ id, name, host, acct, hand, cam, hasCam, screen, mic, micPaused, spoke }（cam / screen 是 MediaStream）
+  waiting: [], // 等着进来的人（只有主持人收得到）：{ id, name }
+  chat: [], unread: 0, chatOpen: false, // 聊天：{ from, name, text, t, me }
+  hand: false,
+  mic: false, micBusy: false, cam: null, camBusy: false, screen: null, screenBusy: false,
+  reconnecting: false,
+  tip: '',
+});
+
+// ---------- 信令 ----------
+let ws = null, opening = null, rid = 0, quitting = false;
+const waits = new Map();
+function conn() {
+  if (ws && ws.readyState === 1) return Promise.resolve(ws);
+  if (opening) return opening;
+  opening = new Promise((ok, bad) => {
+    const u = new URL('../meet', location.href);
+    u.protocol = u.protocol === 'https:' ? 'wss:' : 'ws:'; u.hash = ''; u.search = '';
+    const w = new WebSocket(u.href);
+    w.onopen = () => { ws = w; opening = null; ok(w); };
+    w.onerror = () => { if (opening) { opening = null; bad(new Error('连不上服务器')); } };
+    w.onclose = () => {
+      if (ws === w) ws = null;
+      for (const x of waits.values()) x.bad(new Error('和服务器的连接断了'));
+      waits.clear();
+      if (st.phase === 'waiting') { st.phase = 'lobby'; st.err = '和服务器的连接断了，请重新进入'; }
+      else if (st.phase === 'room' && !quitting) reconnect();
+    };
+    w.onmessage = (e) => {
+      let m; try { m = JSON.parse(e.data); } catch (x) { return; }
+      if (m.rid !== undefined) { const x = waits.get(m.rid); if (x) { waits.delete(m.rid); m.ok ? x.ok(m.data) : x.bad(new Error(m.error || '请求失败')); } return; }
+      if (m.ev) { try { onEvent(m); } catch (x) { log('ev-fail', { ev: m.ev, msg: String(x && x.message) }, 'warn'); } }
+    };
+  });
+  return opening;
+}
+async function call(type, args) {
+  const w = await conn();
+  return new Promise((ok, bad) => {
+    const id = ++rid;
+    waits.set(id, { ok, bad });
+    w.send(JSON.stringify({ type, rid: id, ...(args || {}) }));
+    setTimeout(() => { if (waits.delete(id)) bad(new Error('服务器没有回应')); }, 15000);
+  });
+}
+// 会议里的操作：失败了把原因显示成提示
+const act = (type, args) => call(type, args).catch((e) => { st.tip = e.message; });
+
+// ---------- 进门前 ----------
+export async function peek(room) {
+  st.err = '';
+  st.room = room;
+  try {
+    const r = await call('peek', { room });
+    Object.assign(st, { title: r.title, needPass: r.pass, count: r.n, max: r.max, phase: 'lobby' });
+  } catch (e) { st.phase = 'home'; st.err = e.message; }
+}
+export async function create(title, pass) {
+  st.err = ''; st.busy = true;
+  try {
+    const r = await call('create', { token: lsGet('sd_token'), title, pass });
+    location.hash = r.room;
+    await peek(r.room);
+    return r.room;
+  } catch (e) { st.err = e.message; return ''; } finally { st.busy = false; }
+}
+
+// ---------- 进会议 ----------
+let device = null, sendT = null, recvT = null, key = '', want = null;
+const local = {}; // 自己开着的轨道：source -> MediaStreamTrack（断线重连时拿它们重新发）
+const producers = {}; // 自己在发的：source -> Producer
+const consumers = new Map(); // 订阅的：consumer id -> { c, peer, source, el }
+const audioBox = () => { let b = document.getElementById('meet-audio'); if (!b) { b = document.createElement('div'); b.id = 'meet-audio'; b.hidden = true; document.body.appendChild(b); } return b; };
+
+function transportOf(info, dir) {
+  const t = dir === 'send' ? device.createSendTransport(info) : device.createRecvTransport(info);
+  t.on('connect', ({ dtlsParameters }, ok, bad) => { call('connect', { id: t.id, dtlsParameters }).then(() => ok(), bad); });
+  if (dir === 'send') t.on('produce', ({ kind, rtpParameters, appData }, ok, bad) => { call('produce', { transport: t.id, kind, rtpParameters, source: appData.source }).then((r) => ok({ id: r.id }), bad); });
+  t.on('connectionstatechange', (s) => {
+    log('transport', { dir, state: s }, s === 'failed' ? 'warn' : 'info');
+    // 连不上转发端口（服务器没放行、网络只让走网页端口）：说明白，不让人对着黑画面等
+    if (s === 'failed') st.tip = '音视频连不上服务器（会议用的端口可能没放行），别人看不到、听不到你，你也收不到别人的';
+    else if (s === 'connected' && /连不上服务器/.test(st.tip)) st.tip = '';
+  });
+  return t;
+}
+const peerOf = (id) => st.peers.find((x) => x.id === id);
+function addPeer(p) {
+  const x = reactive({ id: p.id, name: p.name, host: !!p.host, acct: !!p.acct, hand: !!p.hand, cam: null, hasCam: false, screen: null, mic: false, micPaused: false, spoke: 0 });
+  x.prods = markRaw({}); // 对方在发的：source -> producer id
+  st.peers.push(x);
+  for (const pr of p.producers || []) onProduce(x, pr);
+  return x;
+}
+
+// 对方开始发一路：声音和屏幕马上订阅，摄像头等界面上显示到了再订阅
+function onProduce(peer, pr) {
+  peer.prods[pr.source] = pr.id;
+  if (pr.source === 'mic') { peer.mic = true; peer.micPaused = !!pr.paused; }
+  if (pr.source === 'cam') { peer.hasCam = true; syncCams(); } else subscribe(peer, pr.source);
+}
+function offProduce(peer, id) {
+  for (const k of Object.keys(peer.prods)) {
+    if (peer.prods[k] !== id) continue;
+    delete peer.prods[k];
+    if (k === 'cam') { peer.hasCam = false; peer.cam = null; }
+    else if (k === 'screen') peer.screen = null;
+    else if (k === 'mic') { peer.mic = false; peer.micPaused = false; }
+  }
+}
+const pending = new Set(); // 正在订阅的：peer id + source
+async function subscribe(peer, source) {
+  const producer = peer.prods[source], tag = peer.id + source;
+  if (!producer || !recvT || pending.has(tag)) return;
+  pending.add(tag);
+  try {
+    const r = await call('consume', { producer, caps: device.rtpCapabilities });
+    const c = await recvT.consume({ id: r.id, producerId: r.producer, kind: r.kind, rtpParameters: r.rtpParameters });
+    const item = { c, peer: peer.id, source, el: null };
+    consumers.set(c.id, item);
+    const stream = markRaw(new MediaStream([c.track]));
+    if (c.kind === 'audio') {
+      const a = document.createElement('audio');
+      a.autoplay = true; a.srcObject = stream;
+      audioBox().appendChild(a);
+      a.play().catch(() => { st.tip = '浏览器拦住了声音，点一下页面任意位置就能听到'; });
+      item.el = a;
+    } else if (source === 'screen') peer.screen = stream;
+    else peer.cam = stream;
+    await call('resume', { id: c.id });
+    if (source === 'cam') { const s = visible.get(peer.id); if (s !== undefined) setLayer(c.id, item, s); }
+  } catch (e) { log('consume-fail', { source, msg: e.message }, 'warn'); }
+  finally { pending.delete(tag); if (source === 'cam') syncCams(); }
+}
+function dropConsumer(id, tell) {
+  const x = consumers.get(id);
+  if (!x) return;
+  consumers.delete(id);
+  try { x.c.close(); } catch (e) {}
+  if (x.el) x.el.remove();
+  if (tell) call('unconsume', { id }).catch(() => {});
+  const p = peerOf(x.peer);
+  if (!p) return;
+  if (x.source === 'cam') p.cam = null;
+  else if (x.source === 'screen') p.screen = null;
+}
+
+// ---------- 摄像头按需订阅 ----------
+let visible = new Map(); // 界面上正显示着的人：peer id -> 要哪一层（0 最小）
+const leaving = new Map(); // 不显示了的：consumer id -> 退订的定时器（先留几秒，翻回来不用重新订阅）
+function setLayer(id, item, spatial) { if (item.spatial !== spatial) { item.spatial = spatial; call('layers', { id, spatial }).catch(() => {}); } }
+function syncCams() {
+  if (!recvT) return;
+  const have = new Map();
+  for (const [id, x] of consumers) if (x.source === 'cam') have.set(x.peer, id);
+  for (const p of st.peers) {
+    const id = have.get(p.id), spatial = visible.get(p.id);
+    if (spatial !== undefined && p.hasCam) {
+      if (id) { clearTimeout(leaving.get(id)); leaving.delete(id); setLayer(id, consumers.get(id), spatial); }
+      else subscribe(p, 'cam');
+    } else if (id && !leaving.has(id)) {
+      leaving.set(id, setTimeout(() => { leaving.delete(id); dropConsumer(id, true); }, 4000));
+    }
+  }
+}
+/** 界面告诉这里：现在显示着哪些人的格子、各要多大的画面 */
+export function setVisible(map) { visible = map; syncCams(); }
+
+function onEvent(m) {
+  if (m.ev === 'joined') { if (!peerOf(m.peer.id)) addPeer(m.peer); }
+  else if (m.ev === 'left') {
+    for (const [id, x] of consumers) if (x.peer === m.peer) dropConsumer(id);
+    const i = st.peers.findIndex((x) => x.id === m.peer);
+    if (i >= 0) st.peers.splice(i, 1);
+    if (st.lastSpeaker === m.peer) st.lastSpeaker = '';
+  } else if (m.ev === 'produce') { const p = peerOf(m.peer); if (p) onProduce(p, m.producer); }
+  else if (m.ev === 'unproduce') { const p = peerOf(m.peer); if (p) offProduce(p, m.id); }
+  else if (m.ev === 'consumer-closed') dropConsumer(m.id);
+  else if (m.ev === 'pause') { const p = peerOf(m.peer); if (p && p.prods.mic === m.id) p.micPaused = !!m.paused; }
+  else if (m.ev === 'speaker') {
+    st.speaker = m.peer || '';
+    const p = peerOf(m.peer);
+    if (p) { p.spoke = Date.now(); st.lastSpeaker = p.id; }
+  } else if (m.ev === 'host') { st.host = m.peer; for (const p of st.peers) p.host = p.id === m.peer; if (m.peer !== st.me) st.waiting = []; }
+  else if (m.ev === 'settings') st.settings = m.settings;
+  else if (m.ev === 'waiting') st.waiting = m.list || [];
+  else if (m.ev === 'hand') { if (m.peer === st.me) st.hand = !!m.on; else { const p = peerOf(m.peer); if (p) p.hand = !!m.on; } }
+  else if (m.ev === 'chat') {
+    st.chat.push({ from: m.from, name: m.name, text: m.text, t: m.t, me: m.from === st.me });
+    if (st.chat.length > 300) st.chat.splice(0, st.chat.length - 300);
+    if (!st.chatOpen && m.from !== st.me) st.unread++;
+  } else if (m.ev === 'force-mute') {
+    if (producers.mic && st.mic) { producers.mic.pause(); st.mic = false; st.tip = '主持人把你静音了'; }
+  } else if (m.ev === 'admitted') { if (st.phase === 'waiting') enter(m.data).catch((e) => { st.phase = 'lobby'; st.err = e.message; }); }
+  else if (m.ev === 'closed') {
+    if (st.phase === 'waiting') { st.phase = 'ended'; st.ended = m.reason || '会议结束了'; quitting = true; }
+    else finish(m.reason || '会议结束了');
+  }
+}
+
+// 拿到进房间的应答之后：建通道，把房间里已有的人和他们在发的东西接上
+async function enter(r) {
+  key = r.key || '';
+  device = new Device();
+  await device.load({ routerRtpCapabilities: r.caps });
+  sendT = transportOf(await call('transport', { dir: 'send' }), 'send');
+  recvT = transportOf(await call('transport', { dir: 'recv' }), 'recv');
+  if (!st.name) st.name = r.name || '';
+  Object.assign(st, { me: r.me, title: r.title, host: r.host, speaker: r.speaker || '', settings: r.settings || st.settings, phase: 'room', peers: [], waiting: [], reconnecting: false });
+  for (const p of r.peers) addPeer(p);
+  log('join', { n: r.peers.length + 1 });
+  // 人多、或者主持人设了入会静音：不自动开麦
+  if (want && want.mic && !r.quiet) toggleMic();
+  else if (want && want.mic) st.tip = '人比较多，进来时没有开麦克风，要说话时再打开';
+  if (want && want.cam) toggleCam();
+  want = null;
+}
+
+export async function join(name, pass, opts) {
+  if (st.busy) return;
+  st.err = ''; st.busy = true; quitting = false;
+  try {
+    name = String(name || '').trim();
+    if (name) { st.name = name; lsPut('sd_meet_name', name); }
+    want = opts || null;
+    const r = await call('join', { room: st.room, name, pass, token: lsGet('sd_token') });
+    if (r.waiting) { st.phase = 'waiting'; st.title = r.title; return; }
+    await enter(r);
+  } catch (e) {
+    st.err = e.message;
+    // 进到一半失败：断开重来，服务器那边跟着清干净
+    if (ws) { quitting = true; try { ws.close(); } catch (x) {} }
+  } finally { st.busy = false; }
+}
+
+// ---------- 断线重连 ----------
+// 信令断了：通道和订阅都作废（服务器那边已经当这个人走了），自己开着的麦克风、摄像头、共享留着，
+// 凭上次进来拿到的凭据重新进（不用再输密码、不用再等候），进来后把它们重新发出去
+function dropRemote() {
+  for (const id of [...consumers.keys()]) dropConsumer(id);
+  for (const t of leaving.values()) clearTimeout(t);
+  leaving.clear(); pending.clear();
+  for (const k of Object.keys(producers)) { try { producers[k].close(); } catch (e) {} delete producers[k]; }
+  try { sendT && sendT.close(); } catch (e) {}
+  try { recvT && recvT.close(); } catch (e) {}
+  sendT = recvT = device = null;
+}
+async function reconnect() {
+  if (st.reconnecting) return;
+  st.reconnecting = true;
+  const micOn = st.mic;
+  dropRemote();
+  st.peers = []; st.speaker = ''; st.waiting = [];
+  log('reconnect', {}, 'warn');
+  for (const wait of [500, 1000, 2000, 3000, 5000, 5000, 5000, 8000, 8000]) {
+    await new Promise((r) => setTimeout(r, wait));
+    if (quitting || st.phase !== 'room') return;
+    try {
+      const r = await call('join', { room: st.room, name: st.name, rejoin: key, token: lsGet('sd_token') });
+      if (r.waiting) throw new Error('要重新等候');
+      want = null;
+      await enter(r);
+      // 之前开着的重新发
+      for (const source of Object.keys(local)) {
+        if (local[source].readyState !== 'live') { delete local[source]; continue; }
+        await publish(source, local[source]).catch(() => {});
+      }
+      if (producers.mic && !micOn) { producers.mic.pause(); await call('pause', { id: producers.mic.id }).catch(() => {}); }
+      if (st.hand) act('hand', { on: true });
+      log('reconnected', {});
+      return;
+    } catch (e) {
+      // 会议没了、凭据过期后要密码：不用再试
+      if (/没有这个会议|要密码|密码不对|锁定|人满了|要重新等候/.test(e.message)) { st.reconnecting = false; return finish(/没有这个会议/.test(e.message) ? '会议已经结束了' : '和服务器的连接断了'); }
+    }
+  }
+  st.reconnecting = false;
+  finish('和服务器的连接断了');
+}
+
+// ---------- 自己发的 ----------
+const mediaErr = (e, what) => {
+  const n = e && e.name;
+  if (n === 'NotAllowedError' || n === 'SecurityError') return `浏览器没有允许使用${what}（在地址栏左边的权限里打开）`;
+  if (n === 'NotFoundError' || n === 'OverconstrainedError') return `没找到${what}`;
+  if (n === 'NotReadableError') return `${what}被别的程序占着`;
+  if (!navigator.mediaDevices) return '这个浏览器（或者不是 https 打开的）用不了摄像头和麦克风';
+  return `${what}打不开：${(e && e.message) || e}`;
+};
+const ENC = {
+  mic: { codecOptions: { opusStereo: false, opusDtx: true } },
+  // 三层：小窗只收最低那层，放大了再收高的（服务器按每个接收者要的层转发）
+  cam: { encodings: [{ scaleResolutionDownBy: 4, maxBitrate: 150_000 }, { scaleResolutionDownBy: 2, maxBitrate: 500_000 }, { scaleResolutionDownBy: 1, maxBitrate: 1_500_000 }], codecOptions: { videoGoogleStartBitrate: 600 } },
+  screen: { encodings: [{ maxBitrate: 3_000_000 }], codecOptions: { videoGoogleStartBitrate: 1500 } },
+  'screen-audio': { codecOptions: { opusStereo: true } },
+};
+// 轨道自己管（stopTracks: false）：断线重连时还要拿它重新发
+async function publish(source, track) {
+  producers[source] = await sendT.produce({ track, stopTracks: false, ...ENC[source], appData: { source } });
+  local[source] = track;
+  return producers[source];
+}
+async function unpublish(source) {
+  const p = producers[source], t = local[source];
+  delete producers[source]; delete local[source];
+  try { t && t.stop(); } catch (e) {}
+  if (!p) return;
+  try { p.close(); } catch (e) {}
+  await call('unproduce', { id: p.id }).catch(() => {});
+}
+
+export async function toggleMic() {
+  if (st.micBusy || st.reconnecting) return;
+  st.micBusy = true;
+  try {
+    const p = producers.mic;
+    if (!p) {
+      const s = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+      const track = s.getAudioTracks()[0];
+      try { await publish('mic', track); } catch (e) { track.stop(); throw e; }
+      st.mic = true;
+      if (/麦克风/.test(st.tip)) st.tip = '';
+    } else if (st.mic) { p.pause(); await call('pause', { id: p.id }); st.mic = false; }
+    else { await call('pause', { id: p.id, on: false }); p.resume(); st.mic = true; if (/静音/.test(st.tip)) st.tip = ''; }
+  } catch (e) { st.tip = e && e.name && e.name !== 'Error' ? mediaErr(e, '麦克风') : e.message; log('mic-fail', { name: e && e.name }, 'warn'); }
+  finally { st.micBusy = false; }
+}
+
+export async function toggleCam() {
+  if (st.camBusy || st.reconnecting) return;
+  st.camBusy = true;
+  try {
+    if (producers.cam) { await unpublish('cam'); st.cam = null; return; }
+    const s = await navigator.mediaDevices.getUserMedia({ video: { width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } } });
+    const track = s.getVideoTracks()[0];
+    try { await publish('cam', track); } catch (e) { track.stop(); throw e; }
+    track.addEventListener('ended', () => { if (local.cam === track) toggleCam(); });
+    st.cam = markRaw(s);
+    if (/摄像头/.test(st.tip)) st.tip = '';
+  } catch (e) { st.tip = e && e.name && e.name !== 'Error' ? mediaErr(e, '摄像头') : e.message; log('cam-fail', { name: e && e.name }, 'warn'); }
+  finally { st.camBusy = false; }
+}
+
+export const canShare = () => !!(navigator.mediaDevices && navigator.mediaDevices.getDisplayMedia);
+export async function toggleScreen() {
+  if (st.screenBusy || st.reconnecting) return;
+  st.screenBusy = true;
+  try {
+    if (producers.screen) { await unpublish('screen'); await unpublish('screen-audio'); st.screen = null; return; }
+    if (st.peers.some((p) => p.screen)) { st.tip = '已经有人在共享屏幕，等对方停了再共享'; return; }
+    const s = await navigator.mediaDevices.getDisplayMedia({ video: { frameRate: { ideal: 15, max: 30 } }, audio: true });
+    const track = s.getVideoTracks()[0];
+    // 屏幕多是文字：宁可掉帧也要清楚
+    try { track.contentHint = 'detail'; } catch (e) {}
+    try { await publish('screen', track); } catch (e) { s.getTracks().forEach((t) => t.stop()); throw e; }
+    const at = s.getAudioTracks()[0];
+    if (at) await publish('screen-audio', at).catch(() => { at.stop(); });
+    // 在浏览器自己的“停止共享”条上点了停
+    track.addEventListener('ended', () => { if (local.screen === track) toggleScreen(); });
+    st.screen = markRaw(s);
+  } catch (e) {
+    // 选屏幕的弹窗里点了取消：不算错
+    if (!(e && e.name === 'NotAllowedError')) st.tip = e && e.name && e.name !== 'Error' ? mediaErr(e, '屏幕') : e.message;
+    log('screen-fail', { name: e && e.name }, 'warn');
+  } finally { st.screenBusy = false; }
+}
+
+// ---------- 举手、聊天、主持人的操作 ----------
+export const toggleHand = () => act('hand', { on: !st.hand });
+export const lowerHand = (id) => act('hand', { peer: id, on: false });
+export function sendChat(text) { text = String(text || '').trim(); return text ? call('chat', { text }).then(() => true, (e) => { st.tip = e.message; return false; }) : Promise.resolve(false); }
+export function openChat(on) { st.chatOpen = on; if (on) st.unread = 0; }
+export const kick = (id) => act('kick', { peer: id });
+export const mutePeer = (id) => act('mute', { peer: id });
+export const muteAll = () => act('mute', { all: true });
+export const setSetting = (k, v) => act('set', { [k]: v });
+export const admit = (id) => act('admit', id ? { peer: id } : { all: true });
+export const deny = (id) => act('deny', { peer: id });
+export function endAll() { quitting = true; if (ws && ws.readyState === 1) ws.send(JSON.stringify({ type: 'end' })); }
+
+function finish(reason) {
+  if (st.phase !== 'room') return;
+  quitting = true;
+  dropRemote();
+  for (const k of Object.keys(local)) { try { local[k].stop(); } catch (e) {} delete local[k]; }
+  Object.assign(st, { peers: [], waiting: [], chat: [], unread: 0, chatOpen: false, hand: false, mic: false, cam: null, screen: null, speaker: '', lastSpeaker: '', tip: '', reconnecting: false });
+  st.phase = 'ended'; st.ended = reason;
+  log('end', { reason });
+  if (ws) { try { ws.close(); } catch (e) {} }
+}
+export function leave() {
+  quitting = true;
+  if (ws && ws.readyState === 1) { try { ws.send(JSON.stringify({ type: 'leave' })); } catch (e) {} }
+  if (st.phase === 'waiting') { st.phase = 'lobby'; if (ws) { try { ws.close(); } catch (e) {} } return; }
+  finish('你离开了会议');
+}

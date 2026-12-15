@@ -28,6 +28,7 @@ export const tele = {
 export const st = reactive({
   token: ls('sd_token'),
   online: false,          // 信令连上并且通过了验证
+  meet: false,            // 这台服务器能不能开会议（装了转发组件并且开着）
   user: null,             // { id, name, role, created }
   devices: [], loaded: false,
   book: {},               // 设备簿：设备码 → { name, platform, remark, tag, last, pass }。只读——由客户端维护
@@ -52,7 +53,7 @@ export function connect() {
     try { m = JSON.parse(e.data); } catch (err) { tele.warn('sig.badjson', { len: (e.data && e.data.length) || 0 }); return; }
     if (!m || typeof m !== 'object') return;
     if (m.type === 'ok') {
-      st.online = true; st.user = m.user || null; retry = 0;
+      st.online = true; st.user = m.user || null; retry = 0; st.meet = !!m.meet;
       const ud = m.userdata || {};
       st.book = ud.book && typeof ud.book === 'object' && !Array.isArray(ud.book) ? ud.book : {};
       st.favs = favList(ud.favorites);

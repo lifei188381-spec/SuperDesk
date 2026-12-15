@@ -601,3 +601,72 @@ Linux 的系统转发：
 **状态**：`mesh.json` 里多了 `offer`（设置里要开放的）、`offerErr`、`subnets`（已经开放的）、`fwd`（`kernel` 系统转发 / `nat` 程序内转发）、`fwdErr`、`accept`（接受的，`网段@设备码`）、`routes`（别人开放的网段，每个“网段 + 设备”一条，`state` 是 `available` 没接受 / `on` 使用中 / `standby` 接受了但用的是另一台 / `conflict` 和本机已经能到的网络重叠，`why` 写不通的原因，`accepted` 本机接受了没有）、`routeErr`。
 
 参考实现：`server/index.js`（`netPeers`、`net` 转交、`normSubnets`）、`native/src/mesh.rs`（链路、开放网段的选择和过滤）、`native/src/identity.rs`（`net_subnets` 签名声明）、`native/src/mesh_nat.rs`（用户态 NAT）、`native/src/mesh_win.rs` / `mesh_linux.rs` / `mesh_mac.rs`（网卡、路由、Linux 的系统转发、macOS 的组网组件）、`server/test/net.test.js`、一致性测试 P-17。
+
+## 10. 会议（服务端和网页参会已实现，含会控和大会议的转发策略；原生客户端把屏幕推进会议还没做）
+
+多人音视频会议。和前面各节不同，这一节**不在能力规范（spec.md）里**，是样板实现自带的一项功能，别的实现可以不做。
+
+**和远控的区别，先说清楚**：远控是两端直连、服务器解不开画面；会议走服务器转发（SFU），每个人只和服务器建连接，服务器把收到的音视频原样转给房间里的其他人。服务器不解码、不混流、不落盘，但**链路加密只到服务器为止**——服务器这一方技术上看得到会议内容。要求服务器也看不到的场合不要用会议，用远控（一人共享、多人观看）。
+
+### 10.1 部署
+
+- 转发用 [mediasoup](https://mediasoup.org)，是服务端的**可选依赖**（`npm install mediasoup`，Node 22 以上）。没装、或 `config.json` 里 `meet.enabled` 为 `false`，会议不可用（请求一律回原因），服务器其余部分照常。
+- `config.json` 的 `meet`：`port`（转发端口，默认 8770，**UDP 和 TCP 都要**从路由器转发进来；所有房间共用这一个端口）、`announcedIp`（对外公布的地址，留空用和中继同一套办法找到的公网地址）、`maxPeers`（一个房间最多几人，默认 16）、`maxRooms`（同时最多几个房间，默认 50）、`maxUpKbps`（每人上行总码率上限，默认 6000）。
+- 和服务器在同一个内网的参会者另有一个内网地址的候选，端口是 `port + 1`（只在内网用，不用转发）。
+- 转发进程在第一次有人发起会议时才启动。登录应答（`/ws` 的 `ok`）里的 `meet: true|false` 表示这台服务器能不能开会议，控制台据此显示入口。
+
+### 10.2 房间
+
+- **发起要登录账号，参会不用**：凭房间号（10 位小写字母数字，随机）进，可以设密码；发起人自己不用输密码。密码输错按来源地址限速，和登录共用。
+- 会议链接是 `/m/<房间号>`，跳到参会页 `/console/meet.html#<房间号>`（`frontend/src/web/meet/`，和控制台同一套构建的另一个入口）。
+- 发起人进来就是主持人；发起人不在时最早进来的人先当着，主持人走了交给剩下最早进来的。
+- 主持人能做的：请人离开、结束会议、静音某个人或所有人（只能关不能开，开麦得本人来）、放下别人举的手，以及四项会议设置——`lock` 锁定（不再进人）、`waiting` 等候室（放行后才能进）、`allowUnmute` 允许成员自己解除静音（默认开）、`muteOnJoin` 进入时静音。发起人自己的账号不受密码、锁定、等候室限制。
+- 等候室：`join` 先回 `{waiting: true, title}`，主持人收到 `waiting` 名单；放行后等的人收到 `admitted`（`data` 就是进房间的应答），拒绝则收到 `closed`。主持人不在了、等候室关了，等着的人都放进来。
+- 断线重连：进房间的应答里有一次性的重连凭据 `key`。连接断了（不是自己点离开、不是被请出）90 秒内带 `rejoin: key` 再 `join`，不用再过密码、锁定、等候室，名字沿用。别人看到的是这个人走了又来了。
+- 房间里已经有 6 个人、或者主持人设了进入时静音，进房间的应答里 `quiet: true`，页面不自动开麦。
+- 同一时间只允许一个人共享屏幕。
+- 举手、文字聊天。聊天只转给当时在场的人，服务器不存、不进日志。
+- 人走光 60 秒后房间收掉；一个房间最长 12 小时。房间只在内存里，服务器重启全部结束。
+
+### 10.3 信令
+
+单独的 WebSocket 路径 `/meet`，一条连接是一个参会者。请求 `{rid, type, …}`，应答 `{rid, ok: true, data}` 或 `{rid, ok: false, error}`；服务器主动发的是 `{ev, …}`。媒体参数（`rtpCapabilities`、`iceParameters`、`dtlsParameters`、`rtpParameters`）是 mediasoup 的格式，浏览器端用 mediasoup-client 生成和消化。
+
+| 请求 | 参数 | 说明 |
+|---|---|---|
+| `create` | `token, title?, pass?` | 发起，回 `{room, title}` |
+| `peek` | `room` | 进门前看一眼，回 `{title, pass, n, max}` |
+| `join` | `room, name?, pass?, token?, rejoin?` | 回 `{me, key, name, title, host, speaker, settings, quiet, caps, peers}`，或 `{waiting: true, title}`；`peers[]` 每项 `{id, name, host, acct, hand, producers[]}` |
+| `transport` | `dir: send\|recv` | 每个方向一条，回 ICE / DTLS 参数 |
+| `connect` | `id, dtlsParameters` | |
+| `produce` | `transport, kind, source, rtpParameters` | `source`：`mic`、`cam`、`screen`、`screen-audio`，每种一路 |
+| `unproduce` / `pause` | `id`（`pause` 加 `on: false` 是恢复） | 停发 / 静音 |
+| `consume` | `producer, caps` | 订阅别人的一路，建出来是暂停的 |
+| `resume` / `unconsume` | `id` | |
+| `layers` | `id, spatial` | 摄像头分三层发，小窗只要低的那层 |
+| `kick` / `end` | `peer` / 无 | 只有主持人 |
+| `mute` | `peer` 或 `all: true` | 只有主持人；被静音的人收到 `force-mute` |
+| `set` | `lock?, waiting?, allowUnmute?, muteOnJoin?` | 只有主持人；所有人收到 `settings` |
+| `admit` / `deny` | `peer`（`admit` 可用 `all: true`） | 只有主持人 |
+| `hand` | `on`，主持人可加 `peer` 替人放下 | |
+| `chat` | `text`（最长 500 字） | 每人每 0.4 秒最多一条 |
+| `leave` | | |
+
+事件：`joined {peer}`、`left {peer}`、`produce {peer, producer}`、`unproduce {peer, id}`、`pause {peer, id, paused}`、`consumer-closed {id}`、`speaker {peer}`（正在说话的人，空串是没人说）、`host {peer}`、`settings {settings}`、`waiting {list}`（只发给主持人）、`admitted {data}`、`hand {peer, on}`、`chat {from, name, text, t}`、`force-mute`、`closed {reason}`（被请出、被拒绝、会议结束；随后连接关闭）。
+
+编码：音频 Opus；视频 VP8 和约束基线档 H.264（`42e01f`）。
+
+### 10.4 人多的时候
+
+每个人只和服务器连，上行只有自己那一份，所以人多了要管的是“服务器把什么转给谁”：
+
+- **画面按需订阅**（页面这边做）：只订阅界面上正显示着的那几格摄像头——画廊视图一页 6 / 9 / 16 格、翻页；演讲者视图是放大的那个人加旁边一条。翻走的过 4 秒退订。共享的屏幕一直收。摄像头分三层发，格子小的只要低的那层。
+- **声音只转最响的几路**（服务器做）：开着麦的人超过 3 个时，只把最近 2.5 秒内出过声的那几路转给大家，其余的订阅在服务器上先停着，一出声就放行（最多晚 0.3 秒）。页面照常订阅，不用管。静音的麦克风本来就不发数据。
+- 一个转发进程只用一个 CPU 核；`maxPeers` 默认 16。真要上百人，除了调大它，还得多进程接力，以及按“每个观看者 1.5～2 Mbps”备足服务器上行带宽——这部分没做。
+
+### 10.5 还没做的
+
+- 原生客户端把本机屏幕推进会议（复用远控的采集和编码，带系统声音）。现在共享屏幕只能用浏览器自带的，文字清晰度和帧率不如远控，Mac 上带不了系统声音。
+- 会议里把控制权交给某人。
+- 按档位限制人数和时长。
+- 预约会议和固定会议号、联席主持人、多转发进程、录制。

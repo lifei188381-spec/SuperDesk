@@ -87,5 +87,8 @@
         "NSAppleEventsUsageDescription": "远程控制时需要模拟键盘鼠标"
       }
     }
+  },
+  "optionalDependencies": {
+    "mediasoup": "^3.34.1"
   }
 }

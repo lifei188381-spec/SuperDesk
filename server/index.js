@@ -57,6 +57,9 @@ const defaults = {
   // 反向代理（server/proxy.js）：把内网里别的网页服务挂到这个端口上，按域名或路径前缀分。例：
   // [{ "host": "t3.example.com", "target": "http://192.168.3.105:3773" }]；默认只有管理员登录后能打开（"auth": "admin"）。改了几秒内生效，不用重启
   proxy: [],
+  // 会议（server/meet.js，docs/protocol.md 第 10 节）：要另装可选依赖 mediasoup（npm install mediasoup，Node 22 以上）。
+  // port：转发端口，UDP + TCP 都要从路由器转发进来；maxPeers：一个房间最多几人；announcedIp：对外公布的地址，留空用和中继同一个
+  meet: { enabled: true, port: 8770, announcedIp: '', maxPeers: 16, maxRooms: 50, maxUpKbps: 6000 },
 };
 let config = defaults;
 if (fs.existsSync(CONFIG_FILE)) {
@@ -70,6 +73,7 @@ if (fs.existsSync(CONFIG_FILE)) {
     ssh: { ...defaults.ssh, ...user.ssh },
     telemetry: { ...defaults.telemetry, ...user.telemetry },
     net: { ...defaults.net, ...user.net },
+    meet: { ...defaults.meet, ...user.meet },
   };
 } else {
   fs.writeFileSync(CONFIG_FILE, JSON.stringify(defaults, null, 2));
@@ -745,6 +749,9 @@ async function handle(req, res) {
   // 原生客户端“在浏览器里打开控制台”用的是 /?self=设备码
   if (url.pathname === '/' && !framed && /[?&]self=/.test(url.search)) return redirect('console/' + url.search);
   if (url.pathname === '/console') return redirect('console/' + url.search);
+  // 会议链接 /m/<房间号>：给参会页（控制台同一套构建里的另一个入口）
+  const mm = /^\/m\/([a-z0-9]{6,20})$/.exec(url.pathname);
+  if (mm) return redirect('../console/meet.html#' + mm[1]);
 
   let file, rel = '';
   if (VENDOR[url.pathname]) {
@@ -2222,7 +2229,7 @@ wssSignal.on('connection', (ws, req) => {
         if (typeof m.cid === 'string' && /^c-[\w.-]{3,38}$/.test(m.cid)) ws.cid = m.cid;
         clients.add(ws);
         ws.peerIp = ip;
-        tx(ws, { type: 'ok', ice: iceServers(ip, false, 'u.' + authed.id), relayInfo: relayInfo(), user: publicUser(authed), userdata: data.userdata[authed.id] || {}, idlePause: plans.limit(authed, 'idlePauseMin') || null });
+        tx(ws, { type: 'ok', ice: iceServers(ip, false, 'u.' + authed.id), relayInfo: relayInfo(), meet: meet.info().enabled, user: publicUser(authed), userdata: data.userdata[authed.id] || {}, idlePause: plans.limit(authed, 'idlePauseMin') || null });
         tx(ws, { type: 'devices', list: deviceList(authed) });
       } else if (m.type === 'anon' && config.open.guest) {
         // 免登录的控制端（协议第 4.1 节）：只能找设备、和设备核对密码、转交握手。放不放行照旧由设备自己凭密码决定。
@@ -2735,10 +2742,22 @@ wssTunnel.on('connection', (ws, req) => {
   return ws.close(4003, 'norelay');
 });
 
+// ---------- 会议（server/meet.js）：房间 + 转发，信令走 /meet ----------
+const meet = require('./meet').createMeet({
+  config: config.meet,
+  checkToken,
+  publicIp: resolvePublicIp,
+  ipOf,
+  // 会议密码输错：和登录共用按来源地址的限速
+  allow: (ip) => !locked(ip),
+  fail: (ip) => noteFail(ip),
+  note: (ev, d) => tele.srv(ev, d, 'info', { rate: ev, max: 200 }),
+});
+
 function onUpgrade(req, socket, head) {
   if (proxy.handleUpgrade(req, socket, head)) return;
   const p = new URL(req.url, 'http://x').pathname;
-  const wss = p === '/ws' ? wssSignal : p === '/ssh' ? wssSsh : p === '/tunnel' ? wssTunnel : null;
+  const wss = p === '/ws' ? wssSignal : p === '/ssh' ? wssSsh : p === '/tunnel' ? wssTunnel : p === '/meet' ? meet.wss : null;
   if (!wss) return socket.destroy();
   wss.handleUpgrade(req, socket, head, (ws) => wss.emit('connection', ws, req));
 }

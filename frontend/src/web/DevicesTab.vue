@@ -137,6 +137,7 @@ async function wake(d) {
       </div>
       <div class="ph-a">
         <button class="icon-btn" type="button" @click="claimOpen = !claimOpen"><svg-icon name="plus" :size="15" />添加设备</button>
+        <a v-if="st.meet" class="icon-btn" href="meet.html" target="_blank" rel="noopener" style="text-decoration:none"><svg-icon name="meet" :size="15" />会议</a>
         <a class="icon-btn" :href="DOWNLOAD" style="text-decoration:none"><svg-icon name="download" :size="15" />下载客户端</a>
       </div>
     </header>

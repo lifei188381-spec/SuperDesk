@@ -1,0 +1,506 @@
+<script setup>
+// 参会页（/console/meet.html#房间号，会议链接 /m/<房间号> 跳到这里）。
+// 没带房间号：登录了的可以发起会议，谁都可以输房间号进；带了：进门前填名字（和密码），进去后是画面 + 底下一排按钮。
+// 两种视图：画廊（格子，人多了翻页）和演讲者（正在说话的人放大，其余排一条）；有人共享屏幕时屏幕占主区域。
+// 只有显示着的格子才收画面（room.js 的 setVisible）。连接和媒体在 room.js，这里只管画。
+import { ref, computed, watch, nextTick, onMounted, onBeforeUnmount } from 'vue';
+import {
+  st, peek, create, join, leave, endAll, kick, toggleMic, toggleCam, toggleScreen, canShare, setVisible,
+  toggleHand, lowerHand, sendChat, openChat, mutePeer, muteAll, setSetting, admit, deny,
+} from './room';
+
+const IC = {
+  mic: '<rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/>',
+  micOff: '<path d="M9 9v2a3 3 0 0 0 4.6 2.5M15 10.5V6a3 3 0 0 0-5.7-1.3M5 11a7 7 0 0 0 11 5.7M19 11a7 7 0 0 1-.5 2.6M12 18v3M4 4l16 16"/>',
+  cam: '<rect x="3" y="6" width="12" height="12" rx="2"/><path d="M15 10.5l6-3.5v10l-6-3.5"/>',
+  camOff: '<path d="M10 6h3a2 2 0 0 1 2 2v3l6-4v10l-3.5-2.3M15 15v1a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2M4 4l16 16"/>',
+  screen: '<rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4M12 13V8M9.5 10.5L12 8l2.5 2.5"/>',
+  people: '<circle cx="9" cy="8" r="3.5"/><path d="M2.5 19c0-3 2.9-5 6.5-5s6.5 2 6.5 5M16 4.8a3.5 3.5 0 0 1 0 6.4M18 14.4c2 .6 3.5 2.2 3.5 4.6"/>',
+  chat: '<path d="M4 5h16a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1h-8l-5 4v-4H4a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1z"/>',
+  hand: '<path d="M8 12V5.5a1.5 1.5 0 0 1 3 0V11M11 10.5v-6a1.5 1.5 0 0 1 3 0V11M14 11V6.5a1.5 1.5 0 0 1 3 0V14M8 12.5l-1.6-1.9a1.5 1.5 0 0 0-2.4 1.8l3.2 5.2A6 6 0 0 0 12.3 20.5H13a4 4 0 0 0 4-4V14"/>',
+  grid: '<rect x="3.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="13.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="3.5" y="13.5" width="7" height="7" rx="1.5"/><rect x="13.5" y="13.5" width="7" height="7" rx="1.5"/>',
+  speaker: '<rect x="3" y="4" width="18" height="11" rx="2"/><rect x="3" y="17.5" width="4.5" height="3" rx="1"/><rect x="9.75" y="17.5" width="4.5" height="3" rx="1"/><rect x="16.5" y="17.5" width="4.5" height="3" rx="1"/>',
+  link: '<path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1"/><path d="M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1"/>',
+  lock: '<rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/>',
+  leave: '<path d="M3 13.5c5-5 13-5 18 0l-2.2 2.6-3.6-1.5v-2.4a9 9 0 0 0-6.4 0v2.4l-3.6 1.5z" fill="currentColor"/>',
+  close: '<path d="M6 6l12 12M18 6L6 18"/>',
+  left: '<path d="M15 6l-6 6 6 6"/>',
+  right: '<path d="M9 6l6 6-6 6"/>',
+  send: '<path d="M4 12l16-8-6 16-2.5-6.5z"/>',
+};
+
+// ---------- 没进会议时 ----------
+const roomOfHash = () => (/^#([a-z0-9]{6,20})$/.exec(location.hash) || [])[1] || '';
+const code = ref(''), title = ref(''), newPass = ref('');
+const name = ref(st.name), pass = ref(''), wantMic = ref(true), wantCam = ref(false);
+async function onHash() {
+  const r = roomOfHash();
+  if (st.phase === 'room' || st.phase === 'waiting') return;
+  if (!r) { st.phase = 'home'; return; }
+  await peek(r);
+  // 人已经不少了：默认不开麦进去
+  wantMic.value = st.count < 6;
+}
+function goCode() {
+  // 粘贴整条会议链接也认
+  const m = /([a-z0-9]{6,20})\s*$/.exec(code.value.trim().toLowerCase().replace(/[\s-]/g, ''));
+  if (!m) { st.err = '房间号不对'; return; }
+  if (location.hash === '#' + m[1]) onHash(); else location.hash = m[1];
+}
+const doCreate = () => create(title.value, newPass.value);
+const doJoin = () => join(name.value, pass.value, { mic: wantMic.value, cam: wantCam.value });
+const again = () => { st.ended = ''; st.err = ''; onHash(); };
+const loginUrl = './';
+
+// ---------- 会议中 ----------
+const panel = ref(''); // '' / people / chat
+const copied = ref(false), pinned = ref(''), page = ref(0);
+const view = ref((() => { try { return localStorage.getItem('sd_meet_view') === 'speaker' ? 'speaker' : 'gallery'; } catch (e) { return 'gallery'; } })());
+function setView(v) { view.value = v; pinned.value = ''; try { localStorage.setItem('sd_meet_view', v); } catch (e) {} }
+function togglePanel(p) { panel.value = panel.value === p ? '' : p; openChat(panel.value === 'chat'); }
+const shareUrl = computed(() => new URL('../m/' + st.room, location.href).href);
+async function copyLink() {
+  try { await navigator.clipboard.writeText(shareUrl.value); copied.value = true; setTimeout(() => { copied.value = false; }, 1800); }
+  catch (e) { st.tip = '复制不了，会议链接是：' + shareUrl.value; }
+}
+const iAmHost = computed(() => st.host === st.me);
+const sharer = computed(() => st.peers.find((p) => p.screen) || null);
+const screenStream = computed(() => (sharer.value ? sharer.value.screen : st.screen));
+const screenName = computed(() => (sharer.value ? sharer.value.name : st.screen ? '你' : ''));
+
+const meTile = computed(() => ({ id: st.me, name: st.name || '我', me: true, host: iAmHost.value, hand: st.hand, cam: st.cam, hasCam: !!st.cam, muted: !st.mic, spoke: 0 }));
+const tileOf = (p) => ({ id: p.id, name: p.name, me: false, host: p.host, hand: p.hand, cam: p.cam, hasCam: p.hasCam, muted: !p.mic || p.micPaused, spoke: p.spoke });
+const all = computed(() => [meTile.value, ...st.peers.map(tileOf)]);
+const hands = computed(() => all.value.filter((t) => t.hand).length);
+
+const vw = ref(window.innerWidth), vh = ref(window.innerHeight);
+const onResize = () => { vw.value = window.innerWidth; vh.value = window.innerHeight; };
+const narrow = computed(() => vw.value < 700);
+const panelW = computed(() => (panel.value && !narrow.value ? 320 : 0));
+
+// 主区域放什么：共享的屏幕 > 固定的人 / 演讲者视图里正在（或刚才）说话的人
+const staged = computed(() => !!screenStream.value || view.value === 'speaker');
+const mainTile = computed(() => {
+  if (screenStream.value || view.value !== 'speaker') return null;
+  const others = all.value.filter((t) => !t.me);
+  return others.find((t) => t.id === pinned.value) || others.find((t) => t.id === st.lastSpeaker) || others[0] || meTile.value;
+});
+// 旁边那一条：自己排第一，其余按最近说过话的排前面；放得下几个显示几个
+const stripN = computed(() => (narrow.value ? Math.max(2, Math.floor((vw.value - 16) / 124)) : Math.max(1, Math.floor((vh.value - 150) / 122))));
+const strip = computed(() => {
+  if (!staged.value) return [];
+  const main = mainTile.value;
+  const rest = all.value.filter((t) => !t.me && !(main && t.id === main.id)).sort((a, b) => b.spoke - a.spoke);
+  const list = main && main.me ? rest : [meTile.value, ...rest];
+  return list.slice(0, stripN.value);
+});
+// 画廊：一页几格看窗口大小
+const pageSize = computed(() => (narrow.value ? 6 : vw.value - panelW.value < 1100 ? 9 : 16));
+const pages = computed(() => Math.max(1, Math.ceil(all.value.length / pageSize.value)));
+watch(pages, (n) => { if (page.value >= n) page.value = n - 1; });
+const gallery = computed(() => (staged.value ? [] : all.value.slice(page.value * pageSize.value, (page.value + 1) * pageSize.value)));
+const cols = computed(() => {
+  const n = gallery.value.length;
+  const wide = vw.value - panelW.value > vh.value;
+  if (n <= 1) return 1;
+  if (n === 2) return wide ? 2 : 1;
+  const c = Math.ceil(Math.sqrt(n));
+  return wide ? c : Math.max(2, c - 1);
+});
+const gridStyle = computed(() => ({ gridTemplateColumns: `repeat(${cols.value}, minmax(0, 1fr))`, gridTemplateRows: `repeat(${Math.ceil(gallery.value.length / cols.value)}, minmax(0, 1fr))` }));
+const hidden = computed(() => (staged.value ? all.value.length - strip.value.length - (mainTile.value ? 1 : 0) : 0));
+
+// 告诉连接层现在显示着谁、各要多大的画面（0 最小）
+watch([gallery, strip, mainTile], () => {
+  const m = new Map();
+  const g = gallery.value.length;
+  for (const t of gallery.value) if (!t.me) m.set(t.id, g <= 2 ? 2 : g <= 9 ? 1 : 0);
+  for (const t of strip.value) if (!t.me) m.set(t.id, 0);
+  if (mainTile.value && !mainTile.value.me) m.set(mainTile.value.id, 2);
+  setVisible(m);
+}, { flush: 'post', immediate: true });
+
+function onTile(t) {
+  if (t.me) return;
+  if (view.value === 'speaker' && pinned.value === t.id) pinned.value = '';
+  else { pinned.value = t.id; if (view.value !== 'speaker' && !screenStream.value) view.value = 'speaker'; }
+}
+
+const vStream = {
+  mounted(el, b) { el.srcObject = b.value || null; },
+  updated(el, b) { if (el.srcObject !== (b.value || null)) el.srcObject = b.value || null; },
+  beforeUnmount(el) { el.srcObject = null; },
+};
+const initial = (s) => Array.from(String(s || '?').trim())[0] || '?';
+// 浏览器拦了自动播放时，点一下页面把声音放出来
+function unlock() {
+  document.querySelectorAll('#meet-audio audio').forEach((a) => { if (a.paused) a.play().catch(() => {}); });
+  if (/拦住了声音/.test(st.tip)) st.tip = '';
+}
+function onEnd() { if (confirm('结束会议？所有人都会被请出去。')) endAll(); }
+function onKick(t) { if (confirm(`请 ${t.name} 离开会议？`)) kick(t.id); }
+function onMuteAll() { if (confirm('把所有人静音？')) muteAll(); }
+const warnLeave = (e) => { if (st.phase === 'room') { e.preventDefault(); e.returnValue = ''; } };
+
+// ---------- 聊天 ----------
+const draft = ref(''), chatBox = ref(null);
+async function doSend() { const t = draft.value; if (!t.trim()) return; draft.value = ''; if (!(await sendChat(t))) draft.value = t; }
+const hhmm = (t) => { const d = new Date(t); return String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0'); };
+watch(() => [st.chat.length, panel.value], () => { if (panel.value === 'chat') nextTick(() => { const b = chatBox.value; if (b) b.scrollTop = b.scrollHeight; }); });
+
+onMounted(() => {
+  window.addEventListener('hashchange', onHash);
+  window.addEventListener('resize', onResize);
+  window.addEventListener('beforeunload', warnLeave);
+  onHash();
+});
+onBeforeUnmount(() => {
+  window.removeEventListener('hashchange', onHash);
+  window.removeEventListener('resize', onResize);
+  window.removeEventListener('beforeunload', warnLeave);
+});
+</script>
+
+<template>
+  <!-- 没带房间号 -->
+  <main v-if="st.phase === 'home'" class="door">
+    <div class="box">
+      <h1>SuperDesk 会议</h1>
+      <p v-if="st.err" class="err" role="alert">{{ st.err }}</p>
+      <form class="sec" @submit.prevent="goCode">
+        <label for="m-code">加入会议</label>
+        <div class="line">
+          <input id="m-code" v-model="code" placeholder="房间号或会议链接" autocomplete="off" autocapitalize="off" spellcheck="false">
+          <button class="btn pri" :disabled="!code.trim()">加入</button>
+        </div>
+      </form>
+      <form v-if="st.logged" class="sec" @submit.prevent="doCreate">
+        <label for="m-title">发起会议</label>
+        <input id="m-title" v-model="title" placeholder="会议名称（可不填）" maxlength="60" autocomplete="off">
+        <div class="line">
+          <input v-model="newPass" placeholder="会议密码（可不设）" maxlength="40" autocomplete="off" aria-label="会议密码">
+          <button class="btn pri" :disabled="st.busy">发起</button>
+        </div>
+      </form>
+      <p v-else class="hint">发起会议要先<a :href="loginUrl">登录账号</a>；参加别人的会议不用登录。</p>
+    </div>
+  </main>
+
+  <!-- 进门前 -->
+  <main v-else-if="st.phase === 'lobby'" class="door">
+    <form class="box" @submit.prevent="doJoin">
+      <h1>{{ st.title }}</h1>
+      <p class="hint">{{ st.count ? `已有 ${st.count} 人在会议里` : '还没有人进来' }}</p>
+      <p v-if="st.err" class="err" role="alert">{{ st.err }}</p>
+      <div class="sec">
+        <label for="m-name">你的名字</label>
+        <input id="m-name" v-model="name" :placeholder="st.logged ? '别人看到的名字（不填就用账号名）' : '别人看到的名字'" maxlength="30" autocomplete="name">
+      </div>
+      <div v-if="st.needPass" class="sec">
+        <label for="m-pass">会议密码</label>
+        <input id="m-pass" v-model="pass" type="password" maxlength="40" autocomplete="off">
+      </div>
+      <div class="checks">
+        <label><input v-model="wantMic" type="checkbox"> 进入时打开麦克风</label>
+        <label><input v-model="wantCam" type="checkbox"> 进入时打开摄像头</label>
+      </div>
+      <button class="btn pri big" :disabled="st.busy || (!name.trim() && !st.logged)">{{ st.busy ? '正在进入…' : '进入会议' }}</button>
+    </form>
+  </main>
+
+  <!-- 等主持人放行 -->
+  <main v-else-if="st.phase === 'waiting'" class="door">
+    <div class="box center">
+      <h1>{{ st.title }}</h1>
+      <p class="hint" role="status">已经告诉主持人了，等对方让你进入…</p>
+      <div class="line center"><button class="btn" @click="leave">不等了</button></div>
+    </div>
+  </main>
+
+  <!-- 结束了 -->
+  <main v-else-if="st.phase === 'ended'" class="door">
+    <div class="box center">
+      <h1>{{ st.ended }}</h1>
+      <div class="line center">
+        <button class="btn pri" @click="again">重新进入</button>
+        <a class="btn" :href="loginUrl">回控制台</a>
+      </div>
+    </div>
+  </main>
+
+  <!-- 会议中 -->
+  <div v-else class="meet" @click="unlock">
+    <header class="top">
+      <svg v-if="st.settings.lock" class="ic" viewBox="0 0 24 24" aria-label="会议已锁定" v-html="IC.lock"></svg>
+      <strong class="ttl">{{ st.title }}</strong>
+      <span class="muted">{{ all.length }} 人</span>
+      <span class="grow"></span>
+      <div v-if="!screenStream" class="seg" role="group" aria-label="视图">
+        <button :class="{ on: view === 'gallery' }" :aria-pressed="view === 'gallery'" @click="setView('gallery')"><svg class="ic" viewBox="0 0 24 24" v-html="IC.grid"></svg><span>画廊</span></button>
+        <button :class="{ on: view === 'speaker' }" :aria-pressed="view === 'speaker'" @click="setView('speaker')"><svg class="ic" viewBox="0 0 24 24" v-html="IC.speaker"></svg><span>演讲者</span></button>
+      </div>
+      <button class="btn sm" @click="copyLink"><svg class="ic" viewBox="0 0 24 24" v-html="IC.link"></svg><span>{{ copied ? '已复制' : '复制会议链接' }}</span></button>
+    </header>
+    <p v-if="st.reconnecting" class="tip" role="status">连接断了，正在重新连接…</p>
+    <p v-else-if="st.tip" class="tip" role="status">{{ st.tip }}<button class="x" aria-label="关闭提示" @click.stop="st.tip = ''"><svg class="ic" viewBox="0 0 24 24" v-html="IC.close"></svg></button></p>
+    <p v-if="iAmHost && st.waiting.length && panel !== 'people'" class="tip info" role="status">
+      {{ st.waiting.length === 1 ? `${st.waiting[0].name} 在等着进入会议` : `${st.waiting.length} 个人在等着进入会议` }}
+      <span class="grow"></span>
+      <button class="btn sm" @click="admit()">{{ st.waiting.length === 1 ? '让他进来' : '都放进来' }}</button>
+      <button class="btn sm" @click="togglePanel('people')">查看</button>
+    </p>
+
+    <div class="body">
+      <section class="stage" :class="{ staged }">
+        <!-- 主区域：共享的屏幕，或者演讲者视图里放大的那个人 -->
+        <div v-if="screenStream" class="main">
+          <video v-stream="screenStream" class="fit" autoplay playsinline muted></video>
+          <span class="tag">{{ screenName }} 的屏幕</span>
+        </div>
+        <div v-else-if="mainTile" class="main tile" :class="{ speaking: st.speaker === mainTile.id && !mainTile.muted }">
+          <video v-if="mainTile.cam" v-stream="mainTile.cam" class="fit" :class="{ mirror: mainTile.me }" autoplay playsinline muted></video>
+          <div v-else class="avatar" aria-hidden="true">{{ initial(mainTile.name) }}</div>
+          <span class="tag">
+            <svg v-if="mainTile.muted" class="ic off" viewBox="0 0 24 24" v-html="IC.micOff"></svg>
+            {{ mainTile.name }}{{ mainTile.me ? '（我）' : '' }}{{ mainTile.host ? ' · 主持人' : '' }}
+          </span>
+          <button v-if="pinned === mainTile.id" class="btn sm unpin" @click="pinned = ''">取消固定</button>
+        </div>
+
+        <div v-if="staged" class="strip">
+          <button v-for="t in strip" :key="t.id" class="tile" :class="{ speaking: st.speaker === t.id && !t.muted }" :disabled="t.me || !!screenStream" :title="t.me || screenStream ? '' : '放大看这个人'" @click="onTile(t)">
+            <video v-if="t.cam" v-stream="t.cam" :class="{ mirror: t.me }" autoplay playsinline muted></video>
+            <span v-else class="avatar" aria-hidden="true">{{ initial(t.name) }}</span>
+            <span class="tag">
+              <svg v-if="t.hand" class="ic hand" viewBox="0 0 24 24" v-html="IC.hand"></svg>
+              <svg v-if="t.muted" class="ic off" viewBox="0 0 24 24" v-html="IC.micOff"></svg>
+              {{ t.name }}{{ t.me ? '（我）' : '' }}
+            </span>
+          </button>
+          <button v-if="hidden > 0" class="more" @click="togglePanel('people')">还有 {{ hidden }} 人</button>
+        </div>
+
+        <!-- 画廊 -->
+        <div v-else class="grid" :style="gridStyle">
+          <button v-for="t in gallery" :key="t.id" class="tile" :class="{ speaking: st.speaker === t.id && !t.muted }" :disabled="t.me" :title="t.me ? '' : '放大看这个人'" @click="onTile(t)">
+            <video v-if="t.cam" v-stream="t.cam" :class="{ mirror: t.me }" autoplay playsinline muted></video>
+            <span v-else class="avatar" aria-hidden="true">{{ initial(t.name) }}</span>
+            <span class="tag">
+              <svg v-if="t.hand" class="ic hand" viewBox="0 0 24 24" v-html="IC.hand"></svg>
+              <svg v-if="t.muted" class="ic off" viewBox="0 0 24 24" v-html="IC.micOff"></svg>
+              {{ t.name }}{{ t.me ? '（我）' : '' }}{{ t.host ? ' · 主持人' : '' }}
+            </span>
+          </button>
+        </div>
+        <div v-if="!staged && pages > 1" class="pager">
+          <button class="x" aria-label="上一页" :disabled="page === 0" @click="page--"><svg class="ic" viewBox="0 0 24 24" v-html="IC.left"></svg></button>
+          <span>{{ page + 1 }} / {{ pages }}</span>
+          <button class="x" aria-label="下一页" :disabled="page >= pages - 1" @click="page++"><svg class="ic" viewBox="0 0 24 24" v-html="IC.right"></svg></button>
+        </div>
+      </section>
+
+      <!-- 成员 -->
+      <aside v-if="panel === 'people'" class="side" aria-label="参会者">
+        <div class="ph"><strong>参会者（{{ all.length }}）</strong><button class="x" aria-label="关闭" @click="togglePanel('people')"><svg class="ic" viewBox="0 0 24 24" v-html="IC.close"></svg></button></div>
+        <div class="scroll">
+          <template v-if="iAmHost && st.waiting.length">
+            <div class="sub">等着进入（{{ st.waiting.length }}）<button v-if="st.waiting.length > 1" class="btn sm" @click="admit()">都放进来</button></div>
+            <ul>
+              <li v-for="w in st.waiting" :key="w.id">
+                <span class="nm">{{ w.name }}</span>
+                <button class="btn sm pri" @click="admit(w.id)">准入</button>
+                <button class="btn sm" @click="deny(w.id)">拒绝</button>
+              </li>
+            </ul>
+            <div class="sub">会议中</div>
+          </template>
+          <ul>
+            <li v-for="t in all" :key="t.id">
+              <span class="nm">{{ t.name }}{{ t.me ? '（我）' : '' }}</span>
+              <span v-if="t.host" class="muted">主持人</span>
+              <button v-if="t.hand && iAmHost && !t.me" class="x" title="放下他的手" aria-label="放下他的手" @click="lowerHand(t.id)"><svg class="ic hand" viewBox="0 0 24 24" v-html="IC.hand"></svg></button>
+              <svg v-else-if="t.hand" class="ic hand" viewBox="0 0 24 24" aria-label="举着手" v-html="IC.hand"></svg>
+              <svg class="ic" :class="{ off: t.muted }" viewBox="0 0 24 24" :aria-label="t.muted ? '静音中' : '开着麦'" v-html="t.muted ? IC.micOff : IC.mic"></svg>
+              <template v-if="iAmHost && !t.me">
+                <button v-if="!t.muted" class="btn sm" @click="mutePeer(t.id)">静音</button>
+                <button class="btn sm" @click="onKick(t)">请出</button>
+              </template>
+            </li>
+          </ul>
+        </div>
+        <div v-if="iAmHost" class="host">
+          <button class="btn sm" @click="onMuteAll">全员静音</button>
+          <label><input type="checkbox" :checked="st.settings.allowUnmute" @change="setSetting('allowUnmute', $event.target.checked)"> 允许成员自己解除静音</label>
+          <label><input type="checkbox" :checked="st.settings.muteOnJoin" @change="setSetting('muteOnJoin', $event.target.checked)"> 进入会议时静音</label>
+          <label><input type="checkbox" :checked="st.settings.waiting" @change="setSetting('waiting', $event.target.checked)"> 等候室（放行后才能进）</label>
+          <label><input type="checkbox" :checked="st.settings.lock" @change="setSetting('lock', $event.target.checked)"> 锁定会议（不再进人）</label>
+        </div>
+      </aside>
+
+      <!-- 聊天 -->
+      <aside v-else-if="panel === 'chat'" class="side" aria-label="聊天">
+        <div class="ph"><strong>聊天</strong><button class="x" aria-label="关闭" @click="togglePanel('chat')"><svg class="ic" viewBox="0 0 24 24" v-html="IC.close"></svg></button></div>
+        <div ref="chatBox" class="scroll msgs" aria-live="polite">
+          <p v-if="!st.chat.length" class="empty">还没有消息。消息只发给现在在场的人，服务器不保存。</p>
+          <div v-for="(m, i) in st.chat" :key="i" class="msg" :class="{ mine: m.me }">
+            <div class="mh">{{ m.me ? '我' : m.name }} <time>{{ hhmm(m.t) }}</time></div>
+            <div class="mt sel-text">{{ m.text }}</div>
+          </div>
+        </div>
+        <form class="send" @submit.prevent="doSend">
+          <input v-model="draft" placeholder="发给所有人" maxlength="500" autocomplete="off" aria-label="消息">
+          <button class="x pri" aria-label="发送" :disabled="!draft.trim()"><svg class="ic" viewBox="0 0 24 24" v-html="IC.send"></svg></button>
+        </form>
+      </aside>
+    </div>
+
+    <footer class="bar">
+      <button class="ctl" :class="{ off: !st.mic }" :disabled="st.micBusy" @click="toggleMic">
+        <svg class="ic" viewBox="0 0 24 24" v-html="st.mic ? IC.mic : IC.micOff"></svg><span>{{ st.mic ? '静音' : narrow ? '开麦' : '开麦克风' }}</span>
+      </button>
+      <button class="ctl" :class="{ off: !st.cam }" :disabled="st.camBusy" @click="toggleCam">
+        <svg class="ic" viewBox="0 0 24 24" v-html="st.cam ? IC.cam : IC.camOff"></svg><span>{{ narrow ? (st.cam ? '关视频' : '开视频') : st.cam ? '关摄像头' : '开摄像头' }}</span>
+      </button>
+      <button v-if="canShare()" class="ctl" :class="{ on: !!st.screen }" :disabled="st.screenBusy" @click="toggleScreen">
+        <svg class="ic" viewBox="0 0 24 24" v-html="IC.screen"></svg><span>{{ narrow ? (st.screen ? '停共享' : '共享') : st.screen ? '停止共享' : '共享屏幕' }}</span>
+      </button>
+      <button class="ctl" :class="{ on: st.hand }" :aria-pressed="st.hand" @click="toggleHand">
+        <svg class="ic" viewBox="0 0 24 24" v-html="IC.hand"></svg><span>{{ st.hand ? (narrow ? '放下' : '放下手') : '举手' }}</span>
+      </button>
+      <button class="ctl" :class="{ on: panel === 'people' }" @click="togglePanel('people')">
+        <svg class="ic" viewBox="0 0 24 24" v-html="IC.people"></svg><span>{{ narrow ? '成员' : '参会者' }}</span>
+        <b v-if="(iAmHost && st.waiting.length) || hands" class="badge">{{ (iAmHost ? st.waiting.length : 0) + hands }}</b>
+      </button>
+      <button class="ctl" :class="{ on: panel === 'chat' }" @click="togglePanel('chat')">
+        <svg class="ic" viewBox="0 0 24 24" v-html="IC.chat"></svg><span>聊天</span>
+        <b v-if="st.unread" class="badge">{{ st.unread > 99 ? '99+' : st.unread }}</b>
+      </button>
+      <button class="ctl bad" @click="leave">
+        <svg class="ic" viewBox="0 0 24 24" v-html="IC.leave"></svg><span>离开</span>
+      </button>
+      <button v-if="iAmHost" class="ctl" @click="onEnd"><svg class="ic" viewBox="0 0 24 24" v-html="IC.close"></svg><span>{{ narrow ? '结束' : '结束会议' }}</span></button>
+    </footer>
+  </div>
+</template>
+
+<style>
+#app{height:100%}
+.ic{width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round;flex:none}
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;height:38px;padding:0 16px;border-radius:9px;border:1px solid var(--line);background:var(--card2);color:var(--fg);font:inherit;font-weight:500;cursor:pointer;text-decoration:none;white-space:nowrap}
+.btn:hover{background:var(--hover)}
+.btn:disabled{opacity:.5;cursor:default}
+.btn.pri{background:var(--brand);border-color:var(--brand);color:#fff}
+.btn.pri:hover:not(:disabled){background:#B8333B}
+.btn.sm{height:30px;padding:0 10px;font-size:12.5px;border-radius:8px}
+.btn.big{height:44px;width:100%;font-size:15px}
+:focus-visible{outline:2px solid var(--gold);outline-offset:2px}
+
+.door{min-height:100%;display:flex;align-items:center;justify-content:center;padding:24px 16px}
+.box{width:100%;max-width:400px;background:var(--card);border:1px solid var(--line);border-radius:14px;padding:26px 24px;display:flex;flex-direction:column;gap:16px}
+.box.center{text-align:center}
+.box h1{margin:0;font-size:19px;font-weight:600;overflow-wrap:anywhere}
+.sec{display:flex;flex-direction:column;gap:8px}
+.sec label{font-size:12.5px;color:var(--muted)}
+.line{display:flex;gap:8px}
+.line.center{justify-content:center}
+.line input{flex:1;min-width:0}
+.door input:not([type=checkbox]){height:38px;padding:0 12px;border-radius:9px;border:1px solid var(--line);background:var(--input);color:var(--fg);font:inherit;width:100%}
+.door input::placeholder{color:var(--ph)}
+.checks{display:flex;flex-direction:column;gap:8px;font-size:13.5px}
+.checks label{display:flex;align-items:center;gap:8px;cursor:pointer}
+.checks input,.host input{width:16px;height:16px;accent-color:var(--brand);flex:none}
+.hint{margin:0;color:var(--muted);font-size:13px;line-height:1.7}
+.hint a{color:var(--gold)}
+.err{margin:0;padding:9px 12px;border-radius:9px;background:color-mix(in srgb,var(--bad) 14%,transparent);color:var(--bad);font-size:13px}
+
+/* 会议中一律深色：画面在深底上才看得清 */
+.meet{height:100%;display:flex;flex-direction:column;background:#0b0d11;color:#e8ebef}
+.top{display:flex;align-items:center;gap:10px;padding:10px 14px;min-height:50px}
+.top .ttl{font-size:15px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+.top .muted,.side .muted{color:#8d96a3;white-space:nowrap}
+.meet .btn{background:#1d222a;border-color:#2a313b;color:#e8ebef}
+.meet .btn:hover{background:#262c36}
+.meet .btn.pri{background:#A32931;border-color:#A32931;color:#fff}
+.seg{display:flex;border:1px solid #2a313b;border-radius:8px;overflow:hidden;flex:none}
+.seg button{display:flex;align-items:center;gap:5px;height:28px;padding:0 9px;border:0;background:#14181e;color:#8d96a3;font:inherit;font-size:12.5px;cursor:pointer}
+.seg button.on{background:#2a313b;color:#fff}
+.seg .ic{width:15px;height:15px}
+.tip{margin:0 14px 8px;padding:8px 8px 8px 12px;min-height:44px;border-radius:9px;background:#3a2d10;color:#f5c46a;font-size:13px;display:flex;align-items:center;gap:8px}
+.tip.info{background:#16283f;color:#9cc4ff}
+.tip .x{margin-left:auto}
+.x{display:inline-flex;align-items:center;justify-content:center;width:28px;height:28px;border:0;border-radius:7px;background:transparent;color:inherit;cursor:pointer;flex:none}
+.x:hover:not(:disabled){background:rgba(255,255,255,.1)}
+.x:disabled{opacity:.35;cursor:default}
+.x.pri{background:#A32931;color:#fff;width:34px;height:34px;border-radius:9px}
+
+.body{flex:1;min-height:0;display:flex;gap:8px;padding:0 8px}
+.stage{flex:1;min-width:0;min-height:0;display:flex;flex-direction:column;gap:8px;position:relative}
+.stage.staged{flex-direction:row}
+.grid{flex:1;min-height:0;display:grid;gap:8px}
+.main{flex:1;min-width:0;min-height:0;position:relative;background:#000;border-radius:12px;overflow:hidden}
+.main.tile{background:#171b22}
+.main video.fit{object-fit:contain}
+.strip{flex:none;width:200px;display:flex;flex-direction:column;gap:8px;overflow:hidden}
+.strip .tile{flex:none;aspect-ratio:16/9;width:100%}
+.more{flex:none;height:32px;border:1px dashed #2a313b;border-radius:9px;background:transparent;color:#8d96a3;font:inherit;font-size:12.5px;cursor:pointer}
+.more:hover{color:#e8ebef;border-color:#8d96a3}
+.tile{position:relative;background:#171b22;border:0;padding:0;border-radius:12px;overflow:hidden;min-height:0;min-width:0;display:flex;align-items:center;justify-content:center;outline:2px solid transparent;outline-offset:-2px;transition:outline-color .15s;color:inherit;font:inherit;cursor:pointer}
+.tile:disabled{cursor:default}
+.tile.speaking{outline-color:#2fb344}
+.tile:focus-visible{outline-color:#C9A46A}
+.tile video,.main video{width:100%;height:100%;object-fit:cover;display:block}
+video.mirror{transform:scaleX(-1)}
+.avatar{width:clamp(44px,22%,96px);aspect-ratio:1;border-radius:50%;background:#2a313b;color:#e8ebef;display:flex;align-items:center;justify-content:center;font-size:clamp(18px,3.4vw,38px);font-weight:600}
+.strip .avatar{width:44px;font-size:18px}
+.tag{position:absolute;left:8px;bottom:8px;max-width:calc(100% - 16px);display:flex;align-items:center;gap:5px;padding:3px 8px;border-radius:7px;background:rgba(0,0,0,.6);color:#fff;font-size:12.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.tag .ic{width:14px;height:14px}
+.ic.off{color:#f0525a}
+.ic.hand{color:#f5c46a}
+.unpin{position:absolute;right:8px;top:8px}
+.pager{display:flex;align-items:center;justify-content:center;gap:8px;font-size:12.5px;color:#8d96a3}
+
+.side{flex:none;width:312px;background:#171b22;border:1px solid #2a313b;border-radius:12px;display:flex;flex-direction:column;min-height:0}
+.ph{display:flex;align-items:center;justify-content:space-between;padding:10px 8px 10px 14px;border-bottom:1px solid #2a313b}
+.scroll{flex:1;min-height:0;overflow-y:auto}
+.side ul{list-style:none;margin:0;padding:6px}
+.side li{display:flex;align-items:center;gap:8px;padding:6px 8px;min-height:42px;border-radius:8px}
+.side .nm{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.sub{display:flex;align-items:center;justify-content:space-between;padding:10px 14px 2px;font-size:12px;color:#8d96a3}
+.host{display:flex;flex-direction:column;gap:9px;padding:12px 14px;border-top:1px solid #2a313b;font-size:13px}
+.host label{display:flex;align-items:center;gap:8px;cursor:pointer}
+.host .btn{align-self:flex-start}
+.msgs{padding:10px 12px;display:flex;flex-direction:column;gap:10px}
+.empty{margin:auto 0;text-align:center;color:#8d96a3;font-size:12.5px;line-height:1.7}
+.msg .mh{font-size:12px;color:#8d96a3}
+.msg .mh time{margin-left:4px;font-variant-numeric:tabular-nums}
+.msg .mt{margin-top:2px;padding:7px 10px;border-radius:9px;background:#1d222a;font-size:13.5px;line-height:1.55;overflow-wrap:anywhere;white-space:pre-wrap;display:inline-block;max-width:100%}
+.msg.mine{text-align:right}
+.msg.mine .mt{background:#3b1b1f;text-align:left}
+.send{display:flex;gap:8px;padding:10px;border-top:1px solid #2a313b}
+.send input{flex:1;min-width:0;height:34px;padding:0 10px;border-radius:9px;border:1px solid #2a313b;background:#0f1318;color:#e8ebef;font:inherit}
+.send input::placeholder{color:#5a6370}
+
+.bar{display:flex;justify-content:center;gap:8px;padding:10px 8px calc(10px + env(safe-area-inset-bottom));flex-wrap:wrap}
+.ctl{position:relative;display:flex;flex-direction:column;align-items:center;gap:3px;min-width:72px;padding:8px 10px;border-radius:11px;border:1px solid #2a313b;background:#1d222a;color:#e8ebef;font:inherit;font-size:12px;cursor:pointer}
+.ctl .ic{width:20px;height:20px}
+.ctl:hover{background:#262c36}
+.ctl:disabled{opacity:.5;cursor:default}
+.ctl.off{color:#f0525a}
+.ctl.on{background:#2a313b;border-color:#C9A46A}
+.ctl.bad{background:#A32931;border-color:#A32931;color:#fff}
+.ctl.bad:hover{background:#B8333B}
+.badge{position:absolute;top:-5px;right:-5px;min-width:18px;height:18px;padding:0 5px;border-radius:9px;background:#f0525a;color:#fff;font-size:11px;font-weight:600;line-height:18px;text-align:center}
+@media (max-width:699px){
+  .top .btn span,.seg span{display:none}
+  .stage.staged{flex-direction:column}
+  .strip{width:auto;flex-direction:row;height:84px}
+  .strip .tile{width:auto;height:100%;aspect-ratio:4/3}
+  .more{height:auto;padding:0 10px}
+  .side{position:absolute;inset:50px 8px 76px;width:auto;z-index:2}
+  .meet{position:relative}
+  .bar{gap:5px}
+  .ctl{min-width:0;flex:1;padding:8px 2px;font-size:11px}
+  .ctl span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:100%}
+}
+@media (prefers-reduced-motion:reduce){.tile{transition:none}}
+</style>
