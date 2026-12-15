@@ -96,6 +96,7 @@ table { border-collapse: collapse; width: 100%; } td, th { text-align: left; pad
     <div class="card">
       <h2>组网</h2>
       <div class="row"><label class="k">开关</label><div class="v"><label><input type="checkbox" id="fNet"> 加入组网</label> <span id="netInfo" class="hint"></span></div></div>
+      <div class="row"><label class="k">归属账号</label><div class="v"><button class="plain" id="claimBtn" type="button">生成认领码</button> <span id="claimInfo" class="hint">组网要先把这台设备登记到账号名下：生成认领码，在网页控制台登录账号后，“设备”页点“添加设备”输入。</span></div></div>
       <div id="netPeers"></div>
       <div class="row"><label class="k" for="fSubnets">开放网段</label><div class="v"><input id="fSubnets" placeholder="例如 192.168.3.0/24，多个用逗号隔开；留空 = 不开放">
         <div class="hint">把本机所在的内网开放给组网里的其他设备：它们访问这些地址时，流量经本机转进去（对方看到的来源是本机）。只能填私有网段，默认不开放。</div>
@@ -198,7 +199,7 @@ table { border-collapse: collapse; width: 100%; } td, th { text-align: left; pad
     text('sFp', s.fp);
     text('sNoScreen', s.screen ? '' : '这台设备没有画面：别人连上来只能用远程终端、文件传输、端口隧道和组网。');
     var n = s.net || {};
-    text('netInfo', !n.supported ? '（这台机器不支持：需要管理员权限和虚拟网卡）' : n.ip ? '本机虚拟地址 ' + n.ip : '');
+    text('netInfo', !n.supported ? '（这台机器不支持：需要管理员权限和虚拟网卡）' : n.need === 'login' ? '（这台设备还没归到账号名下，组不了网：请管理员在控制台“管理”页把它分给一个账号）' : n.ip ? '本机虚拟地址 ' + n.ip : '');
     $('fNet').disabled = !n.supported;
     var peers = n.peers || [], h = '';
     if (peers.length) {
@@ -274,6 +275,13 @@ table { border-collapse: collapse; width: 100%; } td, th { text-align: left; pad
       refresh(false);
     });
   }
+  $('claimBtn').onclick = function () {
+    $('claimBtn').disabled = true;
+    api('POST', '/api/claim', {}, function (code, d) {
+      $('claimBtn').disabled = false;
+      text('claimInfo', code === 200 ? '认领码 ' + d.code + '（10 分钟内有效，只能用一次）。在网页控制台登录账号，“设备”页点“添加设备”输入。' + ((d.owners || []).length ? '现在归属：' + d.owners.join('、') : '') : (d.error || '生成失败'));
+    });
+  };
   $('saveBtn').onclick = function () {
     if (!cur) return;
     var b = {}, v;

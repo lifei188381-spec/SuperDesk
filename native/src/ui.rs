@@ -1229,6 +1229,18 @@ fn book_set(id: String, patch: Value) {
 fn mesh_state() -> Value {
     crate::mesh::state()
 }
+/// macOS：安装组网组件（mesh_mac.rs；弹一次系统的管理员密码框）。别的系统用不着
+#[tauri::command]
+async fn mesh_helper_install() -> R<()> {
+    #[cfg(target_os = "macos")]
+    {
+        tauri::async_runtime::spawn_blocking(crate::mesh_mac::install_helper_elevated).await.map_err(es)?.map_err(es)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Err("这个系统不需要组网组件".into())
+    }
+}
 /// 输密码的窗口点了“连接”：先和对方核对这个验证码 / 固定密码，对了并且勾了“记住密码”才记在本机（不同步到服务器）
 #[tauri::command]
 async fn pass_check(device: String, pass: String, remember: bool) -> R<()> {
@@ -1452,7 +1464,7 @@ pub fn run() -> anyhow::Result<()> {
         .invoke_handler(tauri::generate_handler![
             sites_list, site_add, center_probe, site_remove, site_login, site_logout, site_devices,
             get_state, open_console, open_browser, latest_version, save_settings, install_agent, uninstall_agent, open_perm, net_diagnose, tunnel_state, tunnel_login, tunnel_logout, tunnel_add, tunnel_remove, open_remote, book_set, book_remove, tunnel_register, set_access, refresh_code, net_quick, set_tunnel_policy, server_call, restart_if_updated, tunnel_rename, embed_params, set_control, tunnel_open, wall_get, plugins_list, plugin_install, plugin_remove, plugin_open,
-            ident_forget, mesh_state, set_net_subnets, set_net_route, pass_check, pass_set, open_files, ft_state, ft_ls, ft_mkdir, ft_send, ft_cancel, ft_pause, ft_clear, ft_test_report, ft_places,
+            ident_forget, mesh_state, mesh_helper_install, set_net_subnets, set_net_route, pass_check, pass_set, open_files, ft_state, ft_ls, ft_mkdir, ft_send, ft_cancel, ft_pause, ft_clear, ft_test_report, ft_places,
             open_term, term_state, term_send, term_input, term_clip, term_test_report, set_term_policy, ice_extra_get, ice_extra_set, servers_extra_get, servers_extra_set, set_lock_policy, set_wall_share, tunnels_in, set_privacy_policy, set_host_option, display_guard, set_privacy_look, privacy_preview, set_ui_theme
         ])
         .setup(|app| {

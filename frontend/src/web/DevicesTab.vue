@@ -43,6 +43,18 @@ async function goCode(view) {
 }
 
 // ---------- 搜索 / 筛选 / 排序 ----------
+// 添加设备：不带界面的设备（Linux 服务器版等）用 superdesk --claim 或本机管理页生成认领码，在这里输入就登记到自己名下
+const claimOpen = ref(false), claimCode = ref(''), claimBusy = ref(false);
+async function claim() {
+  if (claimBusy.value || !claimCode.value.trim()) return;
+  claimBusy.value = true;
+  try {
+    const r = await call({ type: 'device-claim', code: claimCode.value.trim() });
+    message.success(`已添加：${(r && (r.name || r.device)) || '设备'}`);
+    claimCode.value = ''; claimOpen.value = false;
+  } catch (e) { message.error(errText(e)); }
+  claimBusy.value = false;
+}
 const kw = ref('');
 const saved = lsGet('sd_console_filter', {}) || {};
 const fState = ref(['all', 'on', 'off'].includes(saved.s) ? saved.s : 'all');
@@ -124,9 +136,22 @@ async function wake(d) {
         <p>{{ summary }}</p>
       </div>
       <div class="ph-a">
+        <button class="icon-btn" type="button" @click="claimOpen = !claimOpen"><svg-icon name="plus" :size="15" />添加设备</button>
         <a class="icon-btn" :href="DOWNLOAD" style="text-decoration:none"><svg-icon name="download" :size="15" />下载客户端</a>
       </div>
     </header>
+
+    <!-- 凭认领码添加设备 -->
+    <form v-if="claimOpen" class="quick" @submit.prevent="claim">
+      <div class="quick-t">
+        <span class="quick-ic"><svg-icon name="plus" :size="19" /></span>
+        <div><b>添加设备</b><span>带界面的客户端登录账号就自动添加；Linux 服务器版运行 superdesk --claim（或在本机管理页）生成认领码</span></div>
+      </div>
+      <n-input v-model:value="claimCode" placeholder="认领码，例如 ABCD-EFGH" :maxlength="12" class="q-id" :input-props="{ autocomplete: 'off', autocapitalize: 'characters', spellcheck: false, 'aria-label': '认领码' }" />
+      <div class="q-btns">
+        <n-button type="primary" attr-type="submit" :loading="claimBusy" :disabled="!claimCode.trim()">添加</n-button>
+      </div>
+    </form>
 
     <!-- 设备码直连 -->
     <form class="quick" @submit.prevent="goCode(false)">

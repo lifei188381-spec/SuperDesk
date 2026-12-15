@@ -817,7 +817,11 @@ async fn connect_once(cfg: &mut Config, via: Option<crate::bridge::Found>) -> Re
                 });
             }
             // 组网：可以互通的设备名单、对端经服务器转来的信令
-            Some("net-peers") => crate::mesh::send(cfg, crate::mesh::Cmd::Peers(m["list"].clone())),
+            Some("net-peers") => {
+                // need：没登录账号的设备不组网（协议 9.1）。先定能不能开网卡，再给名单
+                crate::mesh::send(cfg, crate::mesh::Cmd::Gate(m["need"].as_str().unwrap_or_default().to_string()));
+                crate::mesh::send(cfg, crate::mesh::Cmd::Peers(m["list"].clone()));
+            }
             Some("net") => crate::mesh::send(cfg, crate::mesh::Cmd::Net { from: m["from"].as_str().unwrap_or_default().to_string(), data: m["data"].clone() }),
             // 服务器上发布了新版本
             Some("update") => crate::update::request_check(m["version"].as_str().unwrap_or_default()),

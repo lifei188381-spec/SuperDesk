@@ -9,6 +9,7 @@ import { st, isAdmin, call, setToken, logout, api, tele } from './sig';
 import { message, dialog, errText, copyText } from './ui';
 import SvgIcon from './SvgIcon.vue';
 import PlanUsage from './PlanUsage.vue';
+import MeshLinks from '@/common/MeshLinks.vue';
 
 const HOME = api('?home'), DOWNLOAD = api('download');
 const REPO = 'https://github.com/lifei188381-spec/SuperDesk';
@@ -120,6 +121,11 @@ const v = (k) => (ver.value && ver.value[k]) || '';
     <p class="muted tip">设备的备注名、分组、访问密码和端口隧道在 SuperDesk 客户端里管理，会跟着账号同步到这里。</p>
 
     <plan-usage />
+
+    <section class="panel">
+      <div class="panel-h"><svg-icon name="link" :size="18" /><h2>组网：和别的账号互通</h2></div>
+      <mesh-links :call="call" />
+    </section>
 
     <section class="panel">
       <div class="panel-h"><svg-icon name="lock" :size="18" /><h2>修改登录密码</h2></div>

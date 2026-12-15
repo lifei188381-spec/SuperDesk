@@ -43,12 +43,14 @@ test('有账号、不开放免登录：除免登录的两条跳过，其余全�
   } finally { s.stop(); }
 });
 
-test('开放免登录、公布接入密钥、不给账号：除要账号的 P-18 跳过，其余全过', async () => {
+test('开放免登录、公布接入密钥、不给账号：除要账号的 P-17、P-18 跳过，其余全过', async () => {
   const s = await startServer({ guest: true, publishKey: true });
   try {
     const rs = await run({ site: s.base, turnSecret: s.turnSecret });
-    assert.deepStrictEqual(brief(rs.filter((r) => r.id !== 'P-18')), []);
+    // P-17：没登录账号的设备不组网，没有账号令牌就没法让两台测试设备互通
+    assert.deepStrictEqual(brief(rs.filter((r) => r.id !== 'P-18' && r.id !== 'P-17')), []);
     assert.strictEqual(rs.find((r) => r.id === 'P-18').status, 'skip');
+    assert.strictEqual(rs.find((r) => r.id === 'P-17').status, 'skip');
   } finally { s.stop(); }
 });
 

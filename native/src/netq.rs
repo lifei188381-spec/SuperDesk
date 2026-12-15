@@ -462,8 +462,10 @@ impl RateCtl {
             // 真冲过了线路容量会丢包，上面的分支照常降下来
             let fast = self.ceiling >= f64::MAX && loss == 0.0 && rtt > 0.0 && rtt < FAST_RTT;
             let free = if fast { self.fast_free(rtt) } else { START_KBPS };
-            // 第一份报告跳到门槛的一半（老门槛下就是 FAST_START_KBPS）
-            let start = (free / 2.0).max(FAST_START_KBPS);
+            // 第一份报告跳到门槛的一半（老门槛下就是 FAST_START_KBPS）。取整往上：调用方按整数 kbps 存目标再传回来，
+            // 不取整时 4K 局域网的 7464.5 被截成 7464，下一份又判成“没到起步”跳回 7464.5，目标原地打转、
+            // 帧率上限一直压在 30（0.12.112 实测 Mac mini 4K，卡了近三分钟，直到往返抖过 10 毫秒才脱出来）
+            let start = (free / 2.0).max(FAST_START_KBPS).ceil();
             // 目标已经是实际用到的两倍以上：再加也没人用，先停在这儿，等画面动起来、真用上了再接着加
             let unused = self.sent > 0.0 && cur > (self.sent * 2.0).max(free);
             if fast && cur < start {
@@ -581,7 +583,7 @@ mod tests {
             (first, rc.cur)
         };
         let (first, cur) = run(need, 0.003);
-        assert_eq!(first, need / 2.0);
+        assert_eq!(first, (need / 2.0).ceil());
         assert!(cur >= need && cur <= need * 1.2, "4K 局域网 10 份报告后 {cur}");
         assert_eq!(fps_cap(cur as u32, 3840, 2160, 60, 0.0), 60);
         // 4K 120 帧要 30M 左右：封顶 FAST_FREE_MAX_KBPS
@@ -597,6 +599,21 @@ mod tests {
             assert_eq!(first, FAST_START_KBPS);
             assert!(cur >= 10_000.0 && cur <= FAST_FREE_KBPS * 1.2, "2K 及以下 {cur}");
         }
+    }
+
+    #[test]
+    fn fast_start_survives_integer_target() {
+        // session.rs 每轮把目标按 u32 存起来再写回 rc.cur：起步值是小数时不能因截断原地打转
+        let mut rc = RateCtl::new(2500.0);
+        rc.set_sent(2000.0);
+        rc.set_need(need_kbps(3840, 2160, 60) as u32 as f64);
+        let mut cur = 2500u32;
+        for _ in 0..6 {
+            cur = rc.on_report(0.0, 0.006, 300.0, 50_000.0) as u32;
+            rc.cur = cur as f64;
+        }
+        assert!(cur as f64 > need_kbps(3840, 2160, 60) / 2.0 * 1.5, "4K 局域网 6 份报告后目标还在 {cur}");
+        assert_eq!(fps_cap(cur, 3840, 2160, 60, 0.0), 60);
     }
 
     #[test]

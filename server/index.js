@@ -155,6 +155,8 @@ const stripPass = (book) => {
 }
 data.devices = data.devices || {};
 data.invites = data.invites || [];
+// 跨账号组网（协议 9.1）：{ id, a: 发邀请的账号, b: 被邀请的账号, on: 对方接受了没有, t }
+data.meshLinks = data.meshLinks || [];
 // 档位模板（server/plans.js）：演示站用，不接支付。用量每 30 秒落一次盘
 const plans = planMod.create(data, saveData);
 setInterval(() => plans.flush(), 30e3).unref();
@@ -477,6 +479,35 @@ async function handle(req, res) {
     tele.srv('login.fail', { kind: 'password', name: String(body.username || 'admin').slice(0, 30) }, 'warn', { ip, rate: 'login.fail', max: 100 });
     console.log(`[登录失败] ${ip} ${String(body.username || 'admin').slice(0, 30)}`);
     return send(401, JSON.stringify({ error: '账号或密码错误' }));
+  }
+
+  // 认领码：不带界面的设备（Linux 服务器版、Windows 7 兼容版）没有登录入口，凭注册口令换一个一次性的认领码，
+  // 登录了账号的人在控制台输这个码，把设备登记到自己名下（device-claim）。服务器上不用输账号密码
+  if (url.pathname === '/api/claim-code' && req.method === 'POST') {
+    const ip = ipOf(req);
+    if (locked(ip)) return send(429, JSON.stringify({ error: '尝试次数过多，请 15 分钟后再试' }));
+    let body = {};
+    try { body = JSON.parse(await readBody(req)); } catch { return send(400, JSON.stringify({ error: '请求格式错误' })); }
+    const id = String(body.device || ''), d = /^\d{9}$/.test(id) ? data.devices[id] : null;
+    if (!d || !safeEq(sha256(String(body.secret || '')), d.secret)) {
+      noteFail(ip);
+      return send(403, JSON.stringify({ error: '设备验证失败（设备要先连上过这台服务器）' }));
+    }
+    // release：设备自己退出所有账号（卸载、换主人时用）
+    if (body.release === true) {
+      if ((d.owners || []).length) {
+        d.owners = [];
+        saveData();
+        audit(null, 'device-release', d.name || id, ip);
+        broadcastDevices();
+      }
+      return send(200, JSON.stringify({ owners: [] }));
+    }
+    for (const [c, x] of claims) if (x.device === id || x.exp < Date.now()) claims.delete(c);
+    let code = '';
+    for (let i = 0; i < 8; i++) code += CLAIM_CHARS[crypto.randomInt(CLAIM_CHARS.length)];
+    claims.set(code, { device: id, exp: Date.now() + CLAIM_TTL });
+    return send(200, JSON.stringify({ code, ttl: CLAIM_TTL / 1000, owners: ownerNames(id) }));
   }
 
   // 凭邀请码注册普通账号
@@ -1476,11 +1507,35 @@ function netAssign(id) {
   console.warn('[组网] 虚拟 IP 分完了');
   return '';
 }
-// 两台设备能不能互通：有共同的归属账号，或者都没分配归属（只归管理员）
+// 认领码（/api/claim-code、device-claim）：只在内存里，10 分钟有效、用一次；一台设备同时只有一个。字符去掉了容易看混的
+const claims = new Map(), CLAIM_TTL = 600e3, CLAIM_CHARS = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
+// 两个账号是不是互相接进了对方的组网（一方邀请、另一方接受）。只看这两个账号，不传递：甲和乙通、乙和丙通，甲和丙不通
+const meshPartners = (x, y) => data.meshLinks.some((l) => l.on && ((l.a === x && l.b === y) || (l.a === y && l.b === x)));
+// 两台设备能不能互通：都得有归属账号（登录过）；有共同的归属账号，或者各自的归属账号之间有接受了的邀请。
+// 没有归属的设备不组网——以前“都没归属的互通”，在谁都能装客户端的站点上等于把互不相识的人放进同一个网
 function netLinked(a, b) {
   const oa = (data.devices[a] || {}).owners || [], ob = (data.devices[b] || {}).owners || [];
-  if (a === b || !data.devices[a] || !data.devices[b]) return false;
-  return (!oa.length && !ob.length) || oa.some((o) => ob.includes(o));
+  if (a === b || !data.devices[a] || !data.devices[b] || !oa.length || !ob.length) return false;
+  return oa.some((o) => ob.includes(o)) || oa.some((x) => ob.some((y) => meshPartners(x, y)));
+}
+// 对端不是同账号的设备（靠邀请连进来的）时，它归哪个账号：给界面标出来
+function netAcct(a, b) {
+  const oa = (data.devices[a] || {}).owners || [], ob = (data.devices[b] || {}).owners || [];
+  if (oa.some((o) => ob.includes(o))) return '';
+  const y = ob.find((y) => oa.some((x) => meshPartners(x, y)));
+  return (data.users.find((u) => u.id === y) || {}).name || '';
+}
+// 这台设备为什么组不了网：'login' = 没有归属账号。能组网时是空的
+const netNeed = (id) => (((data.devices[id] || {}).owners || []).length ? '' : 'login');
+// 一个账号看到的邀请：发出的、收到的
+const meshLinksOf = (u) => data.meshLinks.filter((l) => l.a === u.id || l.b === u.id).map((l) => {
+  const other = data.users.find((x) => x.id === (l.a === u.id ? l.b : l.a));
+  return { id: l.id, name: (other && other.name) || '', dir: l.a === u.id ? 'out' : 'in', on: !!l.on, t: l.t };
+});
+// 邀请变了：名单重发；两边开着的控制台 / 客户端收到新的邀请列表
+function meshLinksChanged(ids) {
+  broadcastNetPeers();
+  clients.forEach((c) => c.user && ids.includes(c.user.id) && tx(c, { type: 'mesh-links', list: meshLinksOf(c.user) }));
 }
 const netCapable = (h) => !!h && h.info.caps.includes('net1');
 // 开放网段（子网路由，协议 9.6）：只认私有网段（10/8、172.16/12、192.168/16、100.64/10）里、前缀 8～32、
@@ -1503,7 +1558,7 @@ function normSubnets(list) {
   }
   return out;
 }
-// 设备主人的档位里某项限额：几个主人取最宽的（null = 不限）；没有主人（只归管理员）的设备不限
+// 设备主人的档位里某项限额：几个主人取最宽的（null = 不限）；没有主人的设备不限（组网它本来就进不去）
 function deviceCap(id, key) {
   const owners = ((data.devices[id] || {}).owners || []).map((o) => data.users.find((x) => x.id === o)).filter(Boolean);
   if (!owners.length) return null;
@@ -1517,14 +1572,14 @@ function deviceCap(id, key) {
 }
 // 档位限额：组网设备数、开放网段数（协议 9.6 / 规范 11.1：开放什么由设备决定，服务方只能少转告）。
 // 每个账号按设备登记的先后取前 N 台进网、按同样顺序取前 M 个开放网段；一台设备只要在任一个主人的额度里就算进网。
-// 没有主人（只归管理员）的设备不受限。结果给 netPeers 用：allowed = 进网的设备，subnets = 每台设备能转告的网段
+// 没有主人的设备不进网（必须登录）。结果给 netPeers 用：allowed = 进网的设备，subnets = 每台设备能转告的网段
 function meshQuota() {
   const allowed = new Set(), subnets = new Map();
   const owned = new Map(); // 账号 id -> [设备 id]，按登记先后
   for (const [id, d] of Object.entries(data.devices)) {
     if (!d.vip) continue;
     const ow = d.owners || [];
-    if (!ow.length) { allowed.add(id); const h = hosts.get(id); subnets.set(id, (h && h.info.subnets) || []); continue; }
+    if (!ow.length) continue;
     for (const o of ow) (owned.get(o) || owned.set(o, []).get(o)).push(id);
   }
   for (const [uid, ids] of owned) {
@@ -1552,7 +1607,9 @@ function netPeers(id, q = meshQuota()) {
     if (!d.vip || !vipInNet(d.vip) || !netLinked(id, pid) || !q.allowed.has(pid)) continue;
     const h = hosts.get(pid);
     const on = netCapable(h) && !!h.info.net;
-    out.push({ id: pid, ip: d.vip, name: (h && h.info.name) || d.name || '', on, pub: d.idKey || '', subnets: (on && q.subnets.get(pid)) || [] });
+    // acct：对方是别的账号经邀请接进来的，这里是那个账号的名字（同账号的不带）
+    const acct = netAcct(id, pid);
+    out.push({ id: pid, ip: d.vip, name: (h && h.info.name) || d.name || '', on, pub: d.idKey || '', subnets: (on && q.subnets.get(pid)) || [], ...(acct ? { acct } : {}) });
   }
   return out.sort((x, y) => (x.id < y.id ? -1 : 1));
 }
@@ -1567,10 +1624,12 @@ function broadcastNetPeers() {
   const q = meshQuota();
   for (const [id, h] of hosts) {
     if (!netCapable(h)) continue;
-    const s = JSON.stringify(netPeers(id, q));
+    // need：这台设备现在组不了网的原因（'login' = 没登录账号）。新客户端看到就不开网卡、提示去登录；老客户端不认，名单是空的
+    const need = netNeed(id);
+    const s = JSON.stringify({ type: 'net-peers', list: netPeers(id, q), ...(need ? { need } : {}) });
     if (s === h.netSent) continue;
     h.netSent = s;
-    tx(h.ws, { type: 'net-peers', list: JSON.parse(s) });
+    h.ws.send(s);
   }
 }
 const extList = (u) => {
@@ -1751,6 +1810,26 @@ function api(u, m, ip) {
       }
       return null;
     }
+    case 'device-claim': {
+      // 凭设备上生成的认领码把它登记到自己名下。码输错按来源地址记失败（和登录共用限流）
+      if (locked(ip)) throw new Error('尝试次数过多，请 15 分钟后再试');
+      const code = str(m.code, 20).toUpperCase().replace(/[^A-Z0-9]/g, '');
+      const c = claims.get(code), d = c && c.exp >= Date.now() ? data.devices[c.device] : null;
+      if (!d) { noteFail(ip); throw new Error('认领码不对或已过期（10 分钟内有效，只能用一次）'); }
+      d.owners = d.owners || [];
+      if (!d.owners.includes(u.id)) {
+        const cap = plans.limit(u, 'devices');
+        if (cap !== null && Object.values(data.devices).filter((x) => (x.owners || []).includes(u.id)).length >= cap) {
+          throw new Error(`账号名下的设备已达档位上限（${cap} 台），可以在控制台“账号”页升级档位`);
+        }
+        d.owners.push(u.id);
+        saveData();
+        audit(u, 'device-claim', d.name || c.device, ip);
+      }
+      claims.delete(code);
+      broadcastDevices();
+      return { device: c.device, name: d.name || '' };
+    }
     case 'device-unbind': {
       const d = data.devices[m.device];
       if (!d || !safeEq(sha256(String(m.secret || '')), d.secret)) throw new Error('设备验证失败');
@@ -1878,6 +1957,52 @@ function api(u, m, ip) {
       planChanged();
       return plans.info(u);
     }
+    case 'mesh-links':
+      return meshLinksOf(u);
+    case 'mesh-invite': {
+      // 邀请另一个账号接进自己的组网：对方接受后，两个账号名下开着组网的设备互通
+      if (locked(ip)) throw new Error('尝试次数过多，请 15 分钟后再试');
+      const t = userByName(str(m.name, 40));
+      // 账号名输错按来源地址记失败（和登录共用限流）：不能拿这个接口一个个试出站上有哪些账号
+      if (!t || t.disabled) { noteFail(ip); throw new Error('没有这个账号'); }
+      if (t.id === u.id) throw new Error('不用邀请自己：同一个账号下的设备本来就互通');
+      const old = data.meshLinks.find((l) => (l.a === u.id && l.b === t.id) || (l.a === t.id && l.b === u.id));
+      if (old && (old.on || old.a === u.id)) throw new Error(old.on ? '已经和这个账号互通了' : '已经邀请过，等对方接受');
+      if (old) {
+        // 对方先邀请了我：再邀请回去就是接受
+        old.on = true;
+      } else {
+        if (data.meshLinks.filter((l) => l.a === u.id || l.b === u.id).length >= 50) throw new Error('邀请太多了，先清掉一些');
+        data.meshLinks.push({ id: 'm' + crypto.randomBytes(6).toString('hex'), a: u.id, b: t.id, on: false, t: Date.now() });
+      }
+      saveData();
+      audit(u, old ? 'mesh-accept' : 'mesh-invite', t.name, ip);
+      meshLinksChanged([u.id, t.id]);
+      return meshLinksOf(u);
+    }
+    case 'mesh-accept': {
+      // 只有被邀请的一方能接受
+      const l = data.meshLinks.find((x) => x.id === m.id && x.b === u.id);
+      if (!l) throw new Error('这条邀请已经不在了');
+      if (!l.on) {
+        l.on = true;
+        saveData();
+        audit(u, 'mesh-accept', (data.users.find((x) => x.id === l.a) || {}).name || '', ip);
+        meshLinksChanged([l.a, l.b]);
+      }
+      return meshLinksOf(u);
+    }
+    case 'mesh-remove': {
+      // 两边都能删：撤回邀请、拒绝、或者断开已经互通的
+      const l = data.meshLinks.find((x) => x.id === m.id && (x.a === u.id || x.b === u.id));
+      if (l) {
+        data.meshLinks = data.meshLinks.filter((x) => x !== l);
+        saveData();
+        audit(u, 'mesh-remove', (data.users.find((x) => x.id === (l.a === u.id ? l.b : l.a)) || {}).name || '', ip);
+        meshLinksChanged([l.a, l.b]);
+      }
+      return meshLinksOf(u);
+    }
     case 'invite-list':
       need();
       return data.invites.map((x) => ({ ...x, by: (data.users.find((y) => y.id === x.by) || {}).name || '', users: data.users.filter((y) => y.invite === x.code).map((y) => y.name) }));
@@ -1970,9 +2095,12 @@ function api(u, m, ip) {
       data.users = data.users.filter((x) => x !== t);
       delete data.userdata[t.id];
       for (const d of Object.values(data.devices)) if (d.owners) d.owners = d.owners.filter((o) => o !== t.id);
+      data.meshLinks = data.meshLinks.filter((l) => l.a !== t.id && l.b !== t.id);
       saveData();
       audit(u, 'user-del', t.name, ip);
       clients.forEach((c) => c.user === t && c.close());
+      // 它名下的设备没了归属、它的邀请也没了：设备列表和组网名单都要重发
+      broadcastDevices();
       return null;
     }
     case 'devices-all':
@@ -2359,6 +2487,7 @@ wssSignal.on('connection', (ws, req) => {
       const fail = (why) => tx(ws, { type: 'net', from: to, data: { k: 'err', why } });
       if (!m.data || typeof m.data !== 'object' || Array.isArray(m.data) || JSON.stringify(m.data).length > 16384) return;
       if (!netCapable(h) || !h.info.net) return fail('本机没开组网');
+      if (netNeed(deviceId)) return fail('要先登录账号才能组网');
       if (!netLinked(deviceId, to)) return fail('不是可以互通的设备');
       if (!t) return fail('对方不在线');
       if (!netCapable(t) || !t.info.net) return fail('对方没开组网');

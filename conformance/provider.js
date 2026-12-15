@@ -260,9 +260,17 @@ async function run(o) {
       if (!a.ok.net) skip('这家没有组网（ok 里没有 net）');
       const mesh = a.ok.net;
       const b = await host({ msg: net });
+      // 谁和谁互通还没进规范。样板实现要求设备登录了账号、同账号（或受邀的账号）之间才通：
+      // 有账号令牌就用它的 device-bind 把两台测试设备登记到这个账号名下，测完解除。别家不认这条消息也没关系，下面照样按名单判断
+      let acct = null;
+      const bindBoth = (type) => [a, b].forEach((h) => acct.put({ type, rid: type + h.id, device: h.id, secret: h.secret }));
+      if (ctx.token) {
+        try { acct = await ctl('auth'); bindBoth('device-bind'); } catch { acct = null; }
+      }
+      try {
       const seen = (f) => b.next((m) => m.type === 'net-peers' && (m.list || []).some((x) => x.id === a.id && f(x)), 3000).then((m) => m.list.find((x) => x.id === a.id));
       let e;
-      try { e = await seen(() => true); } catch { skip('两台测试设备在这家不算能互通的设备（名单里没有对方）'); }
+      try { e = await seen(() => true); } catch { skip('两台测试设备在这家不算能互通的设备（名单里没有对方；样板实现要给账号令牌）'); }
       must(Array.isArray(e.subnets), 'net-peers 的条目里没有 subnets');
       must(same(e.subnets, ['192.168.77.0/24']), '下发的网段不对（默认路由、公网、主机位不为 0 的都该丢掉）：' + JSON.stringify(e.subnets));
       // 和组网自己的网段重叠的不下发
@@ -283,6 +291,9 @@ async function run(o) {
       a.shut();
       e = await seen((x) => !x.on);
       must(same(e.subnets, []), '设备下线了，网段还在：' + JSON.stringify(e.subnets));
+      } finally {
+        if (acct) { try { bindBoth('device-unbind'); await acct.next((m) => m.rid === 'device-unbind' + b.id, 2000); } catch {} }
+      }
     });
 
     await check('P-18', '5.4', '网络可达性：设备自报的 reach 合规的原样进设备列表、变了跟着变，不合规的当没报', async () => {

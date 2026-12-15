@@ -31,12 +31,15 @@ mod input;
 #[path = "input_linux.rs"]
 mod input;
 mod keymap;
+mod claim;
 mod mesh;
 mod mesh_nat;
 #[cfg(windows)]
 mod mesh_win;
 #[cfg(target_os = "linux")]
 mod mesh_linux;
+#[cfg(target_os = "macos")]
+mod mesh_mac;
 mod mux;
 #[cfg(all(any(windows, target_os = "macos"), feature = "ui"))]
 mod ndec;
@@ -480,6 +483,33 @@ fn main() -> anyhow::Result<()> {
             }
         }
     }
+    // 把本机登记到账号名下 / 退出账号（不带界面的版本没有登录入口；没有归属账号的设备不组网）
+    if has("--claim") {
+        return match claim::code() {
+            Ok((code, owners)) => {
+                if !owners.is_empty() {
+                    println!("这台设备现在归属账号：{}", owners.join("、"));
+                }
+                println!("认领码：{code}\n（10 分钟内有效，只能用一次）\n\n用浏览器打开服务器的网页控制台、登录你的账号，在“设备”页点“添加设备”，输入这个认领码，这台设备就登记到你的账号名下。");
+                Ok(())
+            }
+            Err(e) => anyhow::bail!("{e}"),
+        };
+    }
+    if has("--unclaim") {
+        return match claim::release() {
+            Ok(()) => {
+                println!("这台设备已退出所有账号（退出后不再组网，直到重新登记）");
+                Ok(())
+            }
+            Err(e) => anyhow::bail!("{e}"),
+        };
+    }
+    // 组网组件（macOS，root 身份的小后台，只管创建虚拟网卡和加减路由，见 mesh_mac.rs）及它的安装 / 卸载
+    #[cfg(target_os = "macos")]
+    if let Some(r) = mesh_mac::cli(&args) {
+        return r;
+    }
     // 隐私屏 / 画笔的遮罩子进程（由被控端拉起，见 overlay.rs）
     if has("--overlay") {
         // 遮罩子进程的标准输出是和父进程说话用的；日志走标准错误（macOS 上并进 agent.log），Windows 正式版写 overlay.log
@@ -618,6 +648,7 @@ fn linux_card() {
             (_, Some(url)) => println!("管理页（只有本机能开）：{url}"),
         }
         println!("组网：{}", if !mesh::supported() { "不可用（要 root，且系统有 /dev/net/tun）" } else if cfg.net { "已开启" } else { "未开启（--install --net on 开启）" });
+        println!("组网要先把设备登记到账号名下：superdesk --claim 生成认领码，在网页控制台“设备”页输入");
         if cfg.net && mesh::supported() {
             println!("开放网段：{}", if cfg.net_subnets.is_empty() { "无（--install --net-subnets 192.168.3.0/24 开放本机所在的网段）".to_string() } else { cfg.net_subnets.clone() });
         }

@@ -266,6 +266,11 @@ pub fn handle(req: &Req) -> Resp {
             Resp::json(200, json!({ "ok": true })).with("Set-Cookie", "sdw=; Max-Age=0; Path=/".into())
         }
         ("GET", "/api/state") if authed(req) => Resp::json(200, state()),
+        // 生成认领码：把这台设备登记到账号名下用（claim.rs）。码只在这一页显示，要在控制台登录账号后输入
+        ("POST", "/api/claim") if authed(req) => match crate::claim::code() {
+            Ok((code, owners)) => Resp::json(200, json!({ "code": code, "owners": owners })),
+            Err(why) => Resp::err(400, &why),
+        },
         ("POST", "/api/set") if authed(req) => match apply(&body()) {
             Ok(restart) => {
                 if restart {

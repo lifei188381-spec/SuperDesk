@@ -2,14 +2,14 @@
 //!
 //! 这里是和平台无关的部分：虚拟网卡上读到的 IP 包按目的地址找对端，和它之间按需建一条 WebRTC 连接
 //! （只有一条不可靠、无序的数据通道，一条消息一个 IP 包），空闲了拆掉。打洞、TURN 中继、设备身份、授权名单
-//! 都沿用远控那一套。虚拟网卡本身在 mesh_win.rs（Windows / Wintun）；别的系统还没做。
+//! 都沿用远控那一套。虚拟网卡本身在 mesh_win.rs（Windows / Wintun）、mesh_linux.rs（内核 TUN）、mesh_mac.rs（utun + root 小组件）。
 //!
 //! 传输层以后要换（比如直接 UDP），只动 `link_run` 和它用的那条数据通道：上面的“按目的地址找对端、
 //! 按需建、空闲拆、谁发起”都不变。
 //!
 //! 开放网段（子网路由，协议 9.6）：一台设备可以把它所在的内网网段开放出来。开放方在 `net-on` 里报给服务器，
 //! 服务器在 `net-peers` 里转给别的成员；接收方自己再核对一遍，把选中的网段的路由指到虚拟网卡上，发往这些网段的
-//! 包走到开放方那条链路。开放方收到后交给系统转发（Linux）或程序里的用户态 NAT（mesh_nat.rs，Windows）。
+//! 包走到开放方那条链路。开放方收到后交给系统转发（Linux）或程序里的用户态 NAT（mesh_nat.rs，Windows、macOS）。
 //!
 //! 不记包的内容：日志里只有对端设备码、链路状态和包的个数。
 use crate::tunnel::{self, Hold};
@@ -198,6 +198,8 @@ pub enum Cmd {
     Ice(Vec<RTCIceServer>),
     /// `net-peers` 的 list
     Peers(Value),
+    /// `net-peers` 的 need：服务器说这台设备现在组不了网的原因（`login` = 没登录账号），能组网时是空的
+    Gate(String),
     /// `net` 消息
     Net { from: String, data: Value },
 }
@@ -212,6 +214,8 @@ struct Peer {
     pubkey: String,
     /// 它开放的网段（本机核对过的）
     subnets: Vec<Net>,
+    /// 对方是别的账号经邀请接进来的：那个账号的名字（同账号的为空）。只给界面看
+    acct: String,
 }
 
 /// 链路的读循环和主循环共用的路由表
@@ -553,6 +557,8 @@ struct Node {
     /// 连上过服务器、但它没给地址（老服务器）
     no_server: bool,
     want_on: bool,
+    /// 服务器说组不了网的原因（见 `Cmd::Gate`）。不为空时不开网卡
+    need: String,
     tun: Option<Arc<dyn Tun>>,
     tun_rx: Option<mpsc::Receiver<Vec<u8>>>,
     tun_err: String,
@@ -806,9 +812,9 @@ impl Node {
 
     /// 开关、地址和网卡对齐：该开就开，该关就关
     fn sync(&mut self) {
-        let should = self.want_on && self.my.is_some();
+        let should = self.want_on && self.my.is_some() && self.need.is_empty();
         if !should {
-            self.close_tun(if self.want_on { "服务器没给地址" } else { "开关关了" });
+            self.close_tun(if !self.want_on { "开关关了" } else if !self.need.is_empty() { "没登录账号" } else { "服务器没给地址" });
             self.tun_err.clear();
             self.tun_retry = None;
         } else if self.tun.is_none() && self.tun_retry.is_none_or(|t| Instant::now() >= t) {
@@ -1031,6 +1037,7 @@ impl Node {
                     name: p["name"].as_str().unwrap_or_default().chars().take(40).collect(),
                     on: p["on"] == true,
                     pubkey: p["pub"].as_str().unwrap_or_default().to_string(),
+                    acct: p["acct"].as_str().unwrap_or_default().chars().take(40).collect(),
                     // 开放的网段：本机再按 9.6 核对一遍，不合格的不用（服务器不该下发，但不信它）
                     subnets: p["subnets"]
                         .as_array()
@@ -1104,7 +1111,7 @@ impl Node {
                 };
                 let l = self.links.get(&p.id);
                 json!({
-                    "id": p.id, "name": p.name, "ip": p.ip.to_string(), "on": p.on, "state": state, "why": why,
+                    "id": p.id, "name": p.name, "acct": p.acct, "ip": p.ip.to_string(), "on": p.on, "state": state, "why": why,
                     "path": l.map(|l| match l.shared.path.load(Ordering::Relaxed) { 1 => "direct", 2 => "relay", _ => "" }).unwrap_or(""),
                     "rx": l.map(|l| l.shared.rx.load(Ordering::Relaxed)).unwrap_or(0),
                     "tx": l.map(|l| l.shared.tx.load(Ordering::Relaxed)).unwrap_or(0),
@@ -1149,7 +1156,7 @@ impl Node {
         routes.sort_by(|a, b| a["net"].as_str().cmp(&b["net"].as_str()).then(a["via"].as_str().cmp(&b["via"].as_str())));
         let mine = self.routes.read().unwrap().mine.clone();
         json!({
-            "want": self.want_on, "on": self.on(), "online": self.out.is_some(),
+            "want": self.want_on, "on": self.on(), "online": self.out.is_some(), "need": self.need,
             "ip": self.my.map(|m| m.0.to_string()).unwrap_or_default(), "bits": self.my.map(|m| m.1).unwrap_or(0),
             "err": err, "peers": peers,
             "offer": self.offer.iter().map(|n| n.to_string()).collect::<Vec<_>>(), "offerErr": self.offer_err,
@@ -1187,6 +1194,7 @@ pub async fn run(env: Env, mut cmds: mpsc::UnboundedReceiver<Cmd>) {
         my: None,
         no_server: false,
         want_on: false,
+        need: String::new(),
         tun: None,
         tun_rx: None,
         tun_err: String::new(),
@@ -1252,6 +1260,14 @@ pub async fn run(env: Env, mut cmds: mpsc::UnboundedReceiver<Cmd>) {
                     n.set_peers(&list);
                     n.publish();
                 }
+                Some(Cmd::Gate(need)) => {
+                    if need != n.need {
+                        log::info!("组网：{}", if need.is_empty() { "服务器放行了".to_string() } else { format!("服务器说现在组不了网（{need}）") });
+                        n.need = need;
+                        n.sync();
+                        n.publish();
+                    }
+                }
                 Some(Cmd::Net { from, data }) => n.on_net(from, data),
             },
             p = recv_opt(&mut n.tun_rx) => match p {
@@ -1305,7 +1321,11 @@ pub fn supported() -> bool {
     {
         crate::mesh_linux::available()
     }
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(target_os = "macos")]
+    {
+        crate::mesh_mac::available()
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
         false
     }
@@ -1326,6 +1346,11 @@ pub fn state() -> Value {
     }
     let c = crate::config::read();
     v["supported"] = json!(supported());
+    // macOS：创建网卡要经 root 的组网组件，没装时界面给安装按钮
+    #[cfg(target_os = "macos")]
+    {
+        v["helper"] = json!(if crate::mesh_mac::helper_ready() { "ok" } else { "none" });
+    }
     v["want"] = json!(c.net);
     // 设置里的原文（被控端没在跑时界面也要能显示、能改）
     v["offerCfg"] = json!(c.net_subnets);
@@ -1335,11 +1360,16 @@ pub fn state() -> Value {
 
 /// 本机已经能到的网段：各网卡（本程序的虚拟网卡除外）所在的网段，加上系统路由表里的路由（含 VPN 的策略路由表）
 fn local_nets() -> Vec<Net> {
+    // macOS 的网卡名是系统分配的（utunN）
+    #[cfg(target_os = "macos")]
+    let mine = crate::mesh_mac::ifname();
+    #[cfg(not(target_os = "macos"))]
+    let mine: Option<String> = None;
     #[allow(unused_mut)]
     let mut v: Vec<Net> = if_addrs::get_if_addrs()
         .unwrap_or_default()
         .into_iter()
-        .filter(|i| i.name != "superdesk0" && i.name != "SuperDesk")
+        .filter(|i| i.name != "superdesk0" && i.name != "SuperDesk" && Some(&i.name) != mine.as_ref())
         .filter_map(|i| match i.addr {
             if_addrs::IfAddr::V4(v4) if !v4.ip.is_loopback() => Some(Net::of(v4.ip, u32::from(v4.netmask).leading_ones() as u8)),
             _ => None,
@@ -1349,6 +1379,8 @@ fn local_nets() -> Vec<Net> {
     v.extend(crate::mesh_linux::route_nets());
     #[cfg(windows)]
     v.extend(crate::mesh_win::route_nets());
+    #[cfg(target_os = "macos")]
+    v.extend(crate::mesh_mac::route_nets());
     v
 }
 /// 本机各网卡的 IPv4 地址
@@ -1382,7 +1414,11 @@ fn real_env(cfg: &crate::config::Config) -> Env {
             {
                 crate::mesh_linux::open(_ip, _bits)
             }
-            #[cfg(not(any(windows, target_os = "linux")))]
+            #[cfg(target_os = "macos")]
+            {
+                crate::mesh_mac::open(_ip, _bits)
+            }
+            #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
             {
                 Err(anyhow!("这个系统的组网还没做"))
             }

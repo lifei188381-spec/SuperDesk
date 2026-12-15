@@ -2,7 +2,8 @@
 // 组网：开关、本机的虚拟 IP、能互通的设备和每条链路的状态（直连 / 中继）。数据来自被控端写的快照（native/src/mesh.rs）
 import { ref, computed, onUnmounted } from 'vue';
 import { NCard, NSwitch, NButton, NTag, NInput } from 'naive-ui';
-import { invoke } from '../store';
+import { invoke, call, st, loggedIn } from '../store';
+import MeshLinks from '@/common/MeshLinks.vue';
 import { toast } from '@/common/theme';
 
 const m = ref(null), busy = ref(false), msg = ref('');
@@ -13,7 +14,9 @@ onUnmounted(() => clearInterval(timer));
 
 const peers = computed(() => (m.value && m.value.peers) || []);
 // 开关开了、网卡还没起来的那一小段
-const starting = computed(() => !!m.value && m.value.want && !m.value.on && !m.value.err);
+// 没登录账号的设备不组网（服务器在名单里带 need: 'login'）
+const needLogin = computed(() => !!m.value && m.value.need === 'login');
+const starting = computed(() => !!m.value && m.value.want && !m.value.on && !m.value.err && !needLogin.value);
 async function toggle(on) {
   busy.value = true; msg.value = '';
   try {
@@ -21,6 +24,14 @@ async function toggle(on) {
     if (m.value) m.value.want = on;
   } catch (e) { msg.value = String(e); }
   busy.value = false;
+  load();
+}
+// macOS：创建虚拟网卡要管理员权限，由一个只管网卡的小组件代办（native/src/mesh_mac.rs），装一次
+const helperBusy = ref(false);
+async function installHelper() {
+  helperBusy.value = true; msg.value = '';
+  try { await invoke('mesh_helper_install'); toast('组网组件已安装'); } catch (e) { if (String(e) !== '已取消') msg.value = String(e); }
+  helperBusy.value = false;
   load();
 }
 // 开放网段（子网路由，协议 9.6）：本机把所在的内网开放给组网里的其他设备
@@ -75,31 +86,43 @@ function stateOf(p) {
 <template>
   <section class="page">
     <n-card title="组网">
-      <div class="muted">打开后，这台电脑多一块名叫 SuperDesk 的虚拟网卡和一个固定的虚拟 IP。同一个账号下也打开了组网的电脑，可以直接用虚拟 IP 互相访问（ping、远程桌面、共享文件夹、自己起的服务），不用再一个个建端口隧道。流量点对点加密传输，打不通时走中继。</div>
+      <div class="muted">打开后，这台电脑多一块 SuperDesk 的虚拟网卡和一个固定的虚拟 IP。要先登录账号：同一个账号下也打开了组网的电脑，可以直接用虚拟 IP 互相访问（ping、远程桌面、共享文件夹、自己起的服务），不用再一个个建端口隧道；别的账号的设备要互相邀请、接受后才互通。流量点对点加密传输，打不通时走中继。</div>
       <template v-if="m && m.supported">
         <div class="sw" style="margin-top:12px">
           <span class="grow"><b>加入组网</b><small v-if="m.ip">本机虚拟 IP：<code class="ip" @click="copy(m.ip)">{{ m.ip }}</code></small></span>
           <n-switch :value="!!m.want" :loading="busy" @update:value="toggle" />
         </div>
-        <p v-if="m.err" class="err">{{ m.err }}</p>
+        <div v-if="m.helper === 'none'" class="sw" style="margin-top:12px">
+          <span class="grow"><b>还差一步：安装组网组件</b><small>Mac 上创建虚拟网卡要管理员权限。装一个只负责创建网卡、加减路由的小组件（只用装一次，要输一次本机的管理员密码），数据不经过它。</small></span>
+          <n-button type="primary" :loading="helperBusy" @click="installHelper">安装组网组件</n-button>
+        </div>
+        <div v-if="needLogin && m.want" class="sw" style="margin-top:12px">
+          <span class="grow"><b>登录账号后才能组网</b><small>{{ loggedIn ? '这台电脑还没登记到账号名下，稍等几秒；一直不行就退出账号重新登录一次。' : '没有登录的设备不会和任何设备互通。登录后，这台电脑自动接进这个账号的组网。' }}</small></span>
+          <n-button v-if="!loggedIn" type="primary" @click="st.loginOpen = true">登录</n-button>
+        </div>
+        <p v-if="m.helper !== 'none' && m.err" class="err">{{ m.err }}</p>
         <p v-else-if="starting" class="muted">{{ m.stale ? '被控端没有运行，或者刚启动、还没准备好…' : m.online === false ? '正在等服务器连上…' : '正在创建虚拟网卡…' }}</p>
         <p class="err">{{ msg }}</p>
       </template>
-      <p v-else-if="m" class="muted" style="margin-top:10px">这台电脑暂时用不了：组网第一期只支持 64 位 Windows 版客户端（Mac 在做，32 位 Windows 7 版不支持）。</p>
+      <p v-else-if="m" class="muted" style="margin-top:10px">这台电脑暂时用不了：组网支持 64 位 Windows、macOS 和 Linux 服务器版（32 位 Windows 7 版不支持）。</p>
     </n-card>
 
     <n-card v-if="m && m.supported && m.want" title="可以互通的设备">
-      <div v-if="!peers.length" class="muted">还没有别的设备。在另一台电脑上登录同一个账号的设备、打开组网后会出现在这里。</div>
+      <div v-if="!peers.length" class="muted">还没有别的设备。在另一台电脑上登录同一个账号、打开组网后会出现在这里。</div>
       <div v-for="p in peers" :key="p.id" class="peer">
         <div class="grow" style="min-width:0">
           <b>{{ p.name || p.id }}</b>
-          <small>设备码 {{ p.id }}<template v-if="p.state === 'up'"> · 收 {{ p.rx }} 发 {{ p.tx }} 个包</template></small>
+          <small>设备码 {{ p.id }}<template v-if="p.acct"> · 账号 {{ p.acct }}</template><template v-if="p.state === 'up'"> · 收 {{ p.rx }} 发 {{ p.tx }} 个包</template></small>
           <small v-if="p.why" class="why">{{ p.why }}</small>
         </div>
         <code class="ip" title="点击复制" @click="copy(p.ip)">{{ p.ip }}</code>
         <n-tag size="small" :type="stateOf(p).k" :bordered="false">{{ stateOf(p).t }}</n-tag>
       </div>
-      <div class="muted" style="margin-top:10px">同一个账号下、都开了组网的电脑自动互通。别的电脑能 ping 通本机；其余端口照本机的 Windows 防火墙规则（新网卡算“公用网络”）。</div>
+      <div class="muted" style="margin-top:10px">同一个账号下、都开了组网的电脑自动互通，别的账号的设备受邀后才互通。别的电脑能 ping 通本机；其余端口照本机的防火墙规则（Windows 上新网卡算“公用网络”）。</div>
+    </n-card>
+
+    <n-card v-if="m && m.supported && loggedIn" title="和别的账号互通">
+      <mesh-links :call="call" />
     </n-card>
 
     <n-card v-if="m && m.supported && m.want" title="开放本机所在的网段">
