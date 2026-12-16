@@ -6,11 +6,15 @@ use serde_json::{json, Value};
 use std::time::Duration;
 
 fn post(body: Value) -> Result<Value, String> {
+    post_to("claim-code", body)
+}
+
+fn post_to(api: &str, body: Value) -> Result<Value, String> {
     let cfg = crate::config::read();
     if cfg.server.is_empty() || cfg.id.len() != 9 || cfg.secret.is_empty() {
         return Err("还没有配置服务器，或者设备还没连上过服务器".into());
     }
-    let url = format!("{}/api/claim-code", crate::update::http_base(&cfg.server));
+    let url = format!("{}/api/{api}", crate::update::http_base(&cfg.server));
     let mut b = body;
     b["device"] = json!(cfg.id);
     b["secret"] = json!(cfg.secret);
@@ -20,7 +24,7 @@ fn post(body: Value) -> Result<Value, String> {
         // 服务器给了原因（设备验证失败、次数太多）就原样给人看
         Err(ureq::Error::Status(code, r)) => {
             let why = r.into_string().ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).and_then(|v| v["error"].as_str().map(String::from));
-            return Err(why.unwrap_or_else(|| if code == 404 { "这台服务器的版本太旧，还没有认领码".into() } else { format!("服务器返回 {code}") }));
+            return Err(why.unwrap_or_else(|| if code == 404 { "这台服务器的版本太旧，还不支持这个功能".into() } else { format!("服务器返回 {code}") }));
         }
         Err(e) => return Err(format!("连不上服务器：{e}")),
     };
@@ -39,4 +43,15 @@ pub fn code() -> Result<(String, Vec<String>), String> {
 /// 本机退出所有账号
 pub fn release() -> Result<(), String> {
     post(json!({ "release": true })).map(|_| ())
+}
+
+/// 会议室模式（会议大屏）：凭设备私钥换一张会议室票据（12 小时），交给会议室页面向 /meet 报到。
+/// 页面拿不到设备私钥，票据只能用来报到成这台设备的会议室（协议 10.10）
+#[cfg(feature = "ui")]
+pub fn room_ticket() -> Result<Value, String> {
+    let v = post_to("room-ticket", json!({}))?;
+    if v["ticket"].as_str().unwrap_or("").is_empty() {
+        return Err("服务器没有给会议室票据".into());
+    }
+    Ok(json!({ "ticket": v["ticket"], "ttl": v["ttl"], "claimed": v["claimed"] }))
 }

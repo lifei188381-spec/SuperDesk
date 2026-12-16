@@ -913,6 +913,93 @@ async fn open_meet(app: tauri::AppHandle, room: Option<String>, pass: Option<Str
     Ok(())
 }
 
+// ---------------- 会议室模式（会议大屏，ui/v/room.html；docs/meeting-room.md） ----------------
+//
+// 开着会议室模式时，程序一启动就打开全屏的会议室页面，不显示普通主界面；屏幕常亮（roommode.rs）。
+// 页面凭本机换来的会议室票据向服务器报到，设备私钥不交给页面。退出：页面右下角长按 3 秒，确认后调 room_exit。
+
+/// 打开（或叫到前面）会议室窗口
+fn open_room(app: &tauri::AppHandle) -> R<()> {
+    if let Some(w) = app.get_webview_window("room") {
+        let _ = w.show();
+        let _ = w.set_focus();
+        return Ok(());
+    }
+    let cfg = config::read();
+    if cfg.server.is_empty() {
+        return Err("还没有设置服务器地址".into());
+    }
+    let embed = json!({ "meet": true, "room": true, "server": update::http_base(&cfg.server), "device": cfg.id, "name": cfg.name });
+    let init = format!("window.__SD_EMBED = {embed};");
+    WebviewWindowBuilder::new(app, "room", WebviewUrl::App(ui_page(app, "room.html").into()))
+        .additional_browser_args(WV2_ARGS)
+        .title("SuperDesk 会议室")
+        .initialization_script(&init)
+        .inner_size(1280.0, 720.0)
+        .fullscreen(true)
+        .decorations(false)
+        .on_permission_request(|_, kind| match kind {
+            tauri::webview::PermissionKind::Microphone | tauri::webview::PermissionKind::Camera => tauri::webview::PermissionResponse::Allow,
+            _ => tauri::webview::PermissionResponse::Default,
+        })
+        .build()
+        .map_err(es)?;
+    crate::roommode::keep_awake(true);
+    Ok(())
+}
+
+/// 会议室页面报到用的票据（{ticket, ttl, claimed}）
+#[tauri::command]
+async fn room_ticket() -> R<Value> {
+    tauri::async_runtime::spawn_blocking(crate::claim::room_ticket).await.map_err(es)?
+}
+
+/// 还没登记到账号下时，大屏上显示的认领码
+#[tauri::command]
+async fn room_claim_code() -> R<String> {
+    tauri::async_runtime::spawn_blocking(|| crate::claim::code().map(|(c, _)| c)).await.map_err(es)?
+}
+
+/// 会议室模式开着没有（设置页用）
+#[tauri::command]
+fn room_mode() -> bool {
+    crate::roommode::enabled()
+}
+
+/// 进入会议室模式：记下开关（下次开机直接进），收起主窗口，打开全屏的会议室页面。
+/// 要是 async：Windows 上在同步命令里建窗口会卡死（和 open_meet 一样）
+#[tauri::command]
+async fn room_enter(app: tauri::AppHandle) -> R<()> {
+    crate::roommode::set_enabled(true)?;
+    open_room(&app)?;
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.hide();
+    }
+    Ok(())
+}
+
+/// 退出会议室模式：关掉会议室窗口，屏幕常亮跟着关，回到普通主界面
+#[tauri::command]
+async fn room_exit(app: tauri::AppHandle) -> R<()> {
+    crate::roommode::set_enabled(false)?;
+    crate::roommode::keep_awake(false);
+    if let Some(w) = app.get_webview_window("room") {
+        let _ = w.destroy();
+    }
+    show_main(&app);
+    Ok(())
+}
+
+/// 主窗口里“投屏到会议室”要连服务器的 /meet：给它服务器的网页地址（http/https）
+#[tauri::command]
+fn meet_server() -> R<String> {
+    let cfg = config::read();
+    if cfg.server.is_empty() {
+        return Err("还没有设置服务器地址".into());
+    }
+    Ok(update::http_base(&cfg.server))
+}
+
 /// 共享选择面板的内容：屏幕、正在运行的应用
 #[tauri::command]
 async fn meet_targets() -> R<Value> {
@@ -922,7 +1009,7 @@ async fn meet_targets() -> R<Value> {
     Err("这个系统不支持共享屏幕".into())
 }
 
-/// 开始共享：页面向服务器要来的共享码 + 选择（{screen} 或 {apps}，audio）。状态用 meet-share 事件回给会议窗口
+/// 开始共享：页面向服务器要来的共享码 + 选择（{screen} 或 {apps}，audio）。状态用 meet-share 事件回给页面（会议窗口，或主窗口里的投屏到会议室）
 #[tauri::command]
 fn meet_share(app: tauri::AppHandle, token: String, title: String, sel: Value) -> R<()> {
     #[cfg(any(target_os = "macos", windows))]
@@ -939,7 +1026,8 @@ fn meet_share(app: tauri::AppHandle, token: String, title: String, sel: Value) -
             if v["on"] == false {
                 no_capture(&a, false);
             }
-            let _ = a.emit_to("meet", "meet-share", v);
+            // 发给所有窗口：会议窗口里的共享、主窗口“会议”页的投屏到会议室都走这里
+            let _ = a.emit("meet-share", v);
         });
         let r = crate::meet::start(&config::read().server, token, title, sel, notify);
         if r.is_err() {
@@ -1575,13 +1663,18 @@ pub fn run() -> anyhow::Result<()> {
                 #[cfg(any(target_os = "macos", windows))]
                 crate::meet::stop();
             }
+            // 会议室窗口被系统关掉了（不是从页面上退出）：屏幕常亮跟着关，把主窗口叫出来，主界面“设置”里能再进会议室模式
+            if let (tauri::WindowEvent::Destroyed, "room") = (event, window.label()) {
+                crate::roommode::keep_awake(false);
+                show_main(window.app_handle());
+            }
         })
         .invoke_handler(tauri::generate_handler![
             sites_list, site_add, center_probe, site_remove, site_login, site_logout, site_devices,
             get_state, open_console, open_browser, latest_version, save_settings, install_agent, uninstall_agent, open_perm, net_diagnose, tunnel_state, tunnel_login, tunnel_logout, tunnel_add, tunnel_remove, open_remote, book_set, book_remove, tunnel_register, set_access, refresh_code, net_quick, set_tunnel_policy, server_call, restart_if_updated, tunnel_rename, embed_params, set_control, tunnel_open, wall_get, plugins_list, plugin_install, plugin_remove, plugin_open,
             ident_forget, mesh_state, mesh_helper_install, set_net_subnets, set_net_route, pass_check, pass_set, open_files, ft_state, ft_ls, ft_mkdir, ft_send, ft_cancel, ft_pause, ft_clear, ft_test_report, ft_places,
             open_term, term_state, term_send, term_input, term_clip, term_test_report, set_term_policy, ice_extra_get, ice_extra_set, servers_extra_get, servers_extra_set, set_lock_policy, set_wall_share, tunnels_in, set_privacy_policy, set_host_option, display_guard, set_privacy_look, privacy_preview, set_ui_theme,
-            open_meet, meet_targets, meet_share, meet_stop
+            open_meet, meet_targets, meet_share, meet_stop, meet_server, room_ticket, room_claim_code, room_mode, room_enter, room_exit
         ])
         .setup(|app| {
             crate::tunnel_client::start();
@@ -1647,6 +1740,16 @@ pub fn run() -> anyhow::Result<()> {
             #[cfg(target_os = "macos")]
             let main = main.title_bar_style(tauri::TitleBarStyle::Overlay).hidden_title(true);
             main.build()?;
+            // 会议室模式：主窗口收着，直接开全屏的会议室页面
+            if crate::roommode::enabled() {
+                if let Some(w) = app.get_webview_window("main") {
+                    let _ = w.hide();
+                }
+                if let Err(e) = open_room(app.handle()) {
+                    log::warn!("打开会议室页面失败：{e}");
+                    show_main(app.handle());
+                }
+            }
 
             // 托盘图标：左键点击打开主界面，右键菜单里有“打开”和“退出”
             use tauri::menu::{Menu, MenuItem};

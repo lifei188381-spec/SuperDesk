@@ -88,6 +88,8 @@ mod tunnel;
 mod rtcpath;
 mod tunnel_client;
 #[cfg(feature = "ui")]
+mod roommode;
+#[cfg(feature = "ui")]
 mod ui;
 #[cfg(all(windows, feature = "ui"))]
 mod gamekeys;

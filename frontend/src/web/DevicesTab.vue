@@ -3,7 +3,7 @@
 // 列的是这个账号能看到的全部设备（同账号的、设备簿里记着的别人的设备、管理员能看到的其余设备），在线离线都列。
 // 备注名、分组来自跟着账号走的设备簿（在客户端里维护，这里只读）；收藏在这里和客户端里都能改。
 import { ref, computed, h, onMounted, onBeforeUnmount } from 'vue';
-import { NInput, NButton, NSpin } from 'naive-ui';
+import { NInput, NButton, NSpin, NRadioGroup, NRadio } from 'naive-ui';
 import { st, devices, isAdmin, SELF_ID, openRemote, call, toggleFav, api } from './sig';
 import { message, dialog, errText, copyText } from './ui';
 import { fmtCode, digits, lsGet, lsSet } from '@/common/fmt';
@@ -119,6 +119,37 @@ function askPass(d, mode, view) {
   });
 }
 
+// ---------- 会议室（会议大屏，docs/meeting-room.md） ----------
+// 开着会议室模式的设备报到后自动成为会议室；这里改名字、谁能预约，或者不再当会议室用
+function roomEdit(d) {
+  const name = ref(d.room.name || ''), bookable = ref(d.room.bookable === 'all' ? 'all' : 'owners');
+  const dd = dialog.create({
+    title: '会议室设置', showIcon: false, positiveText: '保存', negativeText: '不再当会议室用',
+    content: () => h('div', { class: 'ask' }, [
+      h('p', '会议室名显示在大屏上，预约会议时也按这个名字选。'),
+      h(NInput, { value: name.value, 'onUpdate:value': (x) => { name.value = x; }, maxlength: 40, placeholder: '会议室名' }),
+      h('p', { style: 'margin-top:12px' }, '谁能把会议预约到这间会议室：'),
+      h(NRadioGroup, { value: bookable.value, 'onUpdate:value': (x) => { bookable.value = x; } }, () => [
+        h(NRadio, { value: 'owners' }, () => '只有设备的主人和管理员'),
+        h(NRadio, { value: 'all' }, () => '所有账号'),
+      ]),
+    ]),
+    onPositiveClick: async () => {
+      try { await call({ type: 'room-set', device: d.id, name: name.value.trim(), bookable: bookable.value }); message.success('已保存'); } catch (e) { message.error(errText(e)); return false; }
+      return true;
+    },
+    onNegativeClick: () => {
+      dd.destroy();
+      dialog.warning({
+        title: '不再当会议室用？', content: '这台设备从会议室列表里去掉，已经预约到这里的会议不再显示会议室。大屏上的会议室模式要在那台电脑上关掉，不然它下次报到又会出现。',
+        positiveText: '去掉', negativeText: '取消',
+        onPositiveClick: async () => { try { await call({ type: 'room-off', device: d.id }); message.success('已去掉'); } catch (e) { message.error(errText(e)); } },
+      });
+      return false;
+    },
+  });
+}
+
 // ---------- 远程开机 ----------
 // 由手动绑定（测试通过）的代发设备发开机信号。绑定在客户端里做，网页端只管点“开机”
 const waking = ref({});
@@ -209,7 +240,7 @@ async function wake(d) {
     <div v-else class="grid">
       <device-card v-for="d in list" :key="d.id" :d="d" :waking="!!waking[d.id]" :tick="tick"
         @connect="(mode, view) => connect(d, mode, view)" @wake="wake(d)" @fav="toggleFav(d)"
-        @copy="copyText(d.id, '设备码已复制')" @pass="askPass(d, 'office', false)" />
+        @copy="copyText(d.id, '设备码已复制')" @pass="askPass(d, 'office', false)" @room="roomEdit(d)" />
     </div>
 
   </div>

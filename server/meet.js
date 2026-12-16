@@ -79,6 +79,12 @@ function createMeet(o) {
   const rooms = new Map(); // 房间号 -> room
   const shareTokens = new Map(); // 共享码 -> { room, peer, until }
   const phoneTokens = new Map(); // 手机码、手机断线后的续连码 -> { room, peer, until, back }
+  // 会议室（会议大屏，docs/meeting-room.md）：在线的大屏一台一项，键是设备码
+  const roomDevs = new Map(); // 设备码 -> rd：{ id, ws, name, claimed, code, codeUntil, ctl, peer, castName, castUntil, waiter, report, ctls }
+  const ctlTokens = new Map(); // 手机控制码 -> 设备码
+  const invites = new Map(); // 一次性邀请（大屏进会不过密码、锁定、等候室）-> { room, device, until }
+  const roomCfg = { codeMinutes: 10, ...(cfg.room || {}) };
+  const R = o.rooms || null; // index.js 给的：票据、设备上的会议室信息、谁能预约
   const pool = []; // 转发进程：{ worker, server, n: 上面有几个房间 }
   let starting = null;
 
@@ -123,7 +129,7 @@ function createMeet(o) {
   // 这个人的屏幕是客户端在共享、并且他允许别人请求控制那台电脑：给出设备码
   const ctlOf = (p) => (p.comp && p.comp.comp && p.comp.comp.ctl && p.comp.comp.device) || '';
   const peerInfo = (room, p) => ({
-    id: p.id, name: p.name, host: p.id === room.host, cohost: room.cohosts.has(p.id), acct: !!p.user, hand: !!p.hand, ctl: ctlOf(p),
+    id: p.id, name: p.name, host: p.id === room.host, cohost: room.cohosts.has(p.id), acct: !!p.user, hand: !!p.hand, ctl: ctlOf(p), ...(p.roomDev ? { room: true } : {}),
     producers: [...p.producers.values()].map((x) => ({ id: x.id, kind: x.kind, source: x.appData.source, paused: x.paused })),
   });
 
@@ -147,6 +153,7 @@ function createMeet(o) {
     for (const p of [...room.peers.values(), ...room.waiting.values()]) {
       if (p.comp) dropComp(p.comp, reason);
       if (p.phone) dropPhone(p.phone, reason);
+      if (p.roomDev) roomPeerLeft(p, true);
       tx(p.ws, { ev: 'closed', reason }); p.room = null; p.waitRoom = null; try { p.ws.close(); } catch {}
     }
     room.peers.clear();
@@ -178,6 +185,7 @@ function createMeet(o) {
   function enter(room, p, back) {
     p.room = room;
     if (back && back.cohost) room.cohosts.add(p.id);
+    if (back && back.roomDev) p.roomDev = back.roomDev;
     p.waitRoom = null;
     p.key = crypto.randomBytes(12).toString('base64url');
     clearTimeout(room.emptyTimer);
@@ -199,6 +207,7 @@ function createMeet(o) {
     }
     if (takes) { if (room.peers.size > 1) cast(room, { ev: 'host', peer: p.id }, p); sendWaiting(room); }
     note('meet.join', { room: room.id, n: room.peers.size, acct: !!p.user });
+    if (p.roomDev) roomPeerEntered(p, room);
     return { me: p.id, key: p.key, name: p.name, title: room.title, host: room.host, cohost: room.cohosts.has(p.id), speaker: room.speaker, settings: room.settings, quiet, caps: room.router.rtpCapabilities, peers: others(room, p).map((x) => peerInfo(room, x)), rec: recInfo(room), canRecord: !!(rec && rec.available) };
   }
 
@@ -213,6 +222,8 @@ function createMeet(o) {
       try { pr.close(); } catch {}
       if (c.owner.room === c.room) cast(c.room, { ev: 'unproduce', peer: c.owner.id, id: pr.id }, c.owner);
     }
+    // 会议室的投屏停了：空闲时临时开的投屏房间跟着收掉，大屏回到空闲屏
+    if (c.owner.roomDev) castEnded(c.owner, c.room);
     try { c.transport && c.transport.close(); } catch {}
     if (c.ctl && c.owner.room === c.room) cast(c.room, { ev: 'screen-ctl', peer: c.owner.id, device: '' }, c.owner);
     if (c.prods && c.prods.length) { tx(c.owner.ws, { ev: 'companion', on: false, reason: reason || '' }); note('meet.share-end', { room: c.room.id }); }
@@ -290,6 +301,8 @@ function createMeet(o) {
     // 伴随连接自己断了；或者被它伴随的人走了
     if (p.comp && !p.room) return dropComp(p, '共享的连接断了');
     if (p.ph) return phoneGone(p);
+    if (p.rd) return roomChannelGone(p);
+    if (p.ctlOf) return ctlGone(p);
     if (p.comp) dropComp(p.comp, '发起共享的人离开了会议');
     if (p.waitRoom) { const w = p.waitRoom; p.waitRoom = null; if (w.waiting.delete(p.id)) sendWaiting(w); return; }
     const room = p.room;
@@ -308,7 +321,8 @@ function createMeet(o) {
       pc.ph.holdTimer = setTimeout(() => { if (pc.ph && pc.ph.held) { pc.ph.held = false; dropPhone(pc, '电脑上的会议页没有回来'); } }, REJOIN_TTL);
       tx(pc.ws, { ev: 'hold' });
     }
-    if (!gone && p.key) room.rejoin.set(p.key, { name: p.name, cohost: room.cohosts.has(p.id), until: now + REJOIN_TTL, phone: pc && pc.ph ? pc : null });
+    if (!gone && p.key) room.rejoin.set(p.key, { name: p.name, cohost: room.cohosts.has(p.id), until: now + REJOIN_TTL, phone: pc && pc.ph ? pc : null, roomDev: p.roomDev || '' });
+    if (p.roomDev) roomPeerLeft(p, gone);
     room.cohosts.delete(p.id);
     // 关传输通道，上面的发送、接收跟着关；别人那边订阅它的会各自收到 producerclose
     for (const t of p.transports.values()) { try { t.close(); } catch {} }
@@ -331,13 +345,126 @@ function createMeet(o) {
     }
   }
 
+  // ---------- 会议室（会议大屏，docs/meeting-room.md，协议 10.10） ----------
+  // 大屏（客户端的会议室模式）开两条连接：设备通道（p.rd，凭票据报到，管日程、投屏码、控制码、手机指令）和参会连接
+  // （进会时才开，就是普通参会者，p.roomDev 是它的设备码）。rd.peer 是大屏此刻在会议里的那个参会者
+  const ROOM_CMDS = new Set(['mic', 'cam', 'layout', 'stop-cast', 'leave', 'end', 'mute', 'mute-all', 'kick', 'join', 'adhoc']);
+  const randCode = () => { let c; do { c = String(crypto.randomInt(0, 1e6)).padStart(6, '0'); } while ([...roomDevs.values()].some((x) => x.code === c)); return c; };
+  function newCode(rd) { rd.code = randCode(); rd.codeUntil = Date.now() + Math.max(1, roomCfg.codeMinutes) * 60e3; }
+  // 换控制码：已连着的手机断开（上一场会的人拿着手机遥控不了下一场）
+  function newCtl(rd, reason) {
+    if (rd.ctl) ctlTokens.delete(rd.ctl);
+    rd.ctl = crypto.randomBytes(12).toString('base64url');
+    ctlTokens.set(rd.ctl, rd.id);
+    for (const c of [...rd.ctls]) { rd.ctls.delete(c); c.ctlOf = ''; tx(c.ws, { ev: 'closed', reason: reason || '控制码换了，重新扫大屏上的码' }); try { c.ws.close(); } catch {} }
+  }
+  const newInvite = (room, rd) => { const t = crypto.randomBytes(12).toString('base64url'); invites.set(t, { room, device: rd.id, until: Date.now() + 30e3 }); if (invites.size > 500) for (const [k, v] of invites) if (v.until < Date.now()) invites.delete(k); return t; };
+  const inMeeting = (rd) => !!(rd.peer && rd.peer.room);
+  const casting = (rd) => !!(rd.peer && rd.peer.comp && rd.peer.comp.comp);
+  // 这间会议室的日程：预约在这间的会，开始时间在前 12 小时到后 36 小时之间（大屏按自己的本地时间挑“今天”）
+  function scheduleOf(rd) {
+    const now = Date.now();
+    return store.list().filter((x) => x.room === rd.id && !x.personal && x.start > now - 12 * 3600e3 && x.start < now + 36 * 3600e3)
+      .sort((a, b) => a.start - b.start)
+      .map((x) => ({ id: x.id, title: x.title, start: x.start, minutes: x.minutes || 60, by: (R && R.userName(x.owner)) || '', live: rooms.has(x.id) ? rooms.get(x.id).peers.size : 0 }));
+  }
+  function roomState(rd) {
+    const r = inMeeting(rd) ? rd.peer.room : null;
+    return {
+      device: rd.id, name: rd.name, claimed: rd.claimed, code: rd.claimed ? rd.code : '', codeUntil: rd.claimed ? rd.codeUntil : 0, ctl: rd.claimed ? rd.ctl : '',
+      schedule: rd.claimed ? scheduleOf(rd) : [],
+      meeting: r ? { room: r.id, title: r.title, cast: !!r.castOf, n: r.peers.size } : null,
+      cast: casting(rd) ? { name: rd.castName || '' } : null,
+    };
+  }
+  // 状态变了：大屏页面、连着的手机各收一份；控制台的设备列表跟着刷新（在开会 / 在投屏）
+  function pushState(rd) {
+    if (!rd || !rd.ws) return;
+    const s = roomState(rd);
+    tx(rd.ws, { ev: 'room-state', ...s });
+    for (const c of rd.ctls) tx(c.ws, { ev: 'state', ...s, page: rd.report || null });
+    if (R && R.changed) R.changed(rd.id);
+  }
+  const pushDevice = (id) => { if (id) pushState(roomDevs.get(id)); };
+  function roomPeerEntered(p, room) {
+    const rd = roomDevs.get(p.roomDev);
+    if (!rd) return;
+    rd.peer = p;
+    if (rd.waiter && rd.waiter.room === room) { const w = rd.waiter; rd.waiter = null; w.ok(p); }
+    pushState(rd);
+  }
+  function roomPeerLeft(p, gone) {
+    const rd = roomDevs.get(p.roomDev);
+    if (!rd || rd.peer !== p) return;
+    rd.peer = null;
+    rd.castName = ''; rd.castUntil = 0;
+    // 一场会结束了（不是断线马上要重连）：换控制码，换投屏码
+    if (gone) { newCtl(rd, '这场会结束了，重新扫大屏上的码'); newCode(rd); rd.report = null; }
+    pushState(rd);
+  }
+  function castEnded(owner, room) {
+    const rd = roomDevs.get(owner.roomDev);
+    if (rd) { rd.castName = ''; rd.castUntil = 0; pushState(rd); }
+    if (room.castOf && rooms.get(room.id) === room) setImmediate(() => closeRoom(room, '投屏结束了'));
+  }
+  function roomChannelGone(p) {
+    const rd = p.rd;
+    p.rd = null;
+    if (roomDevs.get(rd.id) !== rd) return;
+    roomDevs.delete(rd.id);
+    ctlTokens.delete(rd.ctl);
+    for (const c of [...rd.ctls]) { c.ctlOf = ''; tx(c.ws, { ev: 'closed', reason: '会议室大屏离线了' }); try { c.ws.close(); } catch {} }
+    if (rd.waiter) { const w = rd.waiter; rd.waiter = null; w.bad(new Error('会议室大屏离线了')); }
+    note('meet.room-off', { dev: rd.id });
+    if (R && R.changed) R.changed(rd.id);
+  }
+  function ctlGone(p) { const rd = roomDevs.get(p.ctlOf); p.ctlOf = ''; if (rd) rd.ctls.delete(p); }
+  // 投屏码输错：和会议号共用“10 分钟 20 次”
+  function missCode(p) {
+    try { miss(p); } catch (e) { if (/太多/.test(e.message)) throw e; }
+    throw new Error('投屏码不对，看一下大屏上的 6 位数字');
+  }
+  const findByCode = (p, code) => {
+    code = String(code || '').replace(/\D/g, '');
+    const rd = code.length === 6 ? [...roomDevs.values()].find((x) => x.claimed && x.code === code) : null;
+    if (!rd) missCode(p);
+    return rd;
+  };
+  // 等大屏进到某个房间（服务器发了 go 之后）
+  const waitPeer = (rd, room, ms) => new Promise((ok, bad) => {
+    if (rd.waiter) rd.waiter.bad(new Error('会议室大屏换去进别的会了'));
+    const w = { room, ok: (x) => { clearTimeout(t); ok(x); }, bad: (e) => { clearTimeout(t); bad(e); } };
+    const t = setTimeout(() => { if (rd.waiter === w) rd.waiter = null; bad(new Error('会议室大屏没有响应，稍后再试')); }, ms);
+    rd.waiter = w;
+  });
+  const roomOwner = (rd) => { const info = R && R.get(rd.id); return (info && info.owners[0]) || ''; };
+  // 控制台改了会议室名、设备被认领 / 放手了
+  function syncInfo(rd) {
+    const info = R && R.get(rd.id);
+    if (!info || (info.name === rd.name && !!info.owners.length === rd.claimed)) return false;
+    rd.name = info.name; rd.claimed = !!info.owners.length;
+    return true;
+  }
+  // 投屏码到点换、会议室信息变了：30 秒看一遍
+  const roomTimer = setInterval(() => {
+    const now = Date.now();
+    for (const rd of roomDevs.values()) {
+      let dirty = syncInfo(rd);
+      // 正在投屏时不换码（换了大屏上的码对不上正在投的人，会让人以为断了）
+      if (rd.codeUntil < now && !casting(rd)) { newCode(rd); dirty = true; }
+      if (dirty) pushState(rd);
+    }
+    for (const [k, v] of invites) if (v.until < now) invites.delete(k);
+  }, 30e3);
+  roomTimer.unref();
+
   // ---------- 各种请求 ----------
   const need = (cond, msg) => { if (!cond) throw new Error(msg); };
   // 存在服务器上的会议记录（预约的、个人会议室）。没给存储就只放内存里
   const store = o.store || (() => { const a = []; return { list: () => a, save: () => {} }; })();
   const roomId = (v) => clean(v, 24).toLowerCase().replace(/[\s-]/g, '');
   const savedOf = (id) => store.list().find((x) => x.id === id) || null;
-  const savedInfo = (x) => ({ id: x.id, title: x.title, pass: x.pass || '', personal: !!x.personal, waiting: !!x.waiting, muteOnJoin: !!x.muteOnJoin, ...(x.personal ? {} : { start: x.start, minutes: x.minutes }), live: rooms.has(x.id) ? rooms.get(x.id).peers.size : 0 });
+  const savedInfo = (x) => ({ id: x.id, title: x.title, pass: x.pass || '', personal: !!x.personal, waiting: !!x.waiting, muteOnJoin: !!x.muteOnJoin, ...(x.personal ? {} : { start: x.start, minutes: x.minutes, room: x.room || '', roomName: (x.room && R && R.get(x.room) && R.get(x.room).name) || '' }), live: rooms.has(x.id) ? rooms.get(x.id).peers.size : 0 });
   // 存下来的会议用 9 位数字的会议号（念得出来）；临时发起的是 10 位随机字母数字
   const newNumber = () => { let id; do { id = String(crypto.randomInt(100000000, 1000000000)); } while (rooms.has(id) || savedOf(id)); return id; };
   // 会议号是数字、猜得着：同一个来源地址 10 分钟里找不到会议 20 次就先歇着
@@ -422,6 +549,18 @@ function createMeet(o) {
         x.start = Math.round(start);
         x.minutes = Math.max(15, Math.min(720, Number(m.minutes) | 0 || 60));
       }
+      // 会议室（预约在哪间会议室，大屏上会列出来）：只能选自己能预约的；同一间会议室时间重叠的拒绝
+      const before = x.room || '';
+      if (!x.personal && m.room !== undefined) {
+        const r = clean(m.room, 12);
+        if (r && r !== before) need(R && R.canBook(u, r), '不能预约这间会议室');
+        if (r) {
+          const end = x.start + x.minutes * 60e3;
+          const clash = all.find((y) => y !== x && y.room === r && !y.personal && y.start < end && y.start + (y.minutes || 60) * 60e3 > x.start);
+          need(!clash, `这间会议室那段时间已经被预约了（${clash ? clash.title : ''}）`);
+          x.room = r;
+        } else delete x.room;
+      }
       x.title = clean(m.title, 60) || x.title || `${u.name} 的会议`;
       x.pass = clean(m.pass, 40);
       x.waiting = m.waiting === true;
@@ -432,6 +571,7 @@ function createMeet(o) {
       // 正开着的：名称、密码跟着改（设置不动，会议里主持人自己调）
       const live = rooms.get(x.id);
       if (live) { live.title = x.title; live.pass = x.pass; }
+      pushDevice(before); if (x.room !== before) pushDevice(x.room);
       return savedInfo(x);
     },
     'meeting-del'(p, m) {
@@ -439,8 +579,9 @@ function createMeet(o) {
       const all = store.list();
       const i = all.findIndex((y) => y.id === String(m.id) && y.owner === u.id && !y.personal);
       need(i >= 0, '没有这场会议');
-      all.splice(i, 1);
+      const [gone] = all.splice(i, 1);
       store.save();
+      pushDevice(gone.room);
       return null;
     },
 
@@ -458,6 +599,7 @@ function createMeet(o) {
       need(!p.room && !p.waitRoom, '已经在会议里了');
       need(!p.comp, '这条连接是替别人共享屏幕用的，不能进会议');
       need(!p.ph, '这条连接是手机替别人推摄像头用的，不能进会议');
+      need(!p.rd && !p.ctlOf, '这条连接是会议室大屏或控制器用的，不能进会议');
       need(mediasoup, why);
       const id = roomId(m.room);
       // 预约的会议、个人会议室：第一个人进的时候才开房间
@@ -469,7 +611,12 @@ function createMeet(o) {
       // 断线重连：凭上次进来时拿到的凭据（一次性），不用再过密码、锁定、等候
       const back = typeof m.rejoin === 'string' ? room.rejoin.get(m.rejoin) : null;
       if (back) room.rejoin.delete(m.rejoin);
-      const known = owner || !!(back && back.until > Date.now());
+      // 会议室大屏凭服务器发的一次性邀请进来（预约在这间的会、临时开会、投屏、会里的人邀请）：不过密码、锁定、等候室
+      const inv = typeof m.invite === 'string' ? invites.get(m.invite) : null;
+      if (inv) invites.delete(m.invite);
+      const rd = inv && inv.until > Date.now() && inv.room === room.id ? roomDevs.get(inv.device) : null;
+      if (rd) need(!(rd.peer && rd.peer.room), '会议室已经在别的会议里了');
+      const known = owner || !!(back && back.until > Date.now()) || !!rd;
       if (!known) {
         // 密码输错按来源地址限速（免得一个个试）
         if (room.pass) {
@@ -479,7 +626,8 @@ function createMeet(o) {
         need(!room.settings.lock, '主持人锁定了会议，现在进不去');
       }
       need(room.peers.size < cfg.maxPeers, `会议人满了（最多 ${cfg.maxPeers} 人）`);
-      p.name = clean(m.name, 30) || (back && back.name) || (u && u.name) || '参会者';
+      p.name = (rd && rd.name) || clean(m.name, 30) || (back && back.name) || (u && u.name) || '参会者';
+      if (rd) p.roomDev = rd.id;
       p.user = u && !u.disabled ? u.id : '';
       p.hand = false;
       // 等候室：先排着，主持人放行后收到 admitted（里面就是进房间的应答）
@@ -611,8 +759,10 @@ function createMeet(o) {
     async consume(p, m) {
       const room = p.room; need(room, '还没进会议');
       const t = [...p.transports.values()].find((x) => x.appData.dir === 'recv'); need(t, '没有下行通道');
-      // 自己名下的只能订两种：手机推的摄像头（电脑上看自己的手机画面）、自己的客户端推的屏幕（摆图层时看实际合成出来的画面）
-      const selfOk = (pr) => (pr.appData.phone && pr.kind === 'video') || (p.comp && pr.appData.source === 'screen');
+      // 自己名下的只能订两种：手机推的摄像头（电脑上看自己的手机画面）、自己的客户端推的屏幕（摆图层时看实际合成出来的画面）；
+      // 会议大屏多一种，见下
+      // 会议大屏（p.roomDev）：笔记本投上来的就挂在大屏名下，大屏要自己显示、放出声音，所以电脑声音那一路也能订
+      const selfOk = (pr) => (pr.appData.phone && pr.kind === 'video') || (p.comp && (pr.appData.source === 'screen' || (p.roomDev && pr.appData.source === 'screen-audio')));
       const owner = [...room.peers.values()].find((x) => x.producers.has(m.producer) && (x !== p || selfOk(x.producers.get(m.producer))));
       need(owner, '对方已经停了这一路');
       need(room.router.canConsume({ producerId: m.producer, rtpCapabilities: m.caps }), '这台设备解不了对方发的格式');
@@ -675,6 +825,7 @@ function createMeet(o) {
       // layers：这个客户端能把主讲人摆的图层显示在这台电脑的屏幕上
       p.comp = { room, owner, transport: null, prods: [], device: mine ? device : '', ctl: false, layers: m.layers === 1 };
       owner.comp = p;
+      if (owner.roomDev) pushDevice(owner.roomDev); // 会议室：大屏、手机上显示“某某 正在投屏”
       return { title: room.title, name: owner.name };
     },
     // 伴随连接发来 SDP offer（一条视频轨 = 屏幕，可以再带一条音轨 = 系统声音），回 answer
@@ -714,7 +865,9 @@ function createMeet(o) {
           cast(room, { ev: 'produce', peer: owner.id, producer: { id: pr.id, kind: pr.kind, source: pr.appData.source, paused: false } }, owner);
           recAdd(room, pr, owner);
         }
-        tx(owner.ws, { ev: 'companion', on: true, screen: c.prods[0].id, layers: c.layers });
+        // 会议大屏多给一个 audio：电脑声音那一路的编号，大屏要自己放出来（协议 10.10）
+        const sa = owner.roomDev && c.prods.find((x) => x.appData.source === 'screen-audio');
+        tx(owner.ws, { ev: 'companion', on: true, screen: c.prods[0].id, layers: c.layers, ...(sa ? { audio: sa.id } : {}) });
         note('meet.share', { room: room.id, audio: c.prods.length > 1 });
         return { sdp: sdpx.buildAnswer(offer, accepted, t) };
       } catch (e) {
@@ -949,6 +1102,142 @@ function createMeet(o) {
     'recording-share'(p, m) { const u = o.checkToken(m.token); need(u && !u.disabled && rec, '要先登录账号'); return rec.share(u.id, m.id, m.on !== false, m.days); },
     // 自己播放：一个 6 小时内有效的签名地址（相对站点根目录）
     'recording-url'(p, m) { const u = o.checkToken(m.token); need(u && !u.disabled && rec, '要先登录账号'); return { path: rec.signedPath(u.id, m.id) }; },
+
+    // ---------- 会议室（会议大屏） ----------
+    // 设备通道报到：票据是客户端凭设备私钥向服务器换的（/api/room-ticket），页面拿不到私钥。同一台设备新的顶掉旧的
+    'room-hello'(p, m) {
+      need(R, '这台服务器不支持会议室');
+      need(!p.room && !p.waitRoom && !p.comp && !p.ph && !p.ctlOf, '这条连接已经在用了');
+      const id = R.ticket(String(m.ticket || ''));
+      need(id, '会议室票据不对或者过期了');
+      const info = R.get(id);
+      need(info, '服务器上没有这台设备');
+      const old = roomDevs.get(id);
+      const rd = { id, ws: p.ws, name: info.name, claimed: !!info.owners.length, code: '', codeUntil: 0, ctl: '', peer: null, castName: '', waiter: null, report: null, ctls: new Set() };
+      if (old) {
+        // 页面刷新、断线重连：接着用原来的投屏码、控制码，在会议里的参会身份也接过来
+        Object.assign(rd, { code: old.code, codeUntil: old.codeUntil, peer: old.peer, castName: old.castName, report: old.report });
+        rd.ctl = old.ctl; for (const c of old.ctls) rd.ctls.add(c);
+        if (old.waiter) old.waiter.bad(new Error('会议室大屏重新连上了，再试一次'));
+        old.ctls.clear(); old.ctl = '';
+        if (old.ws !== p.ws) { tx(old.ws, { ev: 'closed', reason: '这台会议室在别处重新连上了' }); try { old.ws.close(); } catch {} }
+        roomDevs.delete(id);
+      }
+      for (const x of roomDevs.values()) if (x.ws === p.ws) need(false, '这条连接已经在用了');
+      if (!rd.code) newCode(rd);
+      if (!rd.ctl) newCtl(rd);
+      p.rd = rd;
+      roomDevs.set(id, rd);
+      R.touch(id);
+      note('meet.room-on', { dev: id, claimed: rd.claimed });
+      if (R.changed) R.changed(id);
+      return roomState(rd);
+    },
+    // 页面定时来要一次（没认领时 15 秒一次，等着被认领；平时一分钟一次刷新日程）
+    'room-state'(p) { need(p.rd, '会议室还没报到'); syncInfo(p.rd); return roomState(p.rd); },
+    // 预约在这间会议室的会：拿一个一次性邀请，页面用参会连接 join {room, invite}
+    async 'room-join'(p, m) {
+      const rd = p.rd; need(rd && rd.claimed, '会议室还没登记到账号下');
+      need(!inMeeting(rd), '已经在会议里了，先离开');
+      const sv = savedOf(String(m.id || ''));
+      need(sv && sv.room === rd.id, '这场会没有预约在这间会议室');
+      const room = rooms.get(sv.id) || (await openSaved(sv.id));
+      return { room: room.id, title: room.title, invite: newInvite(room.id, rd) };
+    },
+    // 临时开会：会议记在设备第一个所有者账号名下，大屏进去就是主持人
+    async 'room-adhoc'(p, m) {
+      const rd = p.rd; need(rd && rd.claimed, '会议室还没登记到账号下');
+      need(!inMeeting(rd), '已经在会议里了，先离开');
+      let id = '';
+      do { id = Array.from({ length: 10 }, () => ROOM_CHARS[crypto.randomInt(ROOM_CHARS.length)]).join(''); } while (rooms.has(id));
+      const room = await makeRoom(id, roomOwner(rd), clean(m.title, 60) || `${rd.name} 的会议`, '', {});
+      note('meet.create', { room: id, by: rd.name, pass: false, dev: rd.id });
+      return { room: id, title: room.title, invite: newInvite(id, rd) };
+    },
+    // 大屏（或手机）停掉正在投的屏
+    'room-cast-stop'(p) {
+      const rd = p.rd; need(rd, '会议室还没报到');
+      if (casting(rd)) dropComp(rd.peer.comp, '会议室停止了投屏');
+      return null;
+    },
+    // 大屏页面报自己的状态（麦克风、摄像头、布局、参会者摘要），服务器转给连着的手机
+    'room-report'(p, m) {
+      const rd = p.rd; need(rd, '会议室还没报到');
+      const s = m.state && typeof m.state === 'object' ? m.state : {};
+      const people = (Array.isArray(s.people) ? s.people : []).slice(0, 40).map((x) => ({ id: clean(x && x.id, 20), name: clean(x && x.name, 30), host: !!(x && x.host), mic: !!(x && x.mic), room: !!(x && x.room) }));
+      rd.report = { mic: !!s.mic, cam: !!s.cam, layout: clean(s.layout, 10), host: !!s.host, mod: !!s.mod, tip: clean(s.tip, 120), people };
+      for (const c of rd.ctls) tx(c.ws, { ev: 'state', ...roomState(rd), page: rd.report });
+      return null;
+    },
+    // 笔记本投屏：凭大屏上的投屏码（看得到码就说明人在会议室里，不用登录）。
+    // 大屏在会里：直接给它的参会身份发共享码，投上来的就是会议里的共享屏幕；空闲：先开一个锁定的投屏房间、叫大屏进去。
+    // 回的共享码交给本机客户端的 meet_share（和会议窗口共享屏幕同一条路，协议 10.5）
+    async cast(p, m) {
+      need(!p.room && !p.waitRoom && !p.comp && !p.ph && !p.rd && !p.ctlOf, '这条连接已经在用了');
+      need(mediasoup, why);
+      const rd = findByCode(p, m.code);
+      const who = clean(m.name, 30) || '有人';
+      const now = Date.now();
+      need(!casting(rd) && !(rd.castUntil > now), `${rd.castName || '有人'}正在投屏，等对方停了再投`);
+      let owner = inMeeting(rd) ? rd.peer : null;
+      if (!owner) {
+        need(roomOwner(rd), '会议室还没登记到账号下');
+        let id = '';
+        do { id = 'c' + Array.from({ length: 11 }, () => ROOM_CHARS[crypto.randomInt(ROOM_CHARS.length)]).join(''); } while (rooms.has(id));
+        const room = await makeRoom(id, roomOwner(rd), `${rd.name} 投屏`, crypto.randomBytes(9).toString('base64url'), { lock: true });
+        room.castOf = rd.id;
+        rd.castUntil = now + 20e3; rd.castName = who;
+        tx(rd.ws, { ev: 'go', room: id, title: room.title, invite: newInvite(id, rd), cast: true, by: who });
+        try { owner = await waitPeer(rd, room, 15e3); } catch (e) { rd.castUntil = 0; rd.castName = ''; closeRoom(room, '投屏没开始'); throw e; }
+        // 笔记本拿了共享码却没推上来（客户端没装好、被系统拦了）：过一会儿把房间收掉，大屏回到空闲屏
+        setTimeout(() => { if (rooms.get(id) === room && !casting(rd)) closeRoom(room, '投屏没开始'); }, SHARE_TTL + 15e3).unref();
+      }
+      const room = owner.room;
+      need(![...room.peers.values()].some((x) => [...x.producers.values()].some((y) => y.appData.source === 'screen')), '会议里已经有人在共享屏幕，等对方停了再投');
+      need(!owner.comp, '会议室正在投屏');
+      for (const [k, v] of shareTokens) if (v.until < now || v.peer === owner.id) shareTokens.delete(k);
+      const token = crypto.randomBytes(18).toString('base64url');
+      shareTokens.set(token, { room: room.id, peer: owner.id, until: now + SHARE_TTL });
+      rd.castName = who; rd.castUntil = now + SHARE_TTL;
+      note('meet.cast', { dev: rd.id, idle: !!room.castOf });
+      pushState(rd);
+      return { token, room: room.id, title: rd.name, ttl: SHARE_TTL / 1000 };
+    },
+    // 会议里的人输大屏上的投屏码：把这场会推给大屏，大屏自己进来
+    'room-invite'(p, m) {
+      const room = p.room; need(room, '还没进会议');
+      const rd = findByCode(p, m.code);
+      if (inMeeting(rd)) need(false, rd.peer.room === room ? '会议室已经在这场会里了' : rd.peer.room.castOf ? '会议室正在投屏，先在大屏上停止投屏' : '会议室正在开别的会');
+      tx(rd.ws, { ev: 'go', room: room.id, title: room.title, invite: newInvite(room.id, rd), by: p.name });
+      note('meet.room-invite', { room: room.id, dev: rd.id });
+      return { name: rd.name };
+    },
+    // 手机控制器：扫大屏上的码进来。这条连接不算参会者，只能看会议室的状态、发指令（由大屏以自己的身份执行）
+    'room-ctl'(p, m) {
+      need(!p.room && !p.waitRoom && !p.comp && !p.ph && !p.rd && !p.ctlOf, '这条连接已经在用了');
+      need(o.allow(p.ip), '尝试次数过多，请稍后再试');
+      const id = ctlTokens.get(String(m.token || ''));
+      const rd = id && roomDevs.get(id);
+      if (!rd) { o.fail(p.ip); throw new Error('控制码不对或者过期了，重新扫大屏上的码'); }
+      need(rd.ctls.size < 8, '连着这间会议室的手机太多了');
+      p.ctlOf = rd.id;
+      rd.ctls.add(p);
+      note('meet.room-ctl', { dev: rd.id });
+      return { ...roomState(rd), page: rd.report || null };
+    },
+    'room-cmd'(p, m) {
+      const rd = p.ctlOf && roomDevs.get(p.ctlOf); need(rd, '会议室大屏离线了');
+      const cmd = String(m.cmd || '');
+      need(ROOM_CMDS.has(cmd), '不认识的指令');
+      if (cmd === 'stop-cast') { if (casting(rd)) dropComp(rd.peer.comp, '会议室停止了投屏'); return null; }
+      tx(rd.ws, { ev: 'ctl', cmd, peer: clean(m.peer, 20), id: clean(m.id, 24), layout: clean(m.layout, 10), on: m.on === true });
+      return null;
+    },
+    // 预约会议时能选的会议室
+    'my-rooms'(p, m) {
+      const u = o.checkToken(m.token); need(u && !u.disabled, '要先登录账号');
+      return { list: R ? R.list(u).map((x) => ({ id: x.id, name: x.name, online: roomDevs.has(x.id) })) : [] };
+    },
   };
 
   // ---------- 连接 ----------
@@ -991,7 +1280,11 @@ function createMeet(o) {
     wss,
     /** 给站点声明、控制台用：这台服务器能不能开会议 */
     info: () => ({ enabled: !!mediasoup, why, rooms: rooms.size, peers: [...rooms.values()].reduce((a, r) => a + r.peers.size, 0), maxPeers: cfg.maxPeers, record: !!(mediasoup && rec && rec.available) }),
-    close: () => { clearInterval(beat); for (const r of [...rooms.values()]) closeRoom(r, '服务器要重启，会议已结束'); for (const x of pool.splice(0)) { try { x.worker.close(); } catch {} } },
+    /** 控制台设备列表用：这台设备是不是在线的会议大屏、在干什么（meeting / cast / 空） */
+    roomStatus: (id) => { const rd = roomDevs.get(id); return rd ? { online: true, busy: casting(rd) || (inMeeting(rd) && rd.peer.room.castOf) ? 'cast' : inMeeting(rd) ? 'meeting' : '' } : null; },
+    /** 控制台改了会议室名、设备刚被认领：马上告诉大屏 */
+    roomRefresh: (id) => { const rd = roomDevs.get(id); if (rd && syncInfo(rd)) pushState(rd); },
+    close: () => { clearInterval(beat); clearInterval(roomTimer); for (const r of [...rooms.values()]) closeRoom(r, '服务器要重启，会议已结束'); for (const x of pool.splice(0)) { try { x.worker.close(); } catch {} } },
   };
 }
 

@@ -1,0 +1,15 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark" style="color-scheme:dark">
+<head>
+<meta charset="utf-8">
+<!-- 会议室模式（会议大屏）的全屏页面：客户端在会议室模式下开机直接打开它，见 docs/meeting-room.md。
+     服务器地址、设备码、会议室名由客户端在加载前给（window.__SD_EMBED，meet + room），页面拿不到设备私钥 -->
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SuperDesk 会议室</title>
+<style>html,body{background:#0b0d11;margin:0;height:100%;overflow:hidden;cursor:default}</style>
+</head>
+<body>
+<div id="app"></div>
+<script type="module" src="../src/native/room/main.js"></script>
+</body>
+</html>
