@@ -544,14 +544,17 @@ function createMeet(o) {
       cast(room, { ev: 'hand', peer: t.id, on: t.hand });
       return null;
     },
-    // 会议里的文字消息：只转给当时在场的人，服务器不存
+    // 会议里的消息：文字（可以带表情符号），或者一个内置表情（sticker：页面自带的那一套里的编号，服务器只认格式）。
+    // 只转给当时在场的人，服务器不存。页面把它同时显示在聊天栏和画面上的弹幕里
     chat(p, m) {
       const room = p.room; need(room, '还没进会议');
-      const text = clean(m.text, 500); need(text, '消息是空的');
+      const sticker = typeof m.sticker === 'string' && /^[a-z0-9-]{1,32}$/.test(m.sticker) ? m.sticker : '';
+      const text = sticker ? '' : clean(m.text, 500);
+      need(text || sticker, '消息是空的');
       const now = Date.now();
       need(now - (p.chatAt || 0) > 400, '发得太快了');
       p.chatAt = now;
-      cast(room, { ev: 'chat', from: p.id, name: p.name, text, t: now });
+      cast(room, sticker ? { ev: 'chat', from: p.id, name: p.name, sticker, t: now } : { ev: 'chat', from: p.id, name: p.name, text, t: now });
       return null;
     },
 
@@ -576,9 +579,9 @@ function createMeet(o) {
       const t = p.transports.get(m.transport); need(t && t.appData.dir === 'send', '没有上行通道');
       const source = String(m.source || '');
       need(SOURCES[source] && SOURCES[source] === m.kind, '不认识的内容类型');
+      // 共享屏幕只能用客户端（本机采集，能按应用共享、带系统声音），网页参会只发麦克风和摄像头
+      need(source === 'mic' || source === 'cam', '网页参会不能共享屏幕，请用客户端共享');
       need(![...p.producers.values()].some((x) => x.appData.source === source), '这一路已经在发了');
-      // 同一时间只让一个人共享屏幕：画面只有一块主区域，后来的人要等前一个停
-      if (source === 'screen') need(!others(room, p).some((x) => [...x.producers.values()].some((y) => y.appData.source === 'screen')), '已经有人在共享屏幕，等对方停了再共享');
       if (source === 'mic') need(room.settings.allowUnmute || mod(room, p), '主持人没有允许自己解除静音，可以先举手');
       const pr = await t.produce({ kind: m.kind, rtpParameters: m.rtpParameters, appData: { source, peer: p.id } });
       p.producers.set(pr.id, pr);
@@ -641,9 +644,10 @@ function createMeet(o) {
       return null;
     },
 
-    // ---------- 原生客户端推屏幕 ----------
-    // 参会者要一个共享码，交给自己电脑上的客户端；客户端另开一条连接凭它进来（companion），把屏幕和系统声音以这个人的名义发出来。
-    // 客户端不算参会者：不进名单、不能订阅、不能聊天，只能推这一路。共享码一次性、两分钟内有效。
+    // ---------- 客户端共享屏幕 ----------
+    // 共享屏幕只能在客户端里做：客户端的会议窗口（就是这个参会页，跑在客户端里）要一个共享码，经本机交给客户端自己
+    // （不经过服务器转给任何设备）；客户端另开一条连接凭它进来（companion），把选中的屏幕或应用、系统声音以这个人的名义发出来。
+    // 伴随连接不算参会者：不进名单、不能订阅、不能聊天，只能推这一路。共享码一次性、两分钟内有效。
     'share-token'(p) {
       const room = p.room; need(room, '还没进会议');
       need(![...room.peers.values()].some((x) => [...x.producers.values()].some((y) => y.appData.source === 'screen')), '已经有人在共享屏幕，等对方停了再共享');
@@ -653,19 +657,6 @@ function createMeet(o) {
       const token = crypto.randomBytes(18).toString('base64url');
       shareTokens.set(token, { room: room.id, peer: p.id, until: now + SHARE_TTL });
       return { token, room: room.id, ttl: SHARE_TTL / 1000 };
-    },
-    // 自己账号名下能替自己共享屏幕的设备（在线、带 meet1 能力）。没登录的人没有
-    'share-devices'(p) {
-      need(p.room, '还没进会议');
-      return { list: p.user && o.devices ? o.devices(p.user) : [] };
-    },
-    // 叫其中一台开始共享：共享码直接经信令连接发给那台设备，不经过页面。设备本机的人点了允许才会真的推
-    'share-via'(p, m) {
-      need(p.user && o.sendDevice, '要登录账号、并且设备登记在这个账号名下，才能用客户端共享');
-      const { token, ttl } = handlers['share-token'](p);
-      shareTokens.get(token).device = String(m.device || '');
-      if (!o.sendDevice(p.user, m.device, { type: 'meet-share', token, title: p.room.title, from: p.name })) { shareTokens.delete(token); throw new Error('这台设备不在线，或者不是你账号名下的'); }
-      return { ttl };
     },
     companion(p, m) {
       need(!p.room && !p.waitRoom && !p.comp, '这条连接已经在用了');
@@ -677,24 +668,14 @@ function createMeet(o) {
       const owner = room && room.peers.get(t.peer);
       need(owner, '发起共享的人已经不在会议里');
       need(!owner.comp, '已经有一个客户端在替这个人共享');
-      // layers：这个客户端能把主讲人摆的图层显示在那台电脑的屏幕上（老客户端不报）
-      p.comp = { room, owner, transport: null, prods: [], device: t.device || '', ctl: false, layers: m.layers === 1 };
+      // device：客户端报自己的设备码，给“允许别人请求控制这台电脑”用。只认本人账号名下、在线的那台，
+      // 对不上（没登录、设备不归这个账号）就当没报，照常共享，只是不能请求控制
+      const device = String(m.device || '');
+      const mine = owner.user && o.devices && device ? o.devices(owner.user).some((d) => d.id === device) : false;
+      // layers：这个客户端能把主讲人摆的图层显示在这台电脑的屏幕上
+      p.comp = { room, owner, transport: null, prods: [], device: mine ? device : '', ctl: false, layers: m.layers === 1 };
       owner.comp = p;
       return { title: room.title, name: owner.name };
-    },
-    // 设备那头没开始共享（本机拒绝了、没人应答，或者它正忙着另一场）：共享码作废，告诉发起的人，免得页面干等。
-    // 说法由服务器定，不转设备发来的文字
-    'companion-no'(p, m) {
-      need(!p.room && !p.waitRoom && !p.comp, '这条连接已经在用了');
-      need(o.allow(p.ip), '尝试次数过多，请稍后再试');
-      const t = shareTokens.get(String(m.token || ''));
-      if (!t || t.until < Date.now()) { o.fail(p.ip); throw new Error('共享码不对，或者已经过期了'); }
-      shareTokens.delete(String(m.token));
-      const room = rooms.get(t.room);
-      const owner = room && room.peers.get(t.peer);
-      if (owner) tx(owner.ws, { ev: 'companion', on: false, refused: true, reason: m.why === 'busy' ? '那台电脑正在共享到另一场会议（或正在等人确认），这次没有开始' : '那台电脑上没有允许共享（点了拒绝，或者没有人应答）' });
-      setTimeout(() => { try { p.ws.close(); } catch {} }, 200);
-      return {};
     },
     // 伴随连接发来 SDP offer（一条视频轨 = 屏幕，可以再带一条音轨 = 系统声音），回 answer
     async publish(p, m) {

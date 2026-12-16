@@ -648,7 +648,7 @@ Linux 的系统转发：
 
 参考实现：`server/index.js`（`netPeers`、`net` 转交、`normSubnets`）、`native/src/mesh.rs`（链路、开放网段的选择和过滤）、`native/src/identity.rs`（`net_subnets` 签名声明）、`native/src/mesh_nat.rs`（用户态 NAT）、`native/src/mesh_win.rs` / `mesh_linux.rs` / `mesh_mac.rs`（网卡、路由、Linux 的系统转发、macOS 的组网组件）、`server/test/net.test.js`、一致性测试 P-17。
 
-## 10. 会议（服务端和网页参会已实现，含会控和大会议的转发策略；原生客户端把屏幕推进会议、共享画面上的图层在 Mac 上实测过，Windows 只过了编译）
+## 10. 会议（服务端、参会页、客户端会议窗口已实现；客户端共享屏幕 / 应用、图层在 Mac 上实测过，Windows 只过了编译）
 
 多人音视频会议。和前面各节不同，这一节**不在能力规范（spec.md）里**，是样板实现自带的一项功能，别的实现可以不做。
 
@@ -664,7 +664,8 @@ Linux 的系统转发：
 ### 10.2 房间
 
 - **发起要登录账号，参会不用**：凭房间号（10 位小写字母数字，随机）进，可以设密码；发起人自己不用输密码。密码输错按来源地址限速，和登录共用。
-- 会议链接是 `/m/<房间号>`，跳到参会页 `/console/meet.html#<房间号>`（`frontend/src/web/meet/`，和控制台同一套构建的另一个入口）。
+- **入口分工**：发起会议只在客户端（“会议”页，开一个独立的会议窗口）；浏览器只是参会入口，外加登录后的“我的会议”（个人会议号、预约）和“我的录像”。共享屏幕也只在客户端（见 10.5），网页参会页上没有共享按钮。
+- 会议链接是 `/m/<房间号>`，跳到参会页 `/console/meet.html#<房间号>`（`frontend/src/web/meet/`，和控制台同一套构建的另一个入口）。客户端的会议窗口用的是同一份页面（构建进客户端，`native/ui/v/meet.html`），由客户端注入 `window.__SD_EMBED = {meet: true, server, token, room, pass, create, share}` 告诉页面连哪台服务器、用哪个登录令牌、进哪场会或者发起一场。
 - 发起人进来就是主持人；发起人不在时最早进来的人先当着，主持人走了先交给联席主持人、没有就交给剩下最早进来的。
 - 联席主持人（`cohost`，主持人指定）：能做下面“主持人能做的”里除了结束会议、指定联席、转让主持人以外的事，也收得到等候名单；不能请主持人和别的联席离开。主持人可以把主持人转让给别人（`host-give`），自己变回普通成员。联席断线后凭重连凭据回来还是联席。
 - 主持人能做的：请人离开、结束会议、静音某个人或所有人（只能关不能开，开麦得本人来）、放下别人举的手，以及四项会议设置——`lock` 锁定（不再进人）、`waiting` 等候室（放行后才能进）、`allowUnmute` 允许成员自己解除静音（默认开）、`muteOnJoin` 进入时静音。发起人自己的账号不受密码、锁定、等候室限制。
@@ -672,7 +673,7 @@ Linux 的系统转发：
 - 断线重连：进房间的应答里有一次性的重连凭据 `key`。连接断了（不是自己点离开、不是被请出）90 秒内带 `rejoin: key` 再 `join`，不用再过密码、锁定、等候室，名字沿用。别人看到的是这个人走了又来了。
 - 房间里已经有 6 个人、或者主持人设了进入时静音，进房间的应答里 `quiet: true`，页面不自动开麦。
 - 同一时间只允许一个人共享屏幕。
-- 举手、文字聊天。聊天只转给当时在场的人，服务器不存、不进日志。
+- 举手、聊天。聊天可以是文字（带表情符号），也可以是一个内置的动态表情（页面自带的一套，服务器只认编号的格式、不传图片）；页面可以把聊天同时以弹幕飘过画面（各人自己开关，默认开）。聊天只转给当时在场的人，服务器不存、不进日志。
 - 人走光 60 秒后房间收掉；一个房间最长 12 小时。房间只在内存里，服务器重启全部结束。
 - **存下来的会议**（`data.json` 的 `meetings`）：每个账号有一个固定的**个人会议号**（随时能用、不过期），还可以**预约**会议（名称、开始时间、时长、密码、要不要等候室；一个账号最多 30 场，过了结束时间一天后清掉）。存下来的只是一条记录，会议号是 9 位数字；有人进的时候才真的开房间（带着记录里的密码和设置），人走光房间收掉、记录还在，可以再进。开始时间只用来显示，不拦人——没到点也进得去。会议号是数字、猜得着，所以同一个来源地址 10 分钟里找不到会议 20 次就先歇着。
 
@@ -689,7 +690,7 @@ Linux 的系统转发：
 | `join` | `room, name?, pass?, token?, rejoin?` | 回 `{me, key, name, title, host, speaker, settings, quiet, caps, peers, rec, canRecord}`（录制见 10.9），或 `{waiting: true, title}`；`peers[]` 每项 `{id, name, host, acct, hand, producers[]}` |
 | `transport` | `dir: send\|recv` | 每个方向一条，回 ICE / DTLS 参数 |
 | `connect` | `id, dtlsParameters` | |
-| `produce` | `transport, kind, source, rtpParameters` | `source`：`mic`、`cam`、`screen`、`screen-audio`，每种一路 |
+| `produce` | `transport, kind, source, rtpParameters` | `source`：`mic`、`cam`，每种一路。屏幕（`screen` / `screen-audio`）只能经客户端的伴随连接推（10.5），参会页直接推会被拒绝 |
 | `unproduce` / `pause` | `id`（`pause` 加 `on: false` 是恢复） | 停发 / 静音 |
 | `consume` | `producer, caps` | 订阅别人的一路，建出来是暂停的 |
 | `resume` / `unconsume` | `id` | |
@@ -701,14 +702,13 @@ Linux 的系统转发：
 | `set` | `lock?, waiting?, allowUnmute?, muteOnJoin?` | 只有主持人；所有人收到 `settings` |
 | `admit` / `deny` | `peer`（`admit` 可用 `all: true`） | 只有主持人 |
 | `hand` | `on`，主持人可加 `peer` 替人放下 | |
-| `chat` | `text`（最长 500 字） | 每人每 0.4 秒最多一条 |
+| `chat` | `text`（最长 500 字）或 `sticker`（内置表情编号，`[a-z0-9-]{1,32}`） | 每人每 0.4 秒最多一条 |
 | `leave` | | |
-| `share-devices` / `share-via` | 无 / `device` | 见 10.5；要登录账号 |
-| `companion` / `publish` | `token` / `sdp` | 伴随连接用，见 10.5 |
+| `share-token` | 无 | 本人要一个一次性的共享码，交给本机客户端，见 10.5 |
+| `companion` / `publish` | `token, device?, layers?` / `sdp` | 伴随连接用，见 10.5 |
 | `companion-stop` | | 本人停掉客户端的共享 |
-| `companion-no` | `token, why?` | 设备凭共享码说“这次不共享”（本机拒绝了、没人应答，`why: 'busy'` 是正忙着另一场）。共享码作废，发起的人收到 `companion {on: false, refused: true, reason}`，说法由服务器定 |
 
-事件：`joined {peer}`、`left {peer}`、`produce {peer, producer}`、`unproduce {peer, id}`、`pause {peer, id, paused}`、`consumer-closed {id}`、`speaker {peer}`（正在说话的人，空串是没人说）、`host {peer}`、`cohost {peer, on}`、`screen-ctl {peer, device}`、`settings {settings}`、`waiting {list}`（只发给主持人和联席）、`admitted {data}`、`hand {peer, on}`、`chat {from, name, text, t}`、`force-mute`、`companion {on, reason?}`、`closed {reason}`（被请出、被拒绝、会议结束；随后连接关闭）。
+事件：`joined {peer}`、`left {peer}`、`produce {peer, producer}`、`unproduce {peer, id}`、`pause {peer, id, paused}`、`consumer-closed {id}`、`speaker {peer}`（正在说话的人，空串是没人说）、`host {peer}`、`cohost {peer, on}`、`screen-ctl {peer, device}`、`settings {settings}`、`waiting {list}`（只发给主持人和联席）、`admitted {data}`、`hand {peer, on}`、`chat {from, name, text | sticker, t}`、`force-mute`、`companion {on, reason?}`、`closed {reason}`（被请出、被拒绝、会议结束；随后连接关闭）。
 
 编码：音频 Opus；视频 VP8 和约束基线档 H.264（`42e01f`）。
 
@@ -722,26 +722,34 @@ Linux 的系统转发：
 
 ### 10.5 用客户端共享屏幕
 
-浏览器自带的屏幕共享文字容易糊，Mac 上还带不了系统声音。登录了账号的参会者可以让**自己账号名下**的一台在线客户端替自己共享：那台电脑的整块主屏和系统声音，用远控那套采集和编码（`native/src/meet.rs`），以这个人的名义出现在会议里（`screen` / `screen-audio` 两路）。不一定是眼前这台，办公室的电脑也行。
+共享屏幕只能在客户端里做，而且只共享**客户端所在的这台电脑**：浏览器共享文字容易糊、Mac 上带不了系统声音、页面切后台会被降频，所以网页参会页不提供共享。客户端用远控那套采集和编码（`native/src/meet.rs`），推上来的画面以这个参会者的名义出现在会议里（`screen` / `screen-audio` 两路）。
+
+共享什么由坐在这台电脑前的人在会议窗口里选（选择面板的数据来自客户端本机，`native/src/sharepick.rs`）：
+
+- **一块屏幕**：整块屏加系统声音（可以不带声音）。
+- **几个应用**（可以多选，最多 16 个）：只拍这几个应用的窗口，其他窗口和桌面看不到（Mac：ScreenCaptureKit 按应用过滤；Windows：桌面复制整块屏、把不属于这几个应用的地方涂黑）。画面取这几个应用的窗口大多所在的那块屏。
+
+会议窗口自己（以及客户端的其他窗口）不进共享的画面：Mac 上采集时排除本程序的窗口，Windows 上共享期间给会议窗口设“不进截屏”（`WDA_EXCLUDEFROMCAPTURE`）。
 
 流程：
 
-1. 页面 `share-devices` → 自己名下、在线、带 `meet1` 能力位的设备；`share-via {device}` → 服务器生成一次性的共享码（2 分钟有效），经信令连接（`/ws`）发给那台设备：`{type: 'meet-share', token, title, from}`。共享码不经过页面。
-2. **设备本机弹窗，有人点了“允许”才继续**（没人理就超时当拒绝）。服务器是不可信的邮差，这条消息本身不算数——不然等于给了服务器一条不用访问密码就能看屏幕的路。服务器给的会议名、发起人只用来显示。
-3. 设备另开一条 `/meet` 连接：`companion {token, layers?: 1}` → `{title, name}`（`layers` 见 10.6，老客户端不报）。这条连接是“伴随连接”，不算参会者：不进名单，不能订阅、聊天、进房间，只能推这一路。
+1. 会议窗口的页面向服务器要共享码：`share-token` → `{token, room, ttl}`（一次性，2 分钟有效；有人正在共享、自己已经在共享时要不到）。
+2. 页面把共享码和选择交给本机客户端（Tauri 命令 `meet_share {token, title, sel: {screen, apps, audio}}`），客户端开始采集。**只有本机的人在本机会议窗口里点了才会共享**：服务器和别的参会者都发不起“让某台电脑共享”的请求，以前那条“在网页上选自己账号名下的另一台设备、经信令通知它共享”的路已经去掉。
+3. 客户端另开一条 `/meet` 连接：`companion {token, device?, layers?: 1}` → `{title, name}`。`device` 是客户端的设备码，只在这台设备确实登记在本人账号名下时才认（给“允许别人请求控制这台电脑”用，见下）；`layers` 见 10.6。这条连接是“伴随连接”，不算参会者：不进名单，不能订阅、聊天、进房间，只能推这一路。
 4. `publish {sdp}`：一份标准的 SDP offer（一条视频轨、可再带一条音轨，只发不收），回 `{sdp}` answer。转发端不认 SDP，换算在 `server/meetsdp.js`：视频要 H.264 约束基线档或 VP8，声音 Opus；对方列的格式挨个试，转发端收下哪个算哪个。别的客户端只要会标准 WebRTC 协商也能走这个入口。
-5. 推上了，本人的页面收到 `companion {on: true, screen, layers}`（`screen` 是推上来的屏幕那一路的编号：本人可以订阅它当预览，只有这一路例外，自己的屏幕声音不行），其他人收到 `produce`。停：本人在页面上点停止（`companion-stop`）、设备本机在“谁在看”里点断开、本人离开、会议结束、连接断了——伴随连接收到 `closed`，本人收到 `companion {on: false, reason}`。
+5. 推上了，本人的页面收到 `companion {on: true, screen, layers}`，客户端也经 Tauri 事件 `meet-share {on: true}` 告诉页面；其他人收到 `produce`。停：页面上点停止（`companion-stop` + 命令 `meet_stop`）、本人离开、会议窗口关掉、会议结束、连接断了——伴随连接收到 `closed`，本人收到 `companion {on: false, reason}`。
+
+“网页不能共享”是产品上的分工，不是安全边界：会写标准 WebRTC 的人照样能拿共享码自己推一路浏览器共享。安全上要守住的是第 2 步——没有任何一条路能让别人替这台电脑开始共享。
 
 **会议中请求控制**：用客户端共享的人可以在页面上勾“允许别人请求控制这台电脑”（`share-control`）。勾了，其他人才从 `screen-ctl`（和进房间应答里那个人的 `ctl`）拿到那台设备的设备码，画面上出现“请求控制”；点了就是打开远控页、向那台设备发“请求连接”（规范 3.5），**连不连得上仍然由坐在那台电脑前的人在本机点接受**——会议和服务器都替不了这一步。之后就是一场普通的远控（两端直连，不经会议转发端）。
 
-画面最高 1080 线、15 帧、3 Mbps，固定码率；同一台设备同一时间只共享一场。`share-token`（把共享码直接给页面）留给以后“本机客户端和页面直接配对”用，现在的页面不用它。
+画面最高 1080 线、15 帧、3 Mbps，固定码率；同一台设备同一时间只共享一场。
 
 ### 10.6 共享画面上的图层
 
 共享屏幕的人可以在共享画面上摆自己的摄像头小窗、图片（最多 8 层，摄像头一层，位置和宽度是相对画面的比例，可以拖动、改大小、切圆形、调叠放次序）。**合成在共享的人这一头做**，推出去的就是合好的那一路：观看的人、以后的录制都不用知道有图层这回事，服务器也不碰画面。
 
-- **浏览器共享**：页面在独立线程里（`compose.worker.js`，靠 `MediaStreamTrackProcessor` / `MediaStreamTrackGenerator`）把屏幕、摄像头、图片画成一张，当作“屏幕”那一路发出去。由视频帧驱动，页面切到后台也不会被降频；屏幕静止时由摄像头的帧带着出画面。图片不出本机。浏览器不支持这两个接口（目前 Safari、Firefox）时照常共享，只是没有图层。
-- **客户端共享**：图层真的显示在那台电脑的主屏上（Mac：一个置顶、鼠标穿透的透明窗口，摄像头是系统的预览图层；Windows：每层一个逐像素透明的分层窗口，摄像头用 Media Foundation 读），采集到的屏幕自然带着。坐在那台电脑前的人看到的就是会议里看到的。摄像头是**那台电脑的**摄像头，不是页面的。
+- 图层真的显示在那台电脑的主屏上（Mac：一个置顶、鼠标穿透的透明窗口，摄像头是系统的预览图层；Windows：每层一个逐像素透明的分层窗口，摄像头用 Media Foundation 读），采集到的屏幕自然带着。坐在那台电脑前的人看到的就是会议里看到的。摄像头是**那台电脑的**摄像头，不是页面的。
   - 页面 `comp-layers {layers: [{id, kind: 'cam' | 'img', x, y, w, round, img}]}`：服务器校验后只转给这个人自己的伴随连接（`{ev: 'layers'}`）；`comp-img {id, data}`：PNG / JPEG 原始字节的 base64，最多约 240 KB、一次共享 16 张，页面先压好，转给伴随连接（`{ev: 'img'}`）。服务器不存。
   - 伴随连接 `layers-state {cam}` 报摄像头的状态（`ok` / `unsupported` 程序包没申请摄像头权限 / `denied` 系统设置里不让用 / `none` 没有摄像头 / `busy` 打不开），转给本人（`{ev: 'comp-cam'}`），页面据此提示。
   - 只有握手时报了 `layers: 1` 的客户端才给摆（`companion {layers: true}`），老客户端硬发也会被拒绝。

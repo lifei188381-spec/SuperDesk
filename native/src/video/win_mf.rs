@@ -1978,6 +1978,9 @@ struct DdaSub {
     /// 累计耗时（微秒）：限速等待、等新画面、颜色转换；以及帧数
     timing: [u64; 3],
     timed_frames: u32,
+    /// 会议里共享应用：别的地方涂黑（见 sharepick.rs）。共享采集是几个会话共用的，所以在各自这一份上涂
+    mask: Option<crate::sharepick::WinMask>,
+    masked: Vec<u8>,
 }
 
 impl DdaSub {
@@ -1995,6 +1998,8 @@ impl DdaSub {
             last_out: Instant::now() - Duration::from_secs(1),
             timing: [0; 3],
             timed_frames: 0,
+            mask: crate::sharepick::WinMask::for_thread(),
+            masked: Vec::new(),
         })
     }
 
@@ -2021,7 +2026,15 @@ impl DdaSub {
         let t2 = Instant::now();
         crate::video::note_wait(t2 - t0);
         self.last_out = paced(self.last_out, self.min_interval, t2);
-        let nv12 = bgra_to_nv12(&bgra, w, h, w * 4, self.out.0, self.out.1);
+        let nv12 = match &self.mask {
+            Some(m) => {
+                self.masked.clear();
+                self.masked.extend_from_slice(&bgra);
+                m.apply(&mut self.masked, w, h, w * 4);
+                bgra_to_nv12(&self.masked, w, h, w * 4, self.out.0, self.out.1)
+            }
+            None => bgra_to_nv12(&bgra, w, h, w * 4, self.out.0, self.out.1),
+        };
         for (slot, d) in self.timing.iter_mut().zip([t1 - t0, t2 - t1, t2.elapsed()]) {
             *slot += d.as_micros() as u64;
         }
@@ -2055,6 +2068,9 @@ impl Source {
             // Windows 7 上没有 Windows.Graphics.Capture 可退（传统截屏的兜底在共享采集线程里已经试过了）
             #[cfg(feature = "win7")]
             Err(e) => Err(e),
+            // 共享应用要在读回的画面上涂黑别的地方：备用的采集方式涂不了，宁可不共享也不能把整块屏推出去
+            #[cfg(not(feature = "win7"))]
+            Err(e) if !crate::displays::capture_apps().is_empty() => Err(anyhow!("桌面复制不可用，没法只共享应用：{e:#}")),
             #[cfg(not(feature = "win7"))]
             Err(e) => {
                 log::info!("桌面复制不可用（{e:#}），改用 Windows.Graphics.Capture");
@@ -3074,6 +3090,10 @@ impl WinPipeline {
     fn open_gpu(width: u32, height: u32, fps: u32, kbps: u32, format: Codec) -> Result<(Source, MfEncoder)> {
         if let Some(why) = win_mfgpu::off_reason() {
             bail!("{why}");
+        }
+        // 会议里共享应用：要在内存里的画面上涂黑别的地方，画面不能只留在显卡上
+        if !crate::displays::capture_apps().is_empty() {
+            bail!("只共享应用，走读回");
         }
         let sub = win_mfgpu::D3dSub::new(width, height, fps)?;
         match MfEncoder::new_dev(width, height, fps, kbps, format, format == Codec::Av1, Some((&sub.mgr, sub.luid, sub.vendor))) {

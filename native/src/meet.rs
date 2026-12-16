@@ -1,14 +1,13 @@
-//! 会议共享：把这台电脑的屏幕和系统声音推进一场会议（docs/protocol.md 第 10.5 节）。
+//! 会议共享：在客户端的会议窗口里，把这台电脑的一块屏幕、或者选中的几个应用（和系统声音）推进会议（docs/protocol.md 第 10.5 节）。
 //!
-//! 怎么开始：参会的人在会议页面上选“用客户端共享”，选自己账号下的这台设备；服务器经信令连接发来
-//! `meet-share`（带一次性的共享码）。服务器是不可信的邮差，所以这条消息本身什么都不算数——
-//! **必须本机的人在弹窗上点了允许才推**（没人在电脑前就超时当拒绝），不然等于给了服务器一条不用访问密码就能看屏幕的路。
+//! 只有本机的客户端能发起：会议窗口（客户端自带的本地页面，见 ui.rs 的 open_meet）里点“共享屏幕”，选好屏幕或应用，
+//! 页面向服务器要一个一次性的共享码，交给这里（`start`）。服务器不能叫任何设备共享，网页参会也不能共享屏幕。
 //!
-//! 允许之后：另开一条到服务器 `/meet` 的连接，凭共享码进去（`companion`），发一份 SDP offer（`publish`），
+//! 开始之后：另开一条到服务器 `/meet` 的连接，凭共享码进去（`companion`），发一份 SDP offer（`publish`），
 //! 一条 H.264 视频轨 + 一条 Opus 声音轨。采集和编码用的就是远控那一套（video::open），所以文字比浏览器共享清楚，
-//! 也带得上系统声音。码率固定，不做自适应：会议转发端会按各个观看者的线路自己处理。
+//! 也带得上系统声音。只共享应用时别的地方是黑的（sharepick.rs）。码率固定，不做自适应：会议转发端会按各个观看者的线路自己处理。
 //!
-//! 共享期间本机“谁在看”的浮窗里有一项“会议共享”，点断开就停；页面上点停止、会议结束、连接断了也都会停。
+//! 共享期间本机“谁在看”的浮窗里有一项“会议共享”，点断开就停；会议窗口里点停止、关掉会议窗口、会议结束、连接断了也都会停。
 use anyhow::{anyhow, bail, Context, Result};
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
@@ -36,45 +35,69 @@ const MAX_HEIGHT: u32 = 1080;
 const FPS: u32 = 15;
 const KBPS: u32 = 3000;
 
-/// 同一时间只推一场
-static BUSY: AtomicBool = AtomicBool::new(false);
+/// 共享什么：一块屏幕（显示器编号，空 = 主屏），或者几个应用（进程号）；带不带系统声音
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+pub struct Sel {
+    #[serde(default)]
+    pub screen: String,
+    #[serde(default)]
+    pub apps: Vec<i32>,
+    #[serde(default = "yes")]
+    pub audio: bool,
+}
+fn yes() -> bool {
+    true
+}
+
+/// 同一时间只推一场；正在推的那一场的“停止”开关
+static CUR: std::sync::Mutex<Option<Arc<tokio::sync::Notify>>> = std::sync::Mutex::new(None);
 
 struct Busy;
 impl Drop for Busy {
     fn drop(&mut self) {
-        BUSY.store(false, Ordering::SeqCst);
+        *CUR.lock().unwrap() = None;
     }
 }
 
-/// 信令连接收到 `meet-share`：问本机的人，同意了就开始推。马上返回，活在后台任务里干
-pub fn start(server: &str, m: &Value) {
-    let token = m["token"].as_str().unwrap_or_default().to_string();
+/// 正在共享的话停掉（会议窗口关掉时）
+pub fn stop() {
+    if let Some(n) = CUR.lock().unwrap().as_ref() {
+        n.notify_one();
+    }
+}
+
+/// 会议窗口里点了开始共享：凭共享码推流。马上返回，活在后台任务里干；`notify` 报状态给会议窗口
+/// （{on:true} 开始了、{on:false, why} 结束或没开始）
+pub fn start(server: &str, token: String, title: String, sel: Sel, notify: Arc<dyn Fn(Value) + Send + Sync>) -> std::result::Result<(), String> {
     if token.is_empty() {
-        return;
+        return Err("没有共享码".into());
     }
-    // 服务器给的说法（会议名、谁要共享）只用来显示，不当真
-    let clip = |v: &Value, n: usize| v.as_str().unwrap_or_default().chars().filter(|c| !c.is_control()).take(n).collect::<String>();
-    let (title, who) = (clip(&m["title"], 60), clip(&m["from"], 40));
+    let stop = Arc::new(tokio::sync::Notify::new());
+    {
+        let mut cur = CUR.lock().unwrap();
+        if cur.is_some() {
+            return Err("已经在共享了".into());
+        }
+        *cur = Some(stop.clone());
+    }
+    let title: String = title.chars().filter(|c| !c.is_control()).take(60).collect();
     let url = format!("{}/meet", server.trim_end_matches('/'));
-    if BUSY.swap(true, Ordering::SeqCst) {
-        log::warn!("会议共享：已经有一场在共享（或在等本机确认），这次不理");
-        tokio::spawn(async move { decline(&url, &token, "busy").await });
-        return;
-    }
-    tokio::spawn(async move {
+    tauri::async_runtime::spawn(async move {
         let _busy = Busy;
-        let text = format!("{} 想把这台电脑的屏幕和声音共享到会议“{}”。\n\n会议里的人都会看到这块屏幕上的全部内容，直到你停止共享。", if who.is_empty() { "有人" } else { &who }, title);
-        let ok = tokio::task::spawn_blocking(move || crate::localask::ask_yes_no("共享屏幕到会议？", &text)).await.unwrap_or(false);
-        if !ok {
-            log::info!("会议共享：本机没有允许");
-            decline(&url, &token, "denied").await;
-            return;
-        }
-        match run(&url, &token, &title).await {
-            Ok(why) => log::info!("会议共享结束：{why}"),
-            Err(e) => log::warn!("会议共享失败：{e:#}"),
-        }
+        let r = run(&url, &token, &title, sel, stop, notify.clone()).await;
+        let why = match r {
+            Ok(why) => {
+                log::info!("会议共享结束：{why}");
+                why
+            }
+            Err(e) => {
+                log::warn!("会议共享失败：{e:#}");
+                format!("{e:#}")
+            }
+        };
+        notify(json!({ "on": false, "why": why }));
     });
+    Ok(())
 }
 
 struct Handler(mpsc::UnboundedSender<RTCPeerConnectionState>);
@@ -129,21 +152,12 @@ where
     tokio::time::timeout(Duration::from_secs(15), wait).await.map_err(|_| anyhow!("服务器没有回应"))?
 }
 
-/// 没开始共享（本机没允许，或者正忙）：告诉服务器一声，发起的人那边的页面才不会干等。告诉不到就算了
-async fn decline(url: &str, token: &str, why: &str) {
-    let r = async {
-        let (mut ws, _) = tokio::time::timeout(Duration::from_secs(10), tokio_tungstenite::connect_async(url)).await.map_err(|_| anyhow!("连接会议服务器超时"))?.context("连接会议服务器")?;
-        ask(&mut ws, 1, json!({ "type": "companion-no", "token": token, "why": why })).await.map(|_| ())
-    };
-    if let Err(e) = r.await {
-        log::debug!("会议共享：没能告诉服务器这次不共享：{e:#}");
-    }
-}
-
-async fn run(url: &str, token: &str, title: &str) -> Result<String> {
+async fn run(url: &str, token: &str, title: &str, sel: Sel, cancel: Arc<tokio::sync::Notify>, notify: Arc<dyn Fn(Value) + Send + Sync>) -> Result<String> {
     let (mut ws, _) = tokio::time::timeout(Duration::from_secs(10), tokio_tungstenite::connect_async(url)).await.map_err(|_| anyhow!("连接会议服务器超时"))?.context("连接会议服务器")?;
-    // layers：能把主讲人在页面上摆的图层（摄像头小窗、图片）显示在本机屏幕上（overlay.rs 的 meet_layers）
-    ask(&mut ws, 1, json!({ "type": "companion", "token": token, "layers": 1 })).await.context("凭共享码进会议")?;
+    // layers：能把主讲人在页面上摆的图层（摄像头小窗、图片）显示在本机屏幕上（overlay.rs 的 meet_layers）。
+    // device：本机设备码，账号名下的话别人可以请求控制这台电脑（还要本人在会议里打开、本机点接受）
+    let device = crate::config::read().id;
+    ask(&mut ws, 1, json!({ "type": "companion", "token": token, "layers": 1, "device": device })).await.context("凭共享码进会议")?;
 
     // 连接：只发不收。转发端有公网地址，这边主动连过去，不用中继、不用 mDNS
     let mut media = MediaEngine::default();
@@ -200,19 +214,22 @@ async fn run(url: &str, token: &str, title: &str) -> Result<String> {
     let why = loop {
         tokio::select! {
             _ = &mut deadline, if !started => break Err(anyhow!("20 秒内没连上会议的转发端口（服务器的会议端口可能没放行）")),
+            _ = cancel.notified() => break Ok("已停止共享".to_string()),
             Some(()) = async { match kick_rx.as_mut() { Some(r) => r.recv().await, None => std::future::pending().await } } => break Ok("本机停止了共享".to_string()),
             s = state_rx.recv() => match s {
                 Some(RTCPeerConnectionState::Connected) if !started => {
                     started = true;
                     log::info!("会议共享：已连通，开始推屏幕");
+                    notify(json!({ "on": true }));
                     let (g, rx) = crate::viewers::join(&sid, &format!("会议“{title}”"), "会议共享");
                     viewer = Some(g);
                     kick_rx = Some(rx);
                     let pt = sender.get_parameters().await?.rtp_parameters.codecs.first().map(|c| c.payload_type).ok_or_else(|| anyhow!("没有协商出视频编码"))?;
                     let ssrc = *track.ssrcs().await.first().ok_or_else(|| anyhow!("视频轨没有 SSRC"))?;
-                    start_video(track.clone(), pt, ssrc, key_req.clone(), stop.clone());
+                    start_video(track.clone(), pt, ssrc, key_req.clone(), stop.clone(), sel.clone());
                     let apt = audio_sender.get_parameters().await.ok().and_then(|p| p.rtp_parameters.codecs.first().map(|c| c.payload_type));
                     match (apt, audio_track.ssrcs().await.first().copied()) {
+                        _ if !sel.audio => log::info!("会议共享：没选共享电脑声音"),
                         (Some(pt), Some(ssrc)) => crate::audio::start_send(audio_track.clone(), pt, ssrc, Arc::new(AtomicBool::new(true)), stop.clone()),
                         _ => log::warn!("会议共享：没有协商出声音编码，不发声音"),
                     }
@@ -268,9 +285,9 @@ async fn run(url: &str, token: &str, title: &str) -> Result<String> {
 }
 
 /// 采集 + 编码在独立线程，编好的帧交给异步任务写进 WebRTC（和远控的做法一样，见 session::start_video）
-fn start_video(track: Arc<TrackLocalStaticSample>, pt: u8, ssrc: u32, key_req: Arc<AtomicBool>, stop: Arc<AtomicBool>) {
+fn start_video(track: Arc<TrackLocalStaticSample>, pt: u8, ssrc: u32, key_req: Arc<AtomicBool>, stop: Arc<AtomicBool>, sel: Sel) {
     let (tx, mut rx) = mpsc::channel::<(Vec<u8>, Duration)>(4);
-    if let Err(e) = std::thread::Builder::new().name("meet-video".into()).spawn(move || video_thread(tx, key_req, stop)) {
+    if let Err(e) = std::thread::Builder::new().name("meet-video".into()).spawn(move || video_thread(tx, key_req, stop, sel)) {
         log::error!("会议共享：启动视频线程失败：{e}");
         return;
     }
@@ -286,11 +303,19 @@ fn start_video(track: Arc<TrackLocalStaticSample>, pt: u8, ssrc: u32, key_req: A
     });
 }
 
-fn video_thread(tx: mpsc::Sender<(Vec<u8>, Duration)>, key_req: Arc<AtomicBool>, stop: Arc<AtomicBool>) {
+fn video_thread(tx: mpsc::Sender<(Vec<u8>, Duration)>, key_req: Arc<AtomicBool>, stop: Arc<AtomicBool>, sel: Sel) {
     let gap = Duration::from_millis(1000 / FPS as u64);
     while !stop.load(Ordering::Relaxed) {
-        // 采主屏（空编号）
-        crate::displays::set_capture_target("");
+        // 共享应用：采这些应用的窗口大多所在的那块屏，只要它们（加上图层）的窗口；共享屏幕：采选的那块屏
+        if sel.apps.is_empty() {
+            crate::displays::set_capture_target(&sel.screen);
+        } else {
+            crate::displays::set_capture_target(&crate::sharepick::best_display(&sel.apps));
+        }
+        crate::displays::set_capture_apps(&sel.apps);
+        crate::displays::set_capture_no_self(true);
+        // macOS 的应用过滤是建采集时定下的：要采的进程变了（图层出来了、应用退了）就重建
+        let apps_key = if sel.apps.is_empty() { String::new() } else { crate::sharepick::alive_key(&sel.apps) };
         let mut pipe = match crate::video::open(MAX_HEIGHT, FPS, KBPS, crate::video::Codec::H264, false, false) {
             Ok(p) => p,
             Err(e) => {
@@ -310,6 +335,10 @@ fn video_thread(tx: mpsc::Sender<(Vec<u8>, Duration)>, key_req: Arc<AtomicBool>,
             if checked.elapsed() > Duration::from_secs(1) {
                 checked = Instant::now();
                 if crate::vdisplay::screen_key() != screen0 {
+                    break;
+                }
+                if cfg!(target_os = "macos") && !sel.apps.is_empty() && crate::sharepick::alive_key(&sel.apps) != apps_key {
+                    log::info!("会议共享：要采的应用变了，重建采集");
                     break;
                 }
             }

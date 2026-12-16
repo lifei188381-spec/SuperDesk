@@ -595,12 +595,29 @@ impl VtPipeline {
             // 隐私屏的遮罩窗口不进画面（见 overlay.rs）：按窗口号在屏幕内容里找到它们，加进排除名单
             let (exclude_gen, exclude_ids) = crate::overlay::excluded_windows();
             let all_windows = if exclude_ids.is_empty() { Vec::new() } else { content.windows() };
-            let excluded: Vec<&screencapturekit::shareable_content::SCWindow> =
-                all_windows.iter().filter(|w| exclude_ids.contains(&w.window_id())).collect();
+            // 会议里共享整块屏：本程序自己的窗口（会议窗口、主窗口）不拍进去
+            let me = std::process::id() as i32;
+            let no_self = crate::displays::capture_no_self();
+            let all_windows = if no_self && all_windows.is_empty() { content.windows() } else { all_windows };
+            let excluded: Vec<&screencapturekit::shareable_content::SCWindow> = all_windows
+                .iter()
+                .filter(|w| exclude_ids.contains(&w.window_id()) || (no_self && w.owning_application().is_some_and(|a| a.process_id() == me)))
+                .collect();
             if excluded.len() < exclude_ids.len() {
                 log::warn!("隐私屏：要排除的遮罩窗口 {exclude_ids:?} 只找到 {} 个", excluded.len());
             }
-            let filter = SCContentFilter::create().with_display(display).with_excluding_windows(&excluded).build()?;
+            // 会议里“共享应用”：这块屏上只要选中的几个应用（加上图层子进程的窗口），别的地方是黑的（见 sharepick.rs）
+            let apps = crate::displays::capture_apps();
+            let filter = if apps.is_empty() {
+                SCContentFilter::create().with_display(display).with_excluding_windows(&excluded).build()?
+            } else {
+                let pids = crate::sharepick::capture_pids(&apps);
+                let all_apps = content.applications();
+                let sel: Vec<&screencapturekit::shareable_content::SCRunningApplication> = all_apps.iter().filter(|a| pids.contains(&a.process_id())).collect();
+                // 选中的应用里也不带本程序自己的窗口（会议窗口等），排除名单照样生效
+                log::info!("只采 {} 个应用的窗口（选了 {} 个，另排除 {} 个窗口）", sel.len(), apps.len(), excluded.len());
+                SCContentFilter::create().with_display(display).with_including_applications(&sel, &excluded).build()?
+            };
             // 真彩：要 BGRA（420v 色度在采集时就丢了），sRGB 色彩空间，再自己转 4:4:4
             let config = SCStreamConfiguration::new()
                 .with_width(width)

@@ -1,13 +1,15 @@
 {
   "identifier": "main",
-  "description": "本地页面的窗口：主窗口、文件传输窗口和终端窗口",
+  "description": "本地页面的窗口：主窗口、文件传输窗口、终端窗口和会议窗口",
   "windows": [
     "main",
     "files-*",
-    "term-*"
+    "term-*",
+    "meet"
   ],
   "permissions": [
     "core:default",
-    "core:window:allow-start-dragging"
+    "core:window:allow-start-dragging",
+    "core:window:allow-close"
   ]
 }

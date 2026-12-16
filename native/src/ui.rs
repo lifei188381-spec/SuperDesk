@@ -868,6 +868,110 @@ async fn open_files(app: tauri::AppHandle, device: String, name: String) -> R<()
     }
     Ok(())
 }
+// ---------------- 会议窗口（ui/v/meet.html，客户端自带的参会页） ----------------
+//
+// 会议的发起和共享屏幕只在客户端里：会议页打包在程序里（和网页上的参会页是同一份源码），从本地加载，
+// 所以页面的代码服务器改不了；它连服务器的 /meet 交换信令、收发音视频。共享屏幕由本进程采集推流（meet.rs），
+// 页面通过下面几个命令选屏幕 / 应用、开始、停止。同一时间只开一个会议窗口。
+
+/// 打开会议窗口：room 进已有的会议（会议号），或者 create 新开一场（{title, pass}）
+#[tauri::command]
+async fn open_meet(app: tauri::AppHandle, room: Option<String>, pass: Option<String>, create: Option<Value>) -> R<()> {
+    if let Some(w) = app.get_webview_window("meet") {
+        let _ = w.unminimize();
+        let _ = w.set_focus();
+        return Err("已经在一场会议里了，先离开那一场".into());
+    }
+    let cfg = config::read();
+    if cfg.server.is_empty() {
+        return Err("还没有设置服务器地址".into());
+    }
+    let token = crate::tunnel_client::token();
+    if create.is_some() && token.is_empty() {
+        return Err("要先登录账号才能发起会议".into());
+    }
+    let room: String = room.unwrap_or_default().chars().filter(|c| c.is_ascii_alphanumeric()).take(20).collect::<String>().to_ascii_lowercase();
+    let embed = json!({ "meet": true, "server": update::http_base(&cfg.server), "token": token, "room": room, "pass": pass.unwrap_or_default(), "create": create, "share": cfg!(any(target_os = "macos", windows)), "tb": if cfg!(target_os = "macos") { "mac" } else { "win" } });
+    let init = format!("window.__SD_EMBED = {embed};");
+    #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+    let mut b = WebviewWindowBuilder::new(&app, "meet", WebviewUrl::App(ui_page(&app, "meet.html").into()))
+        .additional_browser_args(WV2_ARGS)
+        .title("SuperDesk 会议")
+        .initialization_script(&init)
+        .inner_size(1180.0, 760.0)
+        .min_inner_size(720.0, 480.0)
+        // 会议页要用麦克风、摄像头：本窗口直接放行（系统层面的授权还是由系统问）
+        .on_permission_request(|_, kind| match kind {
+            tauri::webview::PermissionKind::Microphone | tauri::webview::PermissionKind::Camera => tauri::webview::PermissionResponse::Allow,
+            _ => tauri::webview::PermissionResponse::Default,
+        });
+    #[cfg(target_os = "macos")]
+    {
+        b = b.title_bar_style(tauri::TitleBarStyle::Overlay).hidden_title(true);
+    }
+    b.build().map_err(es)?;
+    Ok(())
+}
+
+/// 共享选择面板的内容：屏幕、正在运行的应用
+#[tauri::command]
+async fn meet_targets() -> R<Value> {
+    #[cfg(any(target_os = "macos", windows))]
+    return tauri::async_runtime::spawn_blocking(crate::sharepick::targets).await.map_err(es);
+    #[allow(unreachable_code)]
+    Err("这个系统不支持共享屏幕".into())
+}
+
+/// 开始共享：页面向服务器要来的共享码 + 选择（{screen} 或 {apps}，audio）。状态用 meet-share 事件回给会议窗口
+#[tauri::command]
+fn meet_share(app: tauri::AppHandle, token: String, title: String, sel: Value) -> R<()> {
+    #[cfg(any(target_os = "macos", windows))]
+    {
+        let sel: crate::meet::Sel = serde_json::from_value(sel).map_err(es)?;
+        if sel.apps.len() > 16 {
+            return Err("最多同时共享 16 个应用".into());
+        }
+        // Windows：共享期间会议窗口自己不进截屏（共享整块屏时不会拍到自己，画面里不会一层套一层）
+        no_capture(&app, true);
+        let a = app.clone();
+        let notify: std::sync::Arc<dyn Fn(Value) + Send + Sync> = std::sync::Arc::new(move |v: Value| {
+            use tauri::Emitter;
+            if v["on"] == false {
+                no_capture(&a, false);
+            }
+            let _ = a.emit_to("meet", "meet-share", v);
+        });
+        let r = crate::meet::start(&config::read().server, token, title, sel, notify);
+        if r.is_err() {
+            no_capture(&app, false);
+        }
+        return r;
+    }
+    #[allow(unreachable_code)]
+    {
+        let _ = (app, token, title, sel);
+        Err("这个系统不支持共享屏幕".into())
+    }
+}
+
+/// 会议窗口进不进截屏（Windows 10 2004 起支持；更老的系统设不上就算了）
+fn no_capture(app: &tauri::AppHandle, on: bool) {
+    #[cfg(windows)]
+    if let Some(w) = app.get_webview_window("meet") {
+        if let Ok(h) = w.hwnd() {
+            use windows::Win32::UI::WindowsAndMessaging::{SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WDA_NONE};
+            let _ = unsafe { SetWindowDisplayAffinity(windows::Win32::Foundation::HWND(h.0 as _), if on { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE }) };
+        }
+    }
+    let _ = (app, on);
+}
+
+#[tauri::command]
+fn meet_stop() {
+    #[cfg(any(target_os = "macos", windows))]
+    crate::meet::stop();
+}
+
 // ---------------- 独立的远程终端窗口（ui/term.html，引擎在 termc.rs） ----------------
 
 /// 打开到某台设备的终端窗口。每次点都开一个新窗口（窗口里还可以再开标签页）
@@ -1466,12 +1570,18 @@ pub fn run() -> anyhow::Result<()> {
             if let (tauri::WindowEvent::Destroyed, Some(id)) = (event, window.label().strip_prefix("term-").and_then(|s| s.parse::<u32>().ok())) {
                 crate::termc::close(id);
             }
+            // 会议窗口关了：在共享的话一起停
+            if let (tauri::WindowEvent::Destroyed, "meet") = (event, window.label()) {
+                #[cfg(any(target_os = "macos", windows))]
+                crate::meet::stop();
+            }
         })
         .invoke_handler(tauri::generate_handler![
             sites_list, site_add, center_probe, site_remove, site_login, site_logout, site_devices,
             get_state, open_console, open_browser, latest_version, save_settings, install_agent, uninstall_agent, open_perm, net_diagnose, tunnel_state, tunnel_login, tunnel_logout, tunnel_add, tunnel_remove, open_remote, book_set, book_remove, tunnel_register, set_access, refresh_code, net_quick, set_tunnel_policy, server_call, restart_if_updated, tunnel_rename, embed_params, set_control, tunnel_open, wall_get, plugins_list, plugin_install, plugin_remove, plugin_open,
             ident_forget, mesh_state, mesh_helper_install, set_net_subnets, set_net_route, pass_check, pass_set, open_files, ft_state, ft_ls, ft_mkdir, ft_send, ft_cancel, ft_pause, ft_clear, ft_test_report, ft_places,
-            open_term, term_state, term_send, term_input, term_clip, term_test_report, set_term_policy, ice_extra_get, ice_extra_set, servers_extra_get, servers_extra_set, set_lock_policy, set_wall_share, tunnels_in, set_privacy_policy, set_host_option, display_guard, set_privacy_look, privacy_preview, set_ui_theme
+            open_term, term_state, term_send, term_input, term_clip, term_test_report, set_term_policy, ice_extra_get, ice_extra_set, servers_extra_get, servers_extra_set, set_lock_policy, set_wall_share, tunnels_in, set_privacy_policy, set_host_option, display_guard, set_privacy_look, privacy_preview, set_ui_theme,
+            open_meet, meet_targets, meet_share, meet_stop
         ])
         .setup(|app| {
             crate::tunnel_client::start();

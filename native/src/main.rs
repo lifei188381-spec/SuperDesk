@@ -36,6 +36,9 @@ mod claim;
 // 会议共享（把屏幕推进会议）：要有画面采集，Linux 服务器版没有
 #[cfg(any(target_os = "macos", windows))]
 mod meet;
+/// 会议共享：共享哪块屏幕 / 哪几个应用
+#[cfg(any(target_os = "macos", windows))]
+mod sharepick;
 mod mesh;
 mod mesh_nat;
 #[cfg(windows)]

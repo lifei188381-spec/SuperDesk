@@ -131,11 +131,12 @@ test('会议：建房间、进出、发和订阅、密码、主持人、人数�
     const mic = await a.call('produce', { transport: ta.id, kind: 'audio', source: 'mic', rtpParameters: OPUS });
     await assert.rejects(a.call('produce', { transport: ta.id, kind: 'audio', source: 'mic', rtpParameters: OPUS }), /已经在发了/);
     assert.deepStrictEqual(await b.ev('produce'), { ev: 'produce', peer: ja.me, producer: { id: mic.id, kind: 'audio', source: 'mic', paused: false } });
-    const scr = await a.call('produce', { transport: ta.id, kind: 'video', source: 'screen', rtpParameters: VP8 });
+    // 网页参会不能共享屏幕（只能用客户端），只发麦克风和摄像头
+    await assert.rejects(a.call('produce', { transport: ta.id, kind: 'video', source: 'screen', rtpParameters: VP8 }), /网页参会不能共享屏幕/);
+    await assert.rejects(a.call('produce', { transport: ta.id, kind: 'audio', source: 'screen-audio', rtpParameters: OPUS }), /网页参会不能共享屏幕/);
+    const scr = await a.call('produce', { transport: ta.id, kind: 'video', source: 'cam', rtpParameters: VP8 });
     await b.ev('produce');
-    // 同一时间只有一个人共享屏幕
     const tb = await b.call('transport', { dir: 'send' });
-    await assert.rejects(b.call('produce', { transport: tb.id, kind: 'video', source: 'screen', rtpParameters: { ...VP8, encodings: [{ ssrc: 33333333 }] } }), /已经有人在共享屏幕/);
 
     // 订阅：自己的订不了；订到的先是暂停的
     await assert.rejects(a.call('consume', { producer: mic.id, caps: ja.caps }), /没有下行通道/);
@@ -153,14 +154,13 @@ test('会议：建房间、进出、发和订阅、密码、主持人、人数�
     await a.call('unproduce', { id: scr.id });
     assert.deepStrictEqual(await b.ev('unproduce'), { ev: 'unproduce', peer: ja.me, id: scr.id });
     assert.deepStrictEqual(await b.ev('consumer-closed'), { ev: 'consumer-closed', id: cv.id });
-    // 前一个停了，后一个可以共享
-    await b.call('produce', { transport: tb.id, kind: 'video', source: 'screen', rtpParameters: { ...VP8, encodings: [{ ssrc: 33333333 }] } });
+    await b.call('produce', { transport: tb.id, kind: 'video', source: 'cam', rtpParameters: { ...VP8, encodings: [{ ssrc: 33333333 }] } });
 
     // 后进来的人看得到已经在发的
     const d = await open();
     const jd = await d.call('join', { room, name: '小丁', pass: 'k9' });
     assert.deepStrictEqual(jd.peers.find((x) => x.id === ja.me).producers.map((x) => x.source), ['mic']);
-    assert.deepStrictEqual(jd.peers.find((x) => x.id === jb.me).producers.map((x) => x.source), ['screen']);
+    assert.deepStrictEqual(jd.peers.find((x) => x.id === jb.me).producers.map((x) => x.source), ['cam']);
     // 人满了
     const e = await open();
     await assert.rejects(e.call('join', { room, name: '小戊', pass: 'k9' }), /人满了（最多 3 人）/);
@@ -285,6 +285,12 @@ test('会议：等候室、锁定、静音控制、举手、聊天、断线重�
     assert.strictEqual((await b2.ev('chat')).text, '大家好');
     await assert.rejects(b2.call('chat', { text: '再来' }), /发得太快了/);
     await assert.rejects(a.call('chat', { text: '  ' }), /消息是空的/);
+    // 内置表情：只认编号的格式，不带文字；格式不对的当空消息
+    await new Promise((r) => setTimeout(r, 450));
+    await b2.call('chat', { sticker: 'thumbs-up', text: '被忽略' });
+    for (const x of [a, b2]) assert.deepStrictEqual((({ ev, name, sticker, text }) => ({ ev, name, sticker, text }))(await x.ev('chat')), { ev: 'chat', name: '小乙', sticker: 'thumbs-up', text: undefined });
+    await new Promise((r) => setTimeout(r, 450));
+    await assert.rejects(b2.call('chat', { sticker: '../x.png' }), /消息是空的/);
 
     // 主持人静音某个人：他的麦克风停了，本人收到通知，别人看到状态
     const tb = await b2.call('transport', { dir: 'send' });
@@ -418,13 +424,6 @@ test('会议：原生客户端凭共享码把屏幕推进来（SDP 入口）', {
     assert.deepStrictEqual(await a.ev('consumer-closed'), { ev: 'consumer-closed', id: c.id });
     assert.match((await x.ev('closed')).reason, /已停止共享/);
     await x.gone;
-
-    // 设备那头没允许（拒绝了或没人应答）：发起的人马上知道，不用干等
-    const t0 = (await b.call('share-token')).token;
-    const xn = await open();
-    assert.deepStrictEqual(await xn.call('companion-no', { token: t0 }), {});
-    const no = await b.ev('companion');
-    assert.deepStrictEqual([no.on, no.refused, /没有允许/.test(no.reason)], [false, true, true]);
 
     // 再来一次：这回客户端自己断了；然后本人离开时带走伴随连接
     const t2 = (await b.call('share-token')).token;
@@ -606,58 +605,52 @@ function sig(url) {
   return new Promise((r, j) => { w.on('open', () => r(w)); w.on('error', j); });
 }
 
-test('会议：叫自己账号名下的设备共享屏幕（共享码经信令发给设备）', { skip: hasMediasoup ? false : '没装 mediasoup' }, async () => {
+test('会议：客户端共享时自报设备码，只认本人账号名下在线的那台（请求控制用）', { skip: hasMediasoup ? false : '没装 mediasoup' }, async () => {
   const s = await startServer();
   const socks = [];
   const keep = (x) => { socks.push(x); return x; };
-  const device = async (id, caps) => {
+  const device = async (id) => {
     const h = keep(await sig(s.sig));
-    h.put({ type: 'host', key: s.hostKey, id, secret: ('s' + id).repeat(3), name: '机器' + id.slice(-1), version: '0.12.115', caps });
+    h.put({ type: 'host', key: s.hostKey, id, secret: ('s' + id).repeat(3), name: '机器' + id.slice(-1), version: '0.12.116', caps: ['meet1'] });
     await h.next((m) => m.type === 'ok');
     return h;
   };
   try {
-    // 三台设备：自己名下能共享的、自己名下版本旧的、别人的
-    const mine = await device('100000001', ['meet1']);
-    const old = await device('100000002', []);
-    const other = await device('100000003', ['meet1']);
+    // 两台设备：自己名下的、别人的
+    await device('100000001');
+    await device('100000003');
     const c = keep(await sig(s.sig));
     c.put({ type: 'auth', token: s.token });
     await c.next((m) => m.type === 'ok');
-    for (const id of ['100000001', '100000002']) { c.put({ type: 'device-bind', rid: id, device: id, secret: ('s' + id).repeat(3) }); assert.strictEqual((await c.next((m) => m.type === 'reply' && m.rid === id)).ok, true); }
+    c.put({ type: 'device-bind', rid: 'b1', device: '100000001', secret: ('s100000001').repeat(3) });
+    assert.strictEqual((await c.next((m) => m.type === 'reply' && m.rid === 'b1')).ok, true);
 
     const a = keep(await peer(s.ws));
     const { room } = await a.call('create', { token: s.token, title: '周会' });
-    await assert.rejects(a.call('share-devices'), /还没进会议/);
     await a.call('join', { room, token: s.token, name: '老张' });
     const g = keep(await peer(s.ws));
     await g.call('join', { room, name: '访客' });
+    // 替别的设备共享的入口没有了
+    await assert.rejects(a.call('share-via', { device: '100000001' }), /不认识|unknown|没有这个/);
 
-    // 只列自己名下、在线、能共享的；没登录的人一台也没有，也叫不动任何设备
-    assert.deepStrictEqual((await a.call('share-devices')).list.map((d) => [d.id, d.name]), [['100000001', '机器1']]);
-    assert.deepStrictEqual(await g.call('share-devices'), { list: [] });
-    await assert.rejects(g.call('share-via', { device: '100000001' }), /要登录账号/);
-    await assert.rejects(a.call('share-via', { device: '100000003' }), /不是你账号名下/);
-    await assert.rejects(a.call('share-via', { device: '100000002' }), /不在线，或者不是你账号名下/);
-    await assert.rejects(a.call('share-via', { device: '999999999' }), /不在线/);
-    await other.none((m) => m.type === 'meet-share');
-    await old.none((m) => m.type === 'meet-share', 50);
+    // 报的是别人的设备：照常共享，但不能请求控制
+    const t1 = (await a.call('share-token')).token;
+    const x1 = keep(await peer(s.ws));
+    await x1.call('companion', { token: t1, device: '100000003' });
+    await x1.call('publish', { sdp: OFFER });
+    assert.strictEqual((await a.ev('companion')).on, true);
+    await assert.rejects(a.call('share-control', { on: true }), /没法请求控制/);
+    await a.call('companion-stop');
+    await a.ev('companion');
 
-    // 叫自己的设备：设备收到共享码（页面拿不到），凭它进来推
-    assert.deepStrictEqual(await a.call('share-via', { device: '100000001' }), { ttl: 120 });
-    const ms = await mine.next((m) => m.type === 'meet-share');
-    assert.deepStrictEqual([ms.title, ms.from, typeof ms.token], ['周会', '老张', 'string']);
+    // 报的是自己名下在线的那台：开了“允许请求控制”别人才看得到设备码；后进来的人也看得到；停止共享时收回
+    const t2 = (await a.call('share-token')).token;
     const x = keep(await peer(s.ws));
-    assert.deepStrictEqual(await x.call('companion', { token: ms.token }), { title: '周会', name: '老张' });
+    assert.deepStrictEqual(await x.call('companion', { token: t2, device: '100000001' }), { title: '周会', name: '老张' });
     await x.call('publish', { sdp: OFFER });
     assert.strictEqual((await a.ev('companion')).on, true);
-    assert.strictEqual((await g.ev('produce')).producer.source, 'screen');
-
-    // 允许别人请求控制那台电脑：开了别人才看得到设备码；后进来的人也看得到；停止共享时收回
     await assert.rejects(g.call('share-control', { on: true }), /没有在用客户端共享/);
     await a.call('share-control', { on: true });
-    const ja2 = await a.call('share-devices');
-    assert.ok(ja2.list.length);
     const ctl = await g.ev('screen-ctl');
     assert.deepStrictEqual([ctl.device, typeof ctl.peer], ['100000001', 'string']);
     const late = keep(await peer(s.ws));

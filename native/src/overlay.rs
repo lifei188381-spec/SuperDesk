@@ -131,6 +131,19 @@ struct State {
 #[cfg(any(windows, target_os = "macos"))]
 static ST: std::sync::LazyLock<Mutex<State>> = std::sync::LazyLock::new(|| Mutex::new(State::default()));
 
+/// 图层 / 遮罩子进程的进程号（在跑的话）。会议里共享应用时它的窗口（摄像头小窗、图片）也要采进去，见 sharepick.rs
+pub fn child_pid() -> Option<u32> {
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        let mut st = ST.lock().unwrap();
+        let p = st.proc.as_mut()?;
+        if matches!(p.child.try_wait(), Ok(None)) {
+            return Some(p.child.id());
+        }
+    }
+    None
+}
+
 #[cfg(any(windows, target_os = "macos"))]
 fn ensure_proc(st: &mut State) -> Result<(), String> {
     if let Some(p) = st.proc.as_mut() {

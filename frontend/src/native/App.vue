@@ -14,6 +14,7 @@ import SettingsPage from './pages/SettingsPage.vue';
 import RdpPage from './pages/RdpPage.vue';
 import NetPage from './pages/NetPage.vue';
 import CenterPage from './pages/CenterPage.vue';
+import MeetPage from './pages/MeetPage.vue';
 
 const mac = /Mac/.test(navigator.userAgent);
 const verText = computed(() => (st.s ? '版本 ' + st.s.version : ''));
@@ -48,6 +49,7 @@ onMounted(() => {
       <n-scrollbar v-else class="main-scroll">
         <main class="main">
           <home-page v-if="st.page === 'home'" />
+          <meet-page v-else-if="st.page === 'meet'" />
           <net-page v-else-if="st.page === 'net'" />
           <center-page v-else-if="st.page === 'center'" />
           <settings-page v-else-if="st.page === 'settings'" />

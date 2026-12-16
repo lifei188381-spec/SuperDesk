@@ -152,6 +152,28 @@ pub fn info_json(sel: &Selection) -> Value {
 
 thread_local! {
     static TARGET: RefCell<String> = const { RefCell::new(String::new()) };
+    static APPS: RefCell<Vec<i32>> = const { RefCell::new(Vec::new()) };
+    static NO_SELF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// 本线程之后建立的采集不要本程序自己的窗口（会议里共享整块屏时不把会议窗口自己拍进去，见 meet.rs）。
+/// 只有 macOS 在这里排除；Windows 由会议窗口自己设“不进截屏”（ui.rs）
+pub fn set_capture_no_self(on: bool) {
+    NO_SELF.with(|c| c.set(on));
+}
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn capture_no_self() -> bool {
+    NO_SELF.with(|c| c.get())
+}
+
+/// 设定本线程之后建立的采集流水线只采哪几个应用（进程号；空 = 整块屏）。会议里“共享应用”用，见 sharepick.rs
+pub fn set_capture_apps(pids: &[i32]) {
+    APPS.with(|t| *t.borrow_mut() = pids.to_vec());
+}
+
+/// 本线程要只采的应用（空 = 整块屏）
+pub fn capture_apps() -> Vec<i32> {
+    APPS.with(|t| t.borrow().clone())
 }
 
 /// 设定本线程之后建立的采集流水线采哪块屏幕（空 = 主屏）

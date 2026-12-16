@@ -1,6 +1,11 @@
 // 会议的连接和媒体（server/meet.js 的另一头）：信令走 /meet 的 WebSocket，音视频经服务器转发（mediasoup）。
 // 页面只管显示：这里维护一份响应式状态 st，界面照着画。不记录任何音视频内容、聊天内容。
 //
+// 同一份页面跑在两个地方：
+//   网页（/console/meet.html）：只参会——麦克风、摄像头、聊天，不能共享屏幕，也不能发起会议；
+//   客户端的会议窗口（客户端自带的本地页面，window.__SD_EMBED.meet）：能发起会议、共享这台电脑的屏幕或几个应用，
+//   共享由客户端本机采集推流（native/src/meet.rs），页面经本机命令（__TAURI__）选屏幕 / 应用、开始、停止。
+//
 // 人多的时候省流量靠两条：
 //   画面按需订阅——只收界面上正显示着的那几格摄像头（setVisible），翻走的过几秒退订；共享的屏幕一直收。
 //   声音由服务器把关——开着麦的人多了，服务器只转最近在出声的几路（页面这边照常订阅，不用管）。
@@ -12,28 +17,52 @@ const log = (ev, d, lvl) => { try { T() && T().log('meet.' + ev, d || {}, lvl); 
 const lsGet = (k) => { try { return localStorage.getItem(k) || ''; } catch (e) { return ''; } };
 const lsPut = (k, v) => { try { localStorage.setItem(k, v); } catch (e) {} };
 
+// 在客户端的会议窗口里：服务器地址、登录令牌由客户端在页面加载前给（不放地址里）
+// 会议的媒体设备。mediasoup-client 靠浏览器标识认浏览器；客户端内置的网页视图（macOS 的 WKWebView、
+// Windows 的 WebView2）标识不全会被当成“不支持”，这时按引擎直接指定：WebKit 用 Safari12，其余（Chromium）用 Chrome111
+function newDevice() {
+  try { return new Device(); } catch (e) {
+    if (!e || e.name !== 'UnsupportedError') throw e;
+    const webkit = /AppleWebKit/.test(navigator.userAgent) && !/Chrome|Chromium|Edg\//.test(navigator.userAgent);
+    return new Device({ handlerName: webkit ? 'Safari12' : 'Chrome111' });
+  }
+}
+
+export const EMB = window.__SD_EMBED && window.__SD_EMBED.meet ? window.__SD_EMBED : null;
+const TAURI = () => window.__TAURI__;
+export const inClient = !!EMB;
+/** 能不能共享屏幕：只有客户端里能（网页端完全没有这个功能） */
+export const canShare = !!(EMB && EMB.share && TAURI());
+const token = () => (EMB ? EMB.token || '' : lsGet('sd_token'));
+// 服务器上的页面地址（会议链接、录像、手机页）：网页里按自己的地址算，客户端里按服务器地址算
+const BASE = EMB ? String(EMB.server || '').replace(/\/+$/, '') + '/console/' : location.href;
+export const abs = (rel) => new URL(rel, BASE).href;
+
 export const st = reactive({
   phase: 'home', // home 没带房间号 / lobby 进门前 / waiting 等主持人放行 / room 会议中 / ended 结束了
   room: '', title: '', needPass: false, count: 0, max: 0, start: 0,
   mine: null, // 我的会议：{ personal, list }（登录了才有）
   err: '', ended: '', busy: false,
-  logged: !!lsGet('sd_token'),
+  logged: !!token(),
   name: lsGet('sd_meet_name'),
   me: '', host: '', cohost: false, speaker: '', lastSpeaker: '',
   settings: { lock: false, waiting: false, allowUnmute: true, muteOnJoin: false },
   peers: [], // 别人：{ id, name, host, acct, hand, cam, hasCam, screen, mic, micPaused, spoke }（cam / screen 是 MediaStream）
   waiting: [], // 等着进来的人（只有主持人收得到）：{ id, name }
-  chat: [], unread: 0, chatOpen: false, // 聊天：{ from, name, text, t, me }
+  chat: [], unread: 0, chatOpen: false, // 聊天：{ from, name, text | sticker, t, me }
+  // 弹幕：聊天消息同时从画面上飘过（可以关）。{ id, name, text | sticker, lane, me }
+  danmaku: [], danmakuOn: lsGet('sd_meet_dm') !== '0',
   hand: false,
-  mic: false, micBusy: false, cam: null, camBusy: false, screen: null, screenBusy: false,
-  viaClient: false, // 正在由自己账号下的一台客户端替自己共享屏幕
-  shareCtl: false, // 用客户端共享时：允许别人请求控制那台电脑
-  shareDevices: [], // 能替自己共享的设备：{ id, name, platform }
-  scene: [], // 自己共享屏幕时摆在画面上的图层：{ id, kind: 'cam' | 'img', x, y, w, round, img, ar }（x / y / w 是相对共享画面的比例）
-  layerOk: false, // 这次共享能不能摆图层（浏览器共享：要支持在独立线程里合成画面；客户端共享：客户端在那台电脑的屏幕上显示图层）
-  compScreen: '', // 用客户端共享时，客户端推的屏幕那一路的编号（摆图层时自己预览用）
+  mic: false, micBusy: false, cam: null, camBusy: false, screenBusy: false,
+  viaClient: false, // 正在用本机客户端共享屏幕（服务器确认推上来了）
+  shareCtl: false, // 共享时：允许别人请求控制这台电脑
+  targets: null, // 共享选择面板的内容：{ screens: [{id, name, primary, w, h}], apps: [{pid, name, icon, n}] }
+  shareSel: null, // 这次共享的是什么：{ screen } 或 { apps: [pid], names: [...] }
+  scene: [], // 共享时摆在画面上的图层：{ id, kind: 'cam' | 'img', x, y, w, round, img, ar }（x / y / w 是相对共享画面的比例）
+  layerOk: false, // 这次共享能不能摆图层（客户端在这台电脑的屏幕上显示图层）
+  compScreen: '', // 客户端推的屏幕那一路的编号（摆图层时自己预览用）
   compCam: '', // 客户端那边摄像头小窗的状态：ok / unsupported / denied / none / busy
-  ownScreen: null, // 用客户端共享时，自己预览的那台电脑的屏幕（MediaStream；只在摆图层时订阅）
+  ownScreen: null, // 自己推出去的屏幕（MediaStream；只在摆图层时订阅，看到的就是别人看到的）
   // 连着的手机（扫码替自己推摄像头 / 麦克风）：{ cam: {id, paused} | null, mic: 同上, bg: 切到了后台, facing, label }；
   // 手机断线、等它在 90 秒内连回来时是 { lost: true }
   phone: null,
@@ -53,7 +82,7 @@ function conn() {
   if (ws && ws.readyState === 1) return Promise.resolve(ws);
   if (opening) return opening;
   opening = new Promise((ok, bad) => {
-    const u = new URL('../meet', location.href);
+    const u = new URL('../meet', BASE);
     u.protocol = u.protocol === 'https:' ? 'wss:' : 'ws:'; u.hash = ''; u.search = '';
     const w = new WebSocket(u.href);
     w.onopen = () => { ws = w; opening = null; ok(w); };
@@ -94,14 +123,16 @@ export async function peek(room) {
     Object.assign(st, { title: r.title, needPass: r.pass, count: r.n, max: r.max, start: r.start || 0, recLobby: !!r.rec, phase: 'lobby' });
   } catch (e) { st.phase = 'home'; st.err = e.message; }
 }
-export async function create(title, pass) {
+/** 发起会议（只在客户端里有入口）：开好房间直接进 */
+export async function create(title, pass, opts) {
   st.err = ''; st.busy = true;
   try {
-    const r = await call('create', { token: lsGet('sd_token'), title, pass });
-    location.hash = r.room;
-    await peek(r.room);
+    const r = await call('create', { token: token(), title, pass });
+    st.room = r.room; st.title = r.title;
+    st.busy = false;
+    await join('', pass, opts);
     return r.room;
-  } catch (e) { st.err = e.message; return ''; } finally { st.busy = false; }
+  } catch (e) { st.err = e.message; st.phase = 'home'; return ''; } finally { st.busy = false; }
 }
 
 // ---------- 进会议 ----------
@@ -235,9 +266,11 @@ function onEvent(m) {
   else if (m.ev === 'waiting') st.waiting = m.list || [];
   else if (m.ev === 'hand') { if (m.peer === st.me) st.hand = !!m.on; else { const p = peerOf(m.peer); if (p) p.hand = !!m.on; } }
   else if (m.ev === 'chat') {
-    st.chat.push({ from: m.from, name: m.name, text: m.text, t: m.t, me: m.from === st.me });
+    const msg = { from: m.from, name: m.name, text: m.text || '', sticker: m.sticker || '', t: m.t, me: m.from === st.me };
+    st.chat.push(msg);
     if (st.chat.length > 300) st.chat.splice(0, st.chat.length - 300);
     if (!st.chatOpen && m.from !== st.me) st.unread++;
+    shoot(msg);
   } else if (m.ev === 'comp-cam') {
     st.compCam = m.cam || '';
   } else if (m.ev === 'force-mute') {
@@ -247,11 +280,11 @@ function onEvent(m) {
     st.shareCtl = false;
     st.scene = []; st.compCam = '';
     st.compScreen = m.on ? m.screen || '' : '';
-    if (!composer) st.layerOk = !!m.on && !!m.layers;
-    if (!m.on) previewOwn(false);
+    st.layerOk = !!m.on && !!m.layers;
+    st.screenBusy = false;
+    if (!m.on) { previewOwn(false); st.shareSel = null; }
     if (m.on) st.tip = '';
-    else if (m.refused) st.tip = m.reason || '那台电脑上没有允许共享';
-    else if (m.reason && m.reason !== '已停止共享') st.tip = '客户端的共享停了：' + m.reason;
+    else if (m.reason && m.reason !== '已停止共享') st.tip = '共享停了：' + m.reason;
   } else if (m.ev === 'phone') onPhone(m);
   else if (m.ev === 'phone-took') {
     // 手机接上了摄像头 / 麦克风：电脑上自己开着的那一路服务器已经关了，这边把本地的轨道也收掉
@@ -275,7 +308,7 @@ function onEvent(m) {
 // 拿到进房间的应答之后：建通道，把房间里已有的人和他们在发的东西接上
 async function enter(r) {
   key = r.key || '';
-  device = new Device();
+  device = newDevice();
   await device.load({ routerRtpCapabilities: r.caps });
   sendT = transportOf(await call('transport', { dir: 'send' }), 'send');
   recvT = transportOf(await call('transport', { dir: 'recv' }), 'recv');
@@ -298,7 +331,7 @@ export async function join(name, pass, opts) {
     name = String(name || '').trim();
     if (name) { st.name = name; lsPut('sd_meet_name', name); }
     want = opts || null;
-    const r = await call('join', { room: st.room, name, pass, token: lsGet('sd_token') });
+    const r = await call('join', { room: st.room, name, pass, token: token() });
     if (r.waiting) { st.phase = 'waiting'; st.title = r.title; return; }
     await enter(r);
   } catch (e) {
@@ -335,7 +368,7 @@ async function reconnect() {
     await new Promise((r) => setTimeout(r, wait));
     if (quitting || st.phase !== 'room') return;
     try {
-      const r = await call('join', { room: st.room, name: st.name, rejoin: key, token: lsGet('sd_token') });
+      const r = await call('join', { room: st.room, name: st.name, rejoin: key, token: token() });
       if (r.waiting) throw new Error('要重新等候');
       want = null;
       await enter(r);
@@ -425,61 +458,49 @@ export async function toggleCam() {
   finally { st.camBusy = false; }
 }
 
-export const canShare = () => !!(navigator.mediaDevices && navigator.mediaDevices.getDisplayMedia);
-export async function toggleScreen() {
-  if (st.screenBusy || st.reconnecting) return;
-  if (st.viaClient) { act('companion-stop'); return; }
+// ---------- 共享屏幕（只在客户端里）----------
+// 选屏幕 / 应用的面板内容由客户端给；开始时向服务器要一次性的共享码交给客户端，客户端另开一条连接推上来，
+// 服务器确认后发 companion 事件（见上面），这边才算“在共享”
+export async function loadTargets() {
+  if (!canShare) return null;
+  try { st.targets = await TAURI().core.invoke('meet_targets'); } catch (e) { st.tip = String(e); st.targets = null; }
+  return st.targets;
+}
+let shareListen = null;
+async function listenShare() {
+  if (shareListen || !canShare) return;
+  shareListen = TAURI().event.listen('meet-share', (e) => {
+    const v = e.payload || {};
+    if (v.on) return;
+    // 客户端那边结束了（或者没开始）：服务器那头可能还没察觉，这边先收好
+    st.screenBusy = false;
+    if (!st.viaClient && v.why && !/已停止共享/.test(v.why)) st.tip = '共享没有开始：' + v.why;
+  });
+}
+/** sel：{ screen: 显示器编号 } 或 { apps: [进程号] }，audio：带不带电脑声音 */
+export async function startShare(sel, label) {
+  if (!canShare || st.screenBusy || st.viaClient || st.reconnecting) return;
+  if (st.peers.some((p) => p.screen)) { st.tip = '已经有人在共享屏幕，等对方停了再共享'; return; }
   st.screenBusy = true;
   try {
-    if (producers.screen) { await unpublish('screen'); await unpublish('screen-audio'); stopComposer(); st.screen = null; return; }
-    if (st.peers.some((p) => p.screen)) { st.tip = '已经有人在共享屏幕，等对方停了再共享'; return; }
-    const s = await navigator.mediaDevices.getDisplayMedia({ video: { frameRate: { ideal: 15, max: 30 } }, audio: true });
-    const raw = s.getVideoTracks()[0];
-    // 能在本地合成图层的浏览器：发出去的是合成线程的输出（没有图层时就是原样的屏幕）
-    let track = raw;
-    if (canCompose()) { try { track = startComposer(raw); } catch (e) { stopComposer(true); track = raw; log('compose-fail', { msg: String(e && e.message) }, 'warn'); } }
-    // 屏幕多是文字：宁可掉帧也要清楚
-    try { track.contentHint = 'detail'; } catch (e) {}
-    try { await publish('screen', track); } catch (e) { stopComposer(); s.getTracks().forEach((t) => t.stop()); throw e; }
-    const at = s.getAudioTracks()[0];
-    if (at) await publish('screen-audio', at).catch(() => { at.stop(); });
-    // 在浏览器自己的“停止共享”条上点了停
-    raw.addEventListener('ended', () => { if (local.screen === track) toggleScreen(); });
-    // 自己这边预览的也是合成后的画面：看到的就是别人看到的
-    st.screen = markRaw(composer ? new MediaStream([track]) : s);
-    st.layerOk = !!composer;
-  } catch (e) {
-    // 选屏幕的弹窗里点了取消：不算错
-    if (!(e && e.name === 'NotAllowedError')) st.tip = e && e.name && e.name !== 'Error' ? mediaErr(e, '屏幕') : e.message;
-    log('screen-fail', { name: e && e.name }, 'warn');
-  } finally { st.screenBusy = false; }
+    await listenShare();
+    const { token: t } = await call('share-token');
+    await TAURI().core.invoke('meet_share', { token: t, title: st.title, sel });
+    st.shareSel = { ...sel, label: label || '' };
+    log('share', { apps: (sel.apps || []).length, audio: !!sel.audio });
+    // 推上来要几秒；太久没动静就当没成
+    setTimeout(() => { if (st.screenBusy && !st.viaClient) { st.screenBusy = false; st.tip = '共享没有开始（连不上会议的转发端口）'; } }, 25000);
+  } catch (e) { st.screenBusy = false; st.tip = (e && e.message) || String(e); }
+}
+export function stopShare() {
+  act('companion-stop');
+  if (canShare) TAURI().core.invoke('meet_stop').catch(() => {});
 }
 
 // ---------- 图层 ----------
-// 共享屏幕的人把自己的摄像头、图片摆在共享画面上。合成在自己这一头做：屏幕、摄像头、图片在独立线程里画成一张图
-// （compose.worker.js），当作“屏幕”那一路发出去，别人收到的就是合好的画面。图片不出本机，服务器不知道有图层这回事。
-// 位置和宽度是相对共享画面的比例
-let composer = null; // { worker, raw, camSrc, camClone }
-const canCompose = () => typeof window.MediaStreamTrackProcessor === 'function' && typeof window.MediaStreamTrackGenerator === 'function' && typeof Worker === 'function';
-function startComposer(raw) {
-  const proc = new window.MediaStreamTrackProcessor({ track: raw });
-  const gen = new window.MediaStreamTrackGenerator({ kind: 'video' });
-  const worker = new Worker(new URL('./compose.worker.js', import.meta.url), { type: 'module' });
-  worker.onerror = (e) => log('compose-error', { msg: String(e && e.message) }, 'warn');
-  worker.postMessage({ type: 'init', screen: proc.readable, out: gen.writable }, [proc.readable, gen.writable]);
-  composer = { worker, raw, camSrc: null, camClone: null };
-  return gen;
-}
-function stopComposer(keepRaw) {
-  st.layerOk = false; st.scene = [];
-  const c = composer;
-  if (!c) return;
-  composer = null;
-  try { c.worker.terminate(); } catch (e) {}
-  try { c.camClone && c.camClone.stop(); } catch (e) {}
-  if (!keepRaw) { try { c.raw.stop(); } catch (e) {} }
-}
-// 把当前的摆法（和要不要摄像头）告诉合成线程；用客户端共享时告诉客户端
+// 共享屏幕的人把摄像头小窗、图片摆在共享画面上。合成在共享的这台电脑上：客户端把图层真的显示在屏幕上（native overlay），
+// 采集到的屏幕自然带着，别人收到的就是合好的画面。这边只管摆：摆法和图片经服务器转给自己的客户端，服务器不存。
+// 把当前的摆法告诉客户端
 let compTimer = null, compAt = 0;
 function sendCompLayers() {
   compTimer = null; compAt = Date.now();
@@ -488,50 +509,22 @@ function sendCompLayers() {
 }
 function syncComposer() {
   // 拖动时摆法连着变：最多每 50 毫秒发一次，最后一次一定发出去
-  if (st.viaClient) { if (!compTimer) compTimer = setTimeout(sendCompLayers, Math.max(0, 50 - (Date.now() - compAt))); return; }
-  const c = composer;
-  if (!c) return;
-  // 摄像头小窗用自己正在发的摄像头：电脑上的，或者扫码连着的手机推的那一路（电脑这边订着它的画面）
-  const phoneTrack = st.phoneCam && st.phoneCam.getVideoTracks()[0];
-  const camSrc = local.cam && local.cam.readyState === 'live' ? local.cam : phoneTrack && phoneTrack.readyState === 'live' ? phoneTrack : null;
-  const want = st.scene.some((l) => l.kind === 'cam') ? camSrc : null;
-  if (want !== c.camSrc) {
-    try { c.camClone && c.camClone.stop(); } catch (e) {}
-    c.camSrc = want; c.camClone = null;
-    if (want) {
-      // 用一份复制的轨道喂合成线程：发给别人的摄像头那一路不受影响
-      c.camClone = want.clone();
-      const p = new window.MediaStreamTrackProcessor({ track: c.camClone });
-      c.worker.postMessage({ type: 'cam', readable: p.readable }, [p.readable]);
-    } else c.worker.postMessage({ type: 'cam', readable: null });
-  }
-  c.worker.postMessage({ type: 'scene', layers: st.scene.map(({ id, kind, x, y, w, round, img }) => ({ id, kind, x, y, w, round: !!round, img })) });
+  if (st.viaClient && !compTimer) compTimer = setTimeout(sendCompLayers, Math.max(0, 50 - (Date.now() - compAt)));
 }
 const lid = () => Math.random().toString(36).slice(2, 10);
 /** 把自己的摄像头挂在共享画面上（只能一层；摄像头没开时画面上先不出现） */
 export function addCamLayer() {
-  if (!(composer || st.viaClient) || st.scene.some((l) => l.kind === 'cam') || st.scene.length >= 8) return;
+  if (!st.viaClient || st.scene.some((l) => l.kind === 'cam') || st.scene.length >= 8) return;
   st.scene.push({ id: lid(), kind: 'cam', x: 0.78, y: 0.7, w: 0.2, round: false });
   syncComposer();
 }
-/** 放一张图片到共享画面上（图片只在本机，画进发出去的画面里） */
+/** 放一张图片到共享画面上 */
 export async function addImgLayer(file) {
-  if (!file || !(composer || st.viaClient)) return;
+  if (!file || !st.viaClient) return;
   if (st.scene.length >= 8) { st.tip = '图层最多 8 个，先去掉几个'; return; }
-  if (st.viaClient) return addClientImg(file);
-  try {
-    let bmp = await createImageBitmap(file);
-    // 太大的先缩一下：画面最多也就几千像素宽
-    const side = Math.max(bmp.width, bmp.height);
-    if (side > 2560) { const k = 2560 / side; const b = await createImageBitmap(bmp, { resizeWidth: Math.round(bmp.width * k), resizeHeight: Math.round(bmp.height * k), resizeQuality: 'high' }); bmp.close(); bmp = b; }
-    if (!composer) { bmp.close(); return; }
-    const img = lid(), ar = bmp.width / bmp.height;
-    composer.worker.postMessage({ type: 'img', id: img, bitmap: bmp }, [bmp]);
-    st.scene.push({ id: lid(), kind: 'img', img, ar, x: 0.04, y: 0.06, w: 0.22 });
-    syncComposer();
-  } catch (e) { st.tip = '这个文件不是能显示的图片'; }
+  return addClientImg(file);
 }
-// 用客户端共享时图片要交给那台电脑：压成 PNG（有透明的）或 JPEG，经服务器转过去（一条消息最多两百来 KB）
+// 图片要交给客户端：压成 PNG（有透明的）或 JPEG，经服务器转过去（一条消息最多两百来 KB）
 const IMG_MAX = 170 * 1024;
 async function encodeForClient(bmp) {
   let side = Math.min(1600, Math.max(bmp.width, bmp.height));
@@ -601,32 +594,18 @@ export function topLayer(id) {
   syncComposer();
 }
 
-// ---------- 用客户端共享屏幕 ----------
-// 自己账号名下在线的客户端可以替自己把那台电脑的屏幕（带系统声音）推进会议：文字比浏览器共享清楚。
-// 这边只是叫一声，推不推要那台电脑前的人在弹窗上点允许
-export async function loadShareDevices() {
-  if (!st.logged) { st.shareDevices = []; return []; }
-  try { st.shareDevices = (await call('share-devices')).list || []; } catch (e) { st.shareDevices = []; }
-  return st.shareDevices;
-}
-export async function shareVia(d) {
-  if (st.peers.some((p) => p.screen) || st.screen) { st.tip = '已经有人在共享屏幕，等对方停了再共享'; return; }
-  try {
-    await call('share-via', { device: d.id });
-    st.tip = `已经通知“${d.name}”，在那台电脑上点“允许”后开始共享`;
-    // 那边没人点：过了时限把提示收掉
-    setTimeout(() => { if (/点“允许”后开始共享/.test(st.tip)) st.tip = '那台电脑上没有人点允许，共享没有开始'; }, 75000);
-  } catch (e) { st.tip = e.message; }
-}
-
 export async function setShareControl(on) {
   try { await call('share-control', { on }); st.shareCtl = on; } catch (e) { st.tip = e.message; }
 }
-// 请求控制别人用客户端共享的那台电脑：开远控页，进去直接发“请求连接”，由坐在那台电脑前的人点接受（规范 3.5）。
-// 参数的带法和控制台开远控页一样（sig.js 的 openRemote）：放进 localStorage，地址 # 后面带它的钥匙
+// 请求控制别人共享的那台电脑：开远控页，进去直接发“请求连接”，由坐在那台电脑前的人点接受（规范 3.5）。
+// 客户端里用客户端的远控窗口；网页里参数的带法和控制台开远控页一样（sig.js 的 openRemote）：放进 localStorage，地址 # 后面带它的钥匙
 export function requestControl(p) {
   if (!p.ctl) return;
   if (!st.logged) { st.tip = '要先登录账号，才能请求控制别人的电脑'; return; }
+  if (inClient && TAURI()) {
+    TAURI().core.invoke('open_remote', { device: p.ctl, name: p.name + ' 共享的电脑', mode: 'office', view: false, files: false, pass: null, remember: false, ask: true }).catch((e) => { st.tip = String(e); });
+    return;
+  }
   const key = 'sd_launch_' + Math.random().toString(36).slice(2, 12);
   const obj = { sd: 'launch', device: p.ctl, name: p.name + ' 共享的电脑', mode: 'office', pass: '', view: false, ask: true, tab: 'new' };
   try { localStorage.setItem(key, JSON.stringify({ at: Date.now(), p: obj })); } catch (e) {}
@@ -644,7 +623,7 @@ const isIp = (h) => /^\d+\.\d+\.\d+\.\d+$/.test(h) || h.indexOf(':') >= 0;
 export async function showPhoneQr() {
   try {
     const r = await call('phone-token');
-    const u = new URL('phone.html', location.href);
+    const u = new URL(abs('phone.html'));
     u.search = ''; u.hash = r.token;
     let warn = '';
     // 手机浏览器只在 https 下让网页用摄像头；本机地址手机连不到
@@ -692,13 +671,12 @@ async function syncPhoneCam() {
     st.phoneCam = markRaw(new MediaStream([c.track]));
     syncComposer();
     await call('resume', { id: c.id });
-    setLayer(c.id, consumers.get(c.id), 1);
+    setSpatial(c.id, consumers.get(c.id), 1);
   } catch (e) { log('phonecam-fail', { msg: e.message }, 'warn'); }
   finally { pending.delete('phonecam'); if (st.phone && st.phone.cam && st.phone.cam.id !== (consumers.get(phoneCamId) || { c: {} }).c.producerId) syncPhoneCam(); }
 }
 
 // ---------- 我的会议：个人会议号、预约 ----------
-const token = () => lsGet('sd_token');
 export async function loadMine() {
   if (!st.logged) return;
   try { st.mine = await call('my-meetings', { token: token() }); } catch (e) { st.mine = null; if (/登录/.test(e.message)) st.logged = false; }
@@ -731,13 +709,30 @@ export const shareRecording = (id, on, days) => recAct('recording-share', { id, 
 /** 自己播放：一个几小时内有效的地址（绝对地址） */
 export async function recordingUrl(id) {
   st.err = '';
-  try { const r = await call('recording-url', { token: token(), id }); return new URL('../' + r.path, location.href).href; } catch (e) { st.err = e.message; return ''; }
+  try { const r = await call('recording-url', { token: token(), id }); return abs('../' + r.path); } catch (e) { st.err = e.message; return ''; }
 }
-export const shareLink = (tok) => new URL('../r/' + tok, location.href).href;
+export const shareLink = (tok) => abs('../r/' + tok);
+export const meetLink = (room) => abs('../m/' + room);
 
 // ---------- 举手、聊天、主持人的操作 ----------
 export const toggleHand = () => act('hand', { on: !st.hand });
 export const lowerHand = (id) => act('hand', { peer: id, on: false });
+export function sendSticker(id) { return call('chat', { sticker: id }).then(() => true, (e) => { st.tip = e.message; return false; }); }
+export function setDanmaku(on) { st.danmakuOn = on; lsPut('sd_meet_dm', on ? '1' : '0'); if (!on) st.danmaku = []; }
+// 弹幕：每条在画面上飘一次。分几条“跑道”，挑最久没用的那条，免得叠在一起
+let dmSeq = 0;
+const lanes = [0, 0, 0, 0, 0, 0];
+function shoot(msg) {
+  if (!st.danmakuOn || st.phase !== 'room') return;
+  const now = Date.now();
+  let lane = 0;
+  for (let i = 1; i < lanes.length; i++) if (lanes[i] < lanes[lane]) lane = i;
+  lanes[lane] = now;
+  const id = ++dmSeq;
+  st.danmaku.push({ id, name: msg.name, text: msg.text, sticker: msg.sticker, lane, me: msg.me });
+  if (st.danmaku.length > 40) st.danmaku.splice(0, st.danmaku.length - 40);
+  setTimeout(() => { const i = st.danmaku.findIndex((x) => x.id === id); if (i >= 0) st.danmaku.splice(i, 1); }, 9000);
+}
 export function sendChat(text) { text = String(text || '').trim(); return text ? call('chat', { text }).then(() => true, (e) => { st.tip = e.message; return false; }) : Promise.resolve(false); }
 export function openChat(on) { st.chatOpen = on; if (on) st.unread = 0; }
 export const kick = (id) => act('kick', { peer: id });
@@ -755,8 +750,8 @@ function finish(reason) {
   quitting = true;
   dropRemote();
   for (const k of Object.keys(local)) { try { local[k].stop(); } catch (e) {} delete local[k]; }
-  stopComposer();
-  Object.assign(st, { peers: [], waiting: [], chat: [], unread: 0, chatOpen: false, hand: false, mic: false, cam: null, screen: null, viaClient: false, shareCtl: false, shareDevices: [], compScreen: '', compCam: '', ownScreen: null, scene: [], layerOk: false, phone: null, phoneCam: null, phoneQr: null, rec: { on: false }, cohost: false, speaker: '', lastSpeaker: '', tip: '', reconnecting: false });
+  if (st.viaClient && canShare) TAURI().core.invoke('meet_stop').catch(() => {});
+  Object.assign(st, { peers: [], waiting: [], chat: [], danmaku: [], unread: 0, chatOpen: false, hand: false, mic: false, cam: null, viaClient: false, shareCtl: false, shareSel: null, screenBusy: false, compScreen: '', compCam: '', ownScreen: null, scene: [], layerOk: false, phone: null, phoneCam: null, phoneQr: null, rec: { on: false }, cohost: false, speaker: '', lastSpeaker: '', tip: '', reconnecting: false });
   st.phase = 'ended'; st.ended = reason;
   log('end', { reason });
   if (ws) { try { ws.close(); } catch (e) {} }

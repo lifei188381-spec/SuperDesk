@@ -603,9 +603,6 @@ async fn connect_once(cfg: &mut Config, via: Option<crate::bridge::Found>) -> Re
     if crate::mesh::supported() {
         caps.push("net1");
     }
-    // meet1 = 能把屏幕共享进会议（meet.rs，协议第 10.5 节）。要有画面采集
-    #[cfg(any(target_os = "macos", windows))]
-    caps.push("meet1");
     // noscreen = 没有画面（Linux 服务器版）：只能开终端、传文件、开隧道、组网，控制端据此不给“远程控制”
     if cfg!(target_os = "linux") {
         caps.push("noscreen");
@@ -832,9 +829,6 @@ async fn connect_once(cfg: &mut Config, via: Option<crate::bridge::Found>) -> Re
                 crate::mesh::send(cfg, crate::mesh::Cmd::Peers(m["list"].clone()));
             }
             Some("net") => crate::mesh::send(cfg, crate::mesh::Cmd::Net { from: m["from"].as_str().unwrap_or_default().to_string(), data: m["data"].clone() }),
-            // 账号下的人想把这台电脑的屏幕共享进会议：本机弹窗点了允许才推（meet.rs）
-            #[cfg(any(target_os = "macos", windows))]
-            Some("meet-share") => crate::meet::start(&cfg.server, &m),
             // 服务器上发布了新版本
             Some("update") => crate::update::request_check(m["version"].as_str().unwrap_or_default()),
             Some("signal") => {

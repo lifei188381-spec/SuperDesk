@@ -2841,14 +2841,8 @@ const meet = require('./meet').createMeet({
   fail: (ip) => noteFail(ip),
   note: (ev, d) => tele.srv(ev, d, 'info', { rate: ev, max: 200 }),
   store: { list: () => data.meetings, save: saveData },
-  // 用客户端共享屏幕：只能叫自己账号名下、在线、版本够新的设备；消息经信令连接转过去，推不推由设备本机的人点了才算
-  devices: (uid) => [...hosts.values()].filter((h) => ((data.devices[h.info.id] || {}).owners || []).includes(uid) && h.info.caps.includes('meet1')).map((h) => ({ id: h.info.id, name: h.info.name, platform: h.info.platform })),
-  sendDevice: (uid, id, msg) => {
-    const h = hosts.get(String(id));
-    if (!h || !((data.devices[h.info.id] || {}).owners || []).includes(uid) || !h.info.caps.includes('meet1')) return false;
-    tx(h.ws, msg);
-    return true;
-  },
+  // 客户端共享时报的设备码：只认本人账号名下、在线的设备（用于“允许别人请求控制这台电脑”）
+  devices: (uid) => [...hosts.values()].filter((h) => ((data.devices[h.info.id] || {}).owners || []).includes(uid)).map((h) => ({ id: h.info.id, name: h.info.name, platform: h.info.platform })),
 });
 
 function onUpgrade(req, socket, head) {
