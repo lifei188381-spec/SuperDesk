@@ -8,6 +8,8 @@
 //   请求 {rid, type, ...} → 应答 {rid, ok: true, data} 或 {rid, ok: false, error}；服务器主动发的是 {ev, ...}
 //   建房间要登录账号（create，带令牌）；进房间凭房间号（加上设了的密码），不用账号，自己起个名字。
 // 不记录任何音视频内容；日志里只有房间号、人数和进出。
+// 唯一的例外是会议录制（server/record.js，docs/protocol.md 10.9）：要服务器装了 FFmpeg、主持人亲手开始，
+// 开着时所有人（包括进门前的）都看得到“录制中”；只录共享的屏幕和声音，不录摄像头；录像只有发起会议的账号能看。
 const crypto = require('node:crypto');
 const os = require('node:os');
 const { WebSocketServer } = require('ws');
@@ -66,6 +68,8 @@ const safeEq = (a, b) => { const x = Buffer.from(String(a)), y = Buffer.from(Str
 function createMeet(o) {
   const cfg = { ...DEFAULTS, ...(o.config || {}) };
   const note = o.note || (() => {});
+  const rec = o.recorder || null; // 会议录制（可选：没装 FFmpeg、没开就是 null 或 available 为 false）
+  const recWhy = () => (rec ? rec.why : '这台服务器没有开会议录制');
   let mediasoup = null, why = '';
   if (!cfg.enabled) why = '这台服务器没有开会议（config.json 的 meet.enabled）';
   else {
@@ -123,8 +127,18 @@ function createMeet(o) {
     producers: [...p.producers.values()].map((x) => ({ id: x.id, kind: x.kind, source: x.appData.source, paused: x.paused })),
   });
 
+  // ---------- 录制（server/record.js） ----------
+  // 告诉页面录制的状态：所有人（包括进门前 peek 的人、连着的手机）都要看得到“录制中”
+  const recInfo = (room) => (room.rec ? { on: true, since: room.rec.since, by: room.rec.meta.by } : { on: false });
+  // 新出现的一路：在录的话交给录制（摄像头不录，record.js 自己会跳过）。录制用的订阅单独建在本机的通道上，
+  // 不进 room.micCons，所以“开麦的人多了只转最响的 3 路”的暂停管不到它：录下来每个人的声音都在
+  const recAdd = (room, pr, owner) => { if (room.rec && pr.appData.source !== 'cam') rec.add(room.rec, pr, { source: pr.appData.source, peer: owner.id, name: owner.name }); };
+  const phoneRec = (room) => { for (const p of room.peers.values()) if (p.phone && p.phone.ph) phoneSync(p.phone); };
+  function stopRec(room, reason) { if (room.rec) rec.stop(room.rec, reason).catch(() => {}); }
+
   function closeRoom(room, reason) {
     if (!rooms.delete(room.id)) return;
+    stopRec(room, '会议结束了');
     clearTimeout(room.emptyTimer);
     clearTimeout(room.ageTimer);
     clearInterval(room.gateTimer);
@@ -185,7 +199,7 @@ function createMeet(o) {
     }
     if (takes) { if (room.peers.size > 1) cast(room, { ev: 'host', peer: p.id }, p); sendWaiting(room); }
     note('meet.join', { room: room.id, n: room.peers.size, acct: !!p.user });
-    return { me: p.id, key: p.key, name: p.name, title: room.title, host: room.host, cohost: room.cohosts.has(p.id), speaker: room.speaker, settings: room.settings, quiet, caps: room.router.rtpCapabilities, peers: others(room, p).map((x) => peerInfo(room, x)) };
+    return { me: p.id, key: p.key, name: p.name, title: room.title, host: room.host, cohost: room.cohosts.has(p.id), speaker: room.speaker, settings: room.settings, quiet, caps: room.router.rtpCapabilities, peers: others(room, p).map((x) => peerInfo(room, x)), rec: recInfo(room), canRecord: !!(rec && rec.available) };
   }
 
   // 原生客户端替某个参会者推屏幕的那条连接（伴随连接，不算参会者）收掉：它发的几路跟着停，告诉本人和其他人
@@ -212,7 +226,7 @@ function createMeet(o) {
   // held：本人的页面断线了，手机先停推、连接留着，本人凭重连凭据回来时接上（enter），回不来到点收掉
   function phoneState(pc) {
     const h = pc.ph, src = (s) => { const pr = h.prods.get(s); return pr ? { id: pr.id, paused: pr.paused } : null; };
-    return { on: true, cam: src('cam'), mic: src('mic'), bg: h.bg, facing: h.facing, label: h.label };
+    return { on: true, cam: src('cam'), mic: src('mic'), bg: h.bg, facing: h.facing, label: h.label, ...(h.room.rec ? { rec: true } : {}) };
   }
   // 状态有变化：本人的页面、手机自己各收一份
   function phoneSync(pc) {
@@ -310,7 +324,11 @@ function createMeet(o) {
     }
     // 没有主持人了，等候的人没人放行：都放进来
     if (!room.peers.size && room.waiting.size) for (const w of [...room.waiting.values()]) { room.waiting.delete(w.id); tx(w.ws, { ev: 'admitted', data: enter(room, w) }); }
-    if (!room.peers.size) room.emptyTimer = setTimeout(() => closeRoom(room, '人都走了'), EMPTY_GRACE);
+    if (!room.peers.size) {
+      // 人走光了：录制马上停（不录一分钟的空房间），房间照旧留一会儿
+      stopRec(room, '人都走了');
+      room.emptyTimer = setTimeout(() => closeRoom(room, '人都走了'), EMPTY_GRACE);
+    }
   }
 
   // ---------- 各种请求 ----------
@@ -432,7 +450,8 @@ function createMeet(o) {
       const id = roomId(m.room);
       const room = rooms.get(id), sv = room ? null : savedOf(id);
       if (!room && !sv) miss(p);
-      return room ? { title: room.title, pass: !!room.pass, n: room.peers.size, max: cfg.maxPeers } : { title: sv.title, pass: !!sv.pass, n: 0, max: cfg.maxPeers, ...(sv.start ? { start: sv.start } : {}) };
+      // rec：正在录制。页面在进门前就提示，进不进由本人决定
+      return room ? { title: room.title, pass: !!room.pass, n: room.peers.size, max: cfg.maxPeers, ...(room.rec ? { rec: true } : {}) } : { title: sv.title, pass: !!sv.pass, n: 0, max: cfg.maxPeers, ...(sv.start ? { start: sv.start } : {}) };
     },
 
     async join(p, m) {
@@ -566,6 +585,7 @@ function createMeet(o) {
       pr.on('transportclose', () => { p.producers.delete(pr.id); room.audible.delete(pr.id); });
       if (source === 'mic') room.levels.addProducer({ producerId: pr.id }).catch(() => {});
       cast(room, { ev: 'produce', peer: p.id, producer: { id: pr.id, kind: pr.kind, source, paused: pr.paused } }, p);
+      recAdd(room, pr, p);
       return { id: pr.id };
     },
     // 停发一路（关摄像头、停止共享）
@@ -711,6 +731,7 @@ function createMeet(o) {
         for (const pr of c.prods) {
           owner.producers.set(pr.id, pr);
           cast(room, { ev: 'produce', peer: owner.id, producer: { id: pr.id, kind: pr.kind, source: pr.appData.source, paused: false } }, owner);
+          recAdd(room, pr, owner);
         }
         tx(owner.ws, { ev: 'companion', on: true, screen: c.prods[0].id, layers: c.layers });
         note('meet.share', { room: room.id, audio: c.prods.length > 1 });
@@ -831,6 +852,7 @@ function createMeet(o) {
       owner.producers.set(pr.id, pr);
       if (source === 'mic') room.levels.addProducer({ producerId: pr.id }).catch(() => {});
       cast(room, { ev: 'produce', peer: owner.id, producer: { id: pr.id, kind: pr.kind, source, paused: pr.paused } }, owner);
+      recAdd(room, pr, owner);
       phoneSync(p);
       return { id: pr.id, paused: pr.paused };
     },
@@ -916,6 +938,36 @@ function createMeet(o) {
       return null;
     },
     leave(p) { leave(p, true); return null; },
+
+    // ---------- 录制（docs/protocol.md 10.9） ----------
+    // 只有主持人能开始、停止。开始后所有人收到 record {on: true, since, by}，停了收到 record {on: false, reason}
+    async record(p, m) {
+      const room = p.room; need(room && room.host === p.id, '只有主持人能开始或停止录制');
+      if (m.on === false) { stopRec(room, ''); return recInfo(room); }
+      need(rec && rec.available, recWhy());
+      need(!room.rec, '已经在录了');
+      room.rec = rec.start(room, p.name, (reason) => {
+        room.rec = null;
+        cast(room, { ev: 'record', on: false, reason: reason || '' });
+        phoneRec(room);
+      });
+      for (const x of room.peers.values()) for (const pr of x.producers.values()) recAdd(room, pr, x);
+      cast(room, { ev: 'record', ...recInfo(room) });
+      phoneRec(room);
+      return recInfo(room);
+    },
+    // 我的录像：只有发起会议的账号（录像记下的 owner）看得到、管得了
+    'my-recordings'(p, m) {
+      const u = o.checkToken(m.token); need(u && !u.disabled, '要先登录账号');
+      return { available: !!(rec && rec.available), why: rec && rec.available ? '' : recWhy(), maxKeepDays: rec ? rec.cfg.maxKeepDays : 0, list: rec ? rec.list(u.id) : [] };
+    },
+    'recording-set'(p, m) { const u = o.checkToken(m.token); need(u && !u.disabled && rec, '要先登录账号'); return rec.setKeep(u.id, m.id, m.keepDays); },
+    'recording-del'(p, m) { const u = o.checkToken(m.token); need(u && !u.disabled && rec, '要先登录账号'); rec.del(u.id, m.id); return null; },
+    'recording-retry'(p, m) { const u = o.checkToken(m.token); need(u && !u.disabled && rec, '要先登录账号'); return rec.retry(u.id, m.id); },
+    // 分享：显式生成一个链接（/r/<分享码>，days 天后失效，不填就到录像删掉为止）；on: false 收回
+    'recording-share'(p, m) { const u = o.checkToken(m.token); need(u && !u.disabled && rec, '要先登录账号'); return rec.share(u.id, m.id, m.on !== false, m.days); },
+    // 自己播放：一个 6 小时内有效的签名地址（相对站点根目录）
+    'recording-url'(p, m) { const u = o.checkToken(m.token); need(u && !u.disabled && rec, '要先登录账号'); return { path: rec.signedPath(u.id, m.id) }; },
   };
 
   // ---------- 连接 ----------
@@ -957,7 +1009,7 @@ function createMeet(o) {
   return {
     wss,
     /** 给站点声明、控制台用：这台服务器能不能开会议 */
-    info: () => ({ enabled: !!mediasoup, why, rooms: rooms.size, peers: [...rooms.values()].reduce((a, r) => a + r.peers.size, 0), maxPeers: cfg.maxPeers }),
+    info: () => ({ enabled: !!mediasoup, why, rooms: rooms.size, peers: [...rooms.values()].reduce((a, r) => a + r.peers.size, 0), maxPeers: cfg.maxPeers, record: !!(mediasoup && rec && rec.available) }),
     close: () => { clearInterval(beat); for (const r of [...rooms.values()]) closeRoom(r, '服务器要重启，会议已结束'); for (const x of pool.splice(0)) { try { x.worker.close(); } catch {} } },
   };
 }

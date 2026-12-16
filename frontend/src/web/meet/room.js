@@ -41,6 +41,9 @@ export const st = reactive({
   phoneQr: null, // 正在显示的二维码：{ url, until, warn }
   reconnecting: false,
   tip: '',
+  // 录制：rec 是会议里的状态 { on, since, by }；recLobby 进门前看到“正在录制”；canRecord 服务器能录（装了 FFmpeg）
+  rec: { on: false }, recLobby: false, canRecord: false, recBusy: false,
+  recs: null, // 我的录像：{ available, why, maxKeepDays, list }（登录了才有）
 });
 
 // ---------- 信令 ----------
@@ -88,7 +91,7 @@ export async function peek(room) {
   st.room = room;
   try {
     const r = await call('peek', { room });
-    Object.assign(st, { title: r.title, needPass: r.pass, count: r.n, max: r.max, start: r.start || 0, phase: 'lobby' });
+    Object.assign(st, { title: r.title, needPass: r.pass, count: r.n, max: r.max, start: r.start || 0, recLobby: !!r.rec, phase: 'lobby' });
   } catch (e) { st.phase = 'home'; st.err = e.message; }
 }
 export async function create(title, pass) {
@@ -257,6 +260,11 @@ function onEvent(m) {
     try { p && p.close(); } catch (e) {}
     try { t && t.stop(); } catch (e) {}
     if (m.source === 'cam') st.cam = null; else if (m.source === 'mic') st.mic = false;
+  } else if (m.ev === 'record') {
+    const was = st.rec.on;
+    st.rec = { on: !!m.on, since: m.since || 0, by: m.by || '' };
+    if (m.on && !was) st.tip = `${m.by || '主持人'}开始录制了：屏幕共享和所有人的声音会被录下来`;
+    else if (!m.on && was) st.tip = '录制已停止' + (m.reason ? `（${m.reason}）` : '') + '，发起会议的账号会后可以在“我的录像”里看';
   } else if (m.ev === 'admitted') { if (st.phase === 'waiting') enter(m.data).catch((e) => { st.phase = 'lobby'; st.err = e.message; }); }
   else if (m.ev === 'closed') {
     if (st.phase === 'waiting') { st.phase = 'ended'; st.ended = m.reason || '会议结束了'; quitting = true; }
@@ -272,7 +280,7 @@ async function enter(r) {
   sendT = transportOf(await call('transport', { dir: 'send' }), 'send');
   recvT = transportOf(await call('transport', { dir: 'recv' }), 'recv');
   if (!st.name) st.name = r.name || '';
-  Object.assign(st, { me: r.me, title: r.title, host: r.host, cohost: !!r.cohost, speaker: r.speaker || '', settings: r.settings || st.settings, phase: 'room', peers: [], waiting: [], reconnecting: false });
+  Object.assign(st, { me: r.me, title: r.title, host: r.host, cohost: !!r.cohost, speaker: r.speaker || '', settings: r.settings || st.settings, rec: r.rec || { on: false }, canRecord: !!r.canRecord, phase: 'room', peers: [], waiting: [], reconnecting: false });
   for (const p of r.peers) addPeer(p);
   log('join', { n: r.peers.length + 1 });
   syncPhoneCam();
@@ -704,6 +712,29 @@ export async function delMeeting(id) {
   await loadMine();
 }
 
+// ---------- 录制（只有主持人能开停）和我的录像 ----------
+export async function toggleRecord() {
+  if (st.recBusy) return;
+  st.recBusy = true;
+  try { st.rec = await call('record', { on: !st.rec.on }); } catch (e) { st.tip = e.message; } finally { st.recBusy = false; }
+}
+export async function loadRecordings() {
+  if (!st.logged) return;
+  try { st.recs = await call('my-recordings', { token: token() }); } catch (e) { st.recs = null; if (/登录/.test(e.message)) st.logged = false; }
+}
+// 这几个出错时把原因放在 st.err，返回 null
+const recAct = async (type, args) => { st.err = ''; try { const r = await call(type, { token: token(), ...args }); await loadRecordings(); return r || true; } catch (e) { st.err = e.message; return null; } };
+export const setRecordingKeep = (id, keepDays) => recAct('recording-set', { id, keepDays });
+export const delRecording = (id) => recAct('recording-del', { id });
+export const retryRecording = (id) => recAct('recording-retry', { id });
+export const shareRecording = (id, on, days) => recAct('recording-share', { id, on, days });
+/** 自己播放：一个几小时内有效的地址（绝对地址） */
+export async function recordingUrl(id) {
+  st.err = '';
+  try { const r = await call('recording-url', { token: token(), id }); return new URL('../' + r.path, location.href).href; } catch (e) { st.err = e.message; return ''; }
+}
+export const shareLink = (tok) => new URL('../r/' + tok, location.href).href;
+
 // ---------- 举手、聊天、主持人的操作 ----------
 export const toggleHand = () => act('hand', { on: !st.hand });
 export const lowerHand = (id) => act('hand', { peer: id, on: false });
@@ -725,7 +756,7 @@ function finish(reason) {
   dropRemote();
   for (const k of Object.keys(local)) { try { local[k].stop(); } catch (e) {} delete local[k]; }
   stopComposer();
-  Object.assign(st, { peers: [], waiting: [], chat: [], unread: 0, chatOpen: false, hand: false, mic: false, cam: null, screen: null, viaClient: false, shareCtl: false, shareDevices: [], compScreen: '', compCam: '', ownScreen: null, scene: [], layerOk: false, phone: null, phoneCam: null, phoneQr: null, cohost: false, speaker: '', lastSpeaker: '', tip: '', reconnecting: false });
+  Object.assign(st, { peers: [], waiting: [], chat: [], unread: 0, chatOpen: false, hand: false, mic: false, cam: null, screen: null, viaClient: false, shareCtl: false, shareDevices: [], compScreen: '', compCam: '', ownScreen: null, scene: [], layerOk: false, phone: null, phoneCam: null, phoneQr: null, rec: { on: false }, cohost: false, speaker: '', lastSpeaker: '', tip: '', reconnecting: false });
   st.phase = 'ended'; st.ended = reason;
   log('end', { reason });
   if (ws) { try { ws.close(); } catch (e) {} }

@@ -652,7 +652,7 @@ Linux 的系统转发：
 
 多人音视频会议。和前面各节不同，这一节**不在能力规范（spec.md）里**，是样板实现自带的一项功能，别的实现可以不做。
 
-**和远控的区别，先说清楚**：远控是两端直连、服务器解不开画面；会议走服务器转发（SFU），每个人只和服务器建连接，服务器把收到的音视频原样转给房间里的其他人。服务器不解码、不混流、不落盘，但**链路加密只到服务器为止**——服务器这一方技术上看得到会议内容。要求服务器也看不到的场合不要用会议，用远控（一人共享、多人观看）。
+**和远控的区别，先说清楚**：远控是两端直连、服务器解不开画面；会议走服务器转发（SFU），每个人只和服务器建连接，服务器把收到的音视频原样转给房间里的其他人。服务器不解码、不混流、不落盘（唯一的例外是主持人明确开启的录制，见 10.9），但**链路加密只到服务器为止**——服务器这一方技术上看得到会议内容。要求服务器也看不到的场合不要用会议，用远控（一人共享、多人观看）。
 
 ### 10.1 部署
 
@@ -685,8 +685,8 @@ Linux 的系统转发：
 | `create` | `token, title?, pass?` | 发起，回 `{room, title}` |
 | `my-meetings` | `token` | 回 `{personal, list}`，每项 `{id, title, pass, personal, waiting, muteOnJoin, start?, minutes?, live}` |
 | `meeting-save` / `meeting-del` | `token, id?, title, pass, start, minutes, waiting, muteOnJoin` / `token, id` | 预约、改、删；个人会议室只能改不能删 |
-| `peek` | `room` | 进门前看一眼，回 `{title, pass, n, max, start?}`；会议号里的空格、横线不碍事 |
-| `join` | `room, name?, pass?, token?, rejoin?` | 回 `{me, key, name, title, host, speaker, settings, quiet, caps, peers}`，或 `{waiting: true, title}`；`peers[]` 每项 `{id, name, host, acct, hand, producers[]}` |
+| `peek` | `room` | 进门前看一眼，回 `{title, pass, n, max, start?, rec?}`（`rec: true` 表示正在录制）；会议号里的空格、横线不碍事 |
+| `join` | `room, name?, pass?, token?, rejoin?` | 回 `{me, key, name, title, host, speaker, settings, quiet, caps, peers, rec, canRecord}`（录制见 10.9），或 `{waiting: true, title}`；`peers[]` 每项 `{id, name, host, acct, hand, producers[]}` |
 | `transport` | `dir: send\|recv` | 每个方向一条，回 ICE / DTLS 参数 |
 | `connect` | `id, dtlsParameters` | |
 | `produce` | `transport, kind, source, rtpParameters` | `source`：`mic`、`cam`、`screen`、`screen-audio`，每种一路 |
@@ -773,4 +773,40 @@ Linux 的系统转发：
 ### 10.8 还没做的
 
 - 按档位限制人数和时长。
-- 一场会跨多个转发进程（上百人）、录制、虚拟背景、白板、分组讨论、研讨会模式。
+- 录制的逐字稿、纪要（录制本身见 10.9）；一场会跨多个转发进程（上百人）、虚拟背景、白板、分组讨论、研讨会模式。
+
+### 10.9 录制（录制 + 会后合成 + 我的录像；云端实跑过，NAS 待实测）
+
+设计和取舍见 [recording.md](recording.md)。录制是“服务器不落盘音视频”的明确例外，只在下面这些条件都满足时发生：
+
+- 服务器装了 **FFmpeg**（可选依赖，和 mediasoup 一样：没装就没有录制，其余照常），`meet.record.enabled` 没关；
+- 会议的**主持人**亲手开始录制（联席主持人和别人都不行）；
+- 会议里所有人看得到“录制中”，后进来的人进门前（`peek` 的 `rec`）就知道；
+- 只录共享的屏幕、屏幕的声音和每个人的麦克风，**不录摄像头**；
+- 录像只有**发起会议的账号**看得到；给别人看要显式生成分享链接；到了保留天数自动删掉。
+
+信令（`/meet`）：
+
+| 请求 | 参数 | 说明 |
+|---|---|---|
+| `record` | `on: true\|false` | 只有主持人；回 `{on, since?, by?}`。服务器不能录时回原因 |
+| `my-recordings` | `token` | 回 `{available, why, maxKeepDays, list}`，每项 `{id, title, room, startedAt, endedAt, status, progress, duration, size, video, keepDays, expiresAt, speakers, error, note, share}`；`status`：`recording` / `queued` / `composing` / `ready` / `failed`；`share`：`{token, until}` 或 `null` |
+| `recording-set` | `token, id, keepDays` | 改保留天数（1 到 `maxKeepDays`），到期时间从录制结束算 |
+| `recording-share` | `token, id, on?, days?` | 生成（或换一个新的）分享码，`days` 天后失效，不填就到录像删掉为止；`on: false` 收回 |
+| `recording-url` | `token, id` | 自己播放：回 `{path}`，相对站点根目录、6 小时内有效的签名地址 |
+| `recording-del` / `recording-retry` | `token, id` | 删除（还在录的删不了）/ 合成失败的重新排队 |
+
+以上 `recording-*` 只对发起会议的账号自己的录像有效，别人的一律回“没有这个录像”。
+
+事件：`record {on, since, by}`（开始）/ `record {on: false, reason}`（停止；`reason` 如“会议结束了”“人都走了”“存储空间不够了”）发给房间里所有人；手机那条连接的 `state` 里带 `rec: true`。
+
+录制自动停：主持人停、会议结束、人都走光、存储剩余不到 `minFreeGB` 的一半、服务器要关。停了之后排进合成队列，一次合成一场、低优先级。
+
+HTTP：
+
+- `GET /rec/file/<录像号>?e=<过期时间>&s=<签名>`：自己播放，`video/mp4`，支持 `Range`；
+- `GET /r/<分享码>`：分享页（不带脚本，有 CSP、`noindex`）；`GET /r/<分享码>/file`：视频文件，支持 `Range`，`?dl=1` 下载；
+- 签名不对、过期、收回了、录像删了，一律 404。
+
+配置（`config.json` 的 `meet.record`）：`enabled`（默认 `true`）、`ffmpeg`（可执行文件，默认从 PATH 找）、`ffprobe`、`dir`（录像目录，默认 `<数据目录>/recordings`）、`keepDays`（默认 30）、`maxKeepDays`（365）、`maxActive`（同时最多几场在录，4）、`minFreeGB`（2）、`height` / `fps` / `preset` / `crf` / `threads`（合成参数，默认 1080 / 10 / `veryfast` / 30 / 2）、`keepVideoTracks`（合成后留不留屏幕分轨，默认不留；声音分轨一直留着）、`portMin` / `portMax`（FFmpeg 收流的本机 UDP 端口，默认 42000–43999，只在 127.0.0.1 上，不用对外开放）。
+
