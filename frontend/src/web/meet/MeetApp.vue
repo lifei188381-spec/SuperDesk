@@ -8,7 +8,9 @@ import {
   st, peek, create, join, leave, endAll, kick, toggleMic, toggleCam, toggleScreen, canShare, setVisible,
   toggleHand, lowerHand, sendChat, openChat, mutePeer, muteAll, setSetting, admit, deny, loadShareDevices, shareVia,
   setCohost, giveHost, setShareControl, requestControl, loadMine, saveMeeting, delMeeting,
+  showPhoneQr, hidePhoneQr, phoneOff,
 } from './room';
+import qrcode from 'qrcode-generator';
 
 const IC = {
   mic: '<rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/>',
@@ -25,6 +27,7 @@ const IC = {
   lock: '<rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/>',
   leave: '<path d="M3 13.5c5-5 13-5 18 0l-2.2 2.6-3.6-1.5v-2.4a9 9 0 0 0-6.4 0v2.4l-3.6 1.5z" fill="currentColor"/>',
   close: '<path d="M6 6l12 12M18 6L6 18"/>',
+  phone: '<rect x="7" y="2.5" width="10" height="19" rx="2.5"/><path d="M11 18.5h2"/>',
   left: '<path d="M15 6l-6 6 6 6"/>',
   right: '<path d="M9 6l6 6-6 6"/>',
   send: '<path d="M4 12l16-8-6 16-2.5-6.5z"/>',
@@ -87,8 +90,13 @@ const sharer = computed(() => st.peers.find((p) => p.screen) || null);
 const screenStream = computed(() => (sharer.value ? sharer.value.screen : st.screen));
 const screenName = computed(() => (sharer.value ? sharer.value.name : st.screen ? '你' : ''));
 
-const meTile = computed(() => ({ id: st.me, name: st.name || '我', me: true, host: iAmHost.value, cohost: st.cohost, hand: st.hand, cam: st.cam, hasCam: !!st.cam, muted: !st.mic, spoke: 0 }));
-const tileOf = (p) => ({ id: p.id, name: p.name, me: false, host: p.host, cohost: p.cohost, hand: p.hand, cam: p.cam, hasCam: p.hasCam, muted: !p.mic || p.micPaused, spoke: p.spoke });
+// 麦克风、摄像头可能是手机在推（扫码连上的手机，见 room.js）：按钮和自己的格子照实际在用的那个显示
+const ph = computed(() => (st.phone && !st.phone.lost ? st.phone : null));
+const micOn = computed(() => (ph.value && ph.value.mic ? !ph.value.mic.paused : st.mic));
+const camOn = computed(() => !!(st.cam || (ph.value && ph.value.cam)));
+const myCam = computed(() => st.cam || (ph.value && ph.value.cam && !ph.value.cam.paused ? st.phoneCam : null));
+const meTile = computed(() => ({ id: st.me, name: st.name || '我', me: true, mirror: st.cam ? true : !!(ph.value && ph.value.facing === 'user'), host: iAmHost.value, cohost: st.cohost, hand: st.hand, cam: myCam.value, hasCam: !!myCam.value, muted: !micOn.value, spoke: 0 }));
+const tileOf = (p) => ({ id: p.id, name: p.name, me: false, mirror: false, host: p.host, cohost: p.cohost, hand: p.hand, cam: p.camPaused ? null : p.cam, hasCam: p.hasCam, muted: !p.mic || p.micPaused, spoke: p.spoke });
 const all = computed(() => [meTile.value, ...st.peers.map(tileOf)]);
 const hands = computed(() => all.value.filter((t) => t.hand).length);
 
@@ -159,11 +167,38 @@ function unlock() {
 // 共享屏幕：自己账号下有在线的客户端时，先让人选用浏览器还是用客户端
 const shareMenu = ref(false);
 async function onShare() {
+  phoneMenu.value = false;
   if (st.screen || st.viaClient || shareMenu.value) { shareMenu.value = false; if (st.screen || st.viaClient) toggleScreen(); return; }
   const list = await loadShareDevices();
   if (!list.length) return toggleScreen();
   shareMenu.value = true;
 }
+// 手机当摄像头 / 麦克风：没连时显示二维码，连着时弹出菜单（看状态、断开、再扫一部）
+const phoneMenu = ref(false);
+const now = ref(Date.now());
+let nowTimer = null;
+watch(() => st.phoneQr, (q) => { clearInterval(nowTimer); if (q) { now.value = Date.now(); nowTimer = setInterval(() => { now.value = Date.now(); }, 1000); } });
+const qrLeft = computed(() => (st.phoneQr ? Math.max(0, Math.round((st.phoneQr.until - now.value) / 1000)) : 0));
+const qrSvg = computed(() => {
+  if (!st.phoneQr) return '';
+  const q = qrcode(0, 'M');
+  q.addData(st.phoneQr.url);
+  q.make();
+  return q.createSvgTag({ cellSize: 4, margin: 3, scalable: true });
+});
+function onPhone() {
+  shareMenu.value = false;
+  if (st.phone && !phoneMenu.value) { phoneMenu.value = true; return; }
+  phoneMenu.value = false;
+  if (!st.phone) showPhoneQr();
+}
+const phoneLine = computed(() => {
+  const p = st.phone;
+  if (!p) return '';
+  if (p.lost) return '手机断开了，正在等它连回来';
+  const used = [p.cam && '摄像头', p.mic && '麦克风'].filter(Boolean).join('、');
+  return (p.label || '手机') + (p.bg ? '：切到了后台，画面暂停了' : used ? '：正在用它的' + used : '：已连上，还没有开始推');
+});
 function pickShare(d) { shareMenu.value = false; if (d) shareVia(d); else toggleScreen(); }
 function onEnd() { if (confirm('结束会议？所有人都会被请出去。')) endAll(); }
 function onGive(t) { if (confirm(`把主持人转让给 ${t.name}？你会变回普通成员。`)) { giveHost(t.id); openRow.value = ''; } }
@@ -286,7 +321,7 @@ onBeforeUnmount(() => {
   </main>
 
   <!-- 会议中 -->
-  <div v-else class="meet" @click="unlock(); shareMenu = false">
+  <div v-else class="meet" @click="unlock(); shareMenu = false; phoneMenu = false">
     <header class="top">
       <svg v-if="st.settings.lock" class="ic" viewBox="0 0 24 24" aria-label="会议已锁定" v-html="IC.lock"></svg>
       <strong class="ttl">{{ st.title }}</strong>
@@ -307,6 +342,20 @@ onBeforeUnmount(() => {
       <button class="btn sm" @click="togglePanel('people')">查看</button>
     </p>
 
+    <!-- 手机扫码：二维码里是一次性的手机码，5 分钟内有效 -->
+    <div v-if="st.phoneQr" class="qr-wrap" @click.self="hidePhoneQr">
+      <div class="qr-box" role="dialog" aria-label="用手机当摄像头、麦克风">
+        <button class="x qr-x" aria-label="关闭" @click="hidePhoneQr"><svg class="ic" viewBox="0 0 24 24" v-html="IC.close"></svg></button>
+        <h3>用手机当摄像头、麦克风</h3>
+        <p class="muted">用手机的相机或浏览器扫这个码，在手机上点“开始”。别人看到、听到的仍然是你（{{ st.name || '我' }}），手机不另占一个参会名额。</p>
+        <div v-if="qrLeft" class="qr" v-html="qrSvg"></div>
+        <div v-else class="qr qr-old"><button class="btn" @click="showPhoneQr">二维码过期了，点这里换一个</button></div>
+        <p v-if="st.phoneQr.warn" class="qr-warn">{{ st.phoneQr.warn }}</p>
+        <p class="muted small">{{ qrLeft ? `${Math.floor(qrLeft / 60)}:${String(qrLeft % 60).padStart(2, '0')} 内有效，只能扫一次` : '' }}<br>扫不了可以在手机浏览器里打开：<span class="sel-text qr-url">{{ st.phoneQr.url }}</span></p>
+        <p class="muted small">电脑开着外放时用手机的麦克风会有回声，可以只用手机的摄像头，或者戴耳机。</p>
+      </div>
+    </div>
+
     <p v-if="st.viaClient" class="tip info" role="status">你的客户端正在把屏幕共享到会议里（你自己这边不显示）<span class="grow"></span><label class="chk"><input type="checkbox" :checked="st.shareCtl" @change="setShareControl($event.target.checked)"> 允许别人请求控制这台电脑</label><button class="btn sm" @click="toggleScreen">停止共享</button></p>
 
     <div class="body">
@@ -318,7 +367,7 @@ onBeforeUnmount(() => {
           <button v-if="sharer && sharer.ctl" class="btn sm unpin" title="对方在电脑上点了接受后，你就能操作那台电脑" @click="requestControl(sharer)">请求控制</button>
         </div>
         <div v-else-if="mainTile" class="main tile" :class="{ speaking: st.speaker === mainTile.id && !mainTile.muted }">
-          <video v-if="mainTile.cam" v-stream="mainTile.cam" class="fit" :class="{ mirror: mainTile.me }" autoplay playsinline muted></video>
+          <video v-if="mainTile.cam" v-stream="mainTile.cam" class="fit" :class="{ mirror: mainTile.mirror }" autoplay playsinline muted></video>
           <div v-else class="avatar" aria-hidden="true">{{ initial(mainTile.name) }}</div>
           <span class="tag">
             <svg v-if="mainTile.muted" class="ic off" viewBox="0 0 24 24" v-html="IC.micOff"></svg>
@@ -329,7 +378,7 @@ onBeforeUnmount(() => {
 
         <div v-if="staged" class="strip">
           <button v-for="t in strip" :key="t.id" class="tile" :class="{ speaking: st.speaker === t.id && !t.muted }" :disabled="t.me || !!screenStream" :title="t.me || screenStream ? '' : '放大看这个人'" @click="onTile(t)">
-            <video v-if="t.cam" v-stream="t.cam" :class="{ mirror: t.me }" autoplay playsinline muted></video>
+            <video v-if="t.cam" v-stream="t.cam" :class="{ mirror: t.mirror }" autoplay playsinline muted></video>
             <span v-else class="avatar" aria-hidden="true">{{ initial(t.name) }}</span>
             <span class="tag">
               <svg v-if="t.hand" class="ic hand" viewBox="0 0 24 24" v-html="IC.hand"></svg>
@@ -343,7 +392,7 @@ onBeforeUnmount(() => {
         <!-- 画廊 -->
         <div v-else class="grid" :style="gridStyle">
           <button v-for="t in gallery" :key="t.id" class="tile" :class="{ speaking: st.speaker === t.id && !t.muted }" :disabled="t.me" :title="t.me ? '' : '放大看这个人'" @click="onTile(t)">
-            <video v-if="t.cam" v-stream="t.cam" :class="{ mirror: t.me }" autoplay playsinline muted></video>
+            <video v-if="t.cam" v-stream="t.cam" :class="{ mirror: t.mirror }" autoplay playsinline muted></video>
             <span v-else class="avatar" aria-hidden="true">{{ initial(t.name) }}</span>
             <span class="tag">
               <svg v-if="t.hand" class="ic hand" viewBox="0 0 24 24" v-html="IC.hand"></svg>
@@ -419,12 +468,24 @@ onBeforeUnmount(() => {
     </div>
 
     <footer class="bar">
-      <button class="ctl" :class="{ off: !st.mic }" :disabled="st.micBusy" @click="toggleMic">
-        <svg class="ic" viewBox="0 0 24 24" v-html="st.mic ? IC.mic : IC.micOff"></svg><span>{{ st.mic ? '静音' : narrow ? '开麦' : '开麦克风' }}</span>
+      <button class="ctl" :class="{ off: !micOn }" :disabled="st.micBusy" :title="ph && ph.mic ? '用的是手机的麦克风' : ''" @click="toggleMic">
+        <svg class="ic" viewBox="0 0 24 24" v-html="micOn ? IC.mic : IC.micOff"></svg><span>{{ micOn ? '静音' : narrow ? '开麦' : '开麦克风' }}</span>
       </button>
-      <button class="ctl" :class="{ off: !st.cam }" :disabled="st.camBusy" @click="toggleCam">
-        <svg class="ic" viewBox="0 0 24 24" v-html="st.cam ? IC.cam : IC.camOff"></svg><span>{{ narrow ? (st.cam ? '关视频' : '开视频') : st.cam ? '关摄像头' : '开摄像头' }}</span>
+      <button class="ctl" :class="{ off: !camOn }" :disabled="st.camBusy" :title="ph && ph.cam ? '用的是手机的摄像头，关掉后在手机上能再打开' : ''" @click="toggleCam">
+        <svg class="ic" viewBox="0 0 24 24" v-html="camOn ? IC.cam : IC.camOff"></svg><span>{{ narrow ? (camOn ? '关视频' : '开视频') : camOn ? '关摄像头' : '开摄像头' }}</span>
       </button>
+      <div class="ctl-wrap">
+        <button class="ctl" :class="{ on: !!ph, warn: st.phone && (st.phone.lost || st.phone.bg) }" :aria-expanded="phoneMenu" title="用手机当摄像头、麦克风" @click.stop="onPhone">
+          <svg class="ic" viewBox="0 0 24 24" v-html="IC.phone"></svg><span>{{ st.phone ? '手机' : narrow ? '用手机' : '用手机当摄像头' }}</span>
+        </button>
+        <div v-if="phoneMenu && st.phone" class="menu" role="menu" @click.stop>
+          <p class="menu-line">{{ phoneLine }}</p>
+          <button v-if="ph && ph.cam" role="menuitem" @click="phoneOff('cam'); phoneMenu = false"><b>关掉手机的摄像头</b><span>在手机上能再打开</span></button>
+          <button v-if="ph && ph.mic" role="menuitem" @click="phoneOff('mic'); phoneMenu = false"><b>不用手机的麦克风</b><span>回到电脑上自己开麦克风</span></button>
+          <button role="menuitem" @click="phoneOff(); phoneMenu = false"><b>断开手机</b><span>手机上的页面跟着结束</span></button>
+          <button role="menuitem" @click="phoneMenu = false; showPhoneQr()"><b>换一部手机</b><span>显示新的二维码，新扫的顶替现在这部</span></button>
+        </div>
+      </div>
       <div v-if="canShare() || st.logged" class="ctl-wrap">
         <button class="ctl" :class="{ on: !!st.screen || st.viaClient }" :disabled="st.screenBusy" :aria-expanded="shareMenu" @click.stop="onShare">
           <svg class="ic" viewBox="0 0 24 24" v-html="IC.screen"></svg><span>{{ narrow ? (st.screen || st.viaClient ? '停共享' : '共享') : st.screen || st.viaClient ? '停止共享' : '共享屏幕' }}</span>
@@ -572,6 +633,19 @@ video.mirror{transform:scaleX(-1)}
 .ctl.bad{background:#A32931;border-color:#A32931;color:#fff}
 .ctl.bad:hover{background:#B8333B}
 .ctl-wrap{position:relative;display:flex}
+.ctl.warn{color:#f5c46a}
+.menu-line{margin:4px 10px 6px;font-size:12.5px;color:#9cc4ff;line-height:1.5}
+.qr-wrap{position:fixed;inset:0;z-index:20;background:rgba(0,0,0,.55);display:flex;align-items:center;justify-content:center;padding:16px}
+.qr-box{position:relative;width:100%;max-width:380px;max-height:100%;overflow:auto;background:#1d222a;border:1px solid #2a313b;border-radius:14px;padding:22px 22px 16px;color:#e8ebef;display:flex;flex-direction:column;gap:10px}
+.qr-box h3{margin:0;font-size:17px}
+.qr-box .muted{margin:0;color:#8d96a3;font-size:13px;line-height:1.6}
+.qr-box .small{font-size:12px}
+.qr-x{position:absolute;top:10px;right:10px}
+.qr{align-self:center;width:240px;height:240px;background:#fff;border-radius:10px;padding:4px;display:flex;align-items:center;justify-content:center}
+.qr svg{width:100%;height:100%;display:block}
+.qr-old{background:#2a313b}
+.qr-warn{margin:0;padding:8px 10px;border-radius:8px;background:#3a2d10;color:#f5c46a;font-size:12.5px;line-height:1.5}
+.qr-url{word-break:break-all;color:#b8c0cc}
 .menu{position:absolute;bottom:calc(100% + 8px);left:50%;transform:translateX(-50%);width:300px;max-width:calc(100vw - 16px);padding:6px;border-radius:12px;background:#1d222a;border:1px solid #2a313b;box-shadow:0 8px 24px rgba(0,0,0,.5);z-index:3;display:flex;flex-direction:column;gap:2px}
 .menu button{display:flex;flex-direction:column;align-items:flex-start;gap:2px;padding:9px 10px;border:0;border-radius:8px;background:transparent;color:#e8ebef;font:inherit;text-align:left;cursor:pointer}
 .menu button:hover{background:#2a313b}
