@@ -12,6 +12,7 @@
   "dependencies": {
     "mediasoup-client": "^3.27.1",
     "naive-ui": "^2.45.3",
+    "qrcode-generator": "^2.0.4",
     "vue": "^3.5.46"
   },
   "devDependencies": {

@@ -34,6 +34,11 @@ export const st = reactive({
   compScreen: '', // 用客户端共享时，客户端推的屏幕那一路的编号（摆图层时自己预览用）
   compCam: '', // 客户端那边摄像头小窗的状态：ok / unsupported / denied / none / busy
   ownScreen: null, // 用客户端共享时，自己预览的那台电脑的屏幕（MediaStream；只在摆图层时订阅）
+  // 连着的手机（扫码替自己推摄像头 / 麦克风）：{ cam: {id, paused} | null, mic: 同上, bg: 切到了后台, facing, label }；
+  // 手机断线、等它在 90 秒内连回来时是 { lost: true }
+  phone: null,
+  phoneCam: null, // 手机摄像头的画面（自己这边看的那一份，MediaStream）
+  phoneQr: null, // 正在显示的二维码：{ url, until, warn }
   reconnecting: false,
   tip: '',
 });
@@ -117,7 +122,7 @@ function transportOf(info, dir) {
 }
 const peerOf = (id) => st.peers.find((x) => x.id === id);
 function addPeer(p) {
-  const x = reactive({ id: p.id, name: p.name, host: !!p.host, cohost: !!p.cohost, ctl: p.ctl || '', acct: !!p.acct, hand: !!p.hand, cam: null, hasCam: false, screen: null, mic: false, micPaused: false, spoke: 0 });
+  const x = reactive({ id: p.id, name: p.name, host: !!p.host, cohost: !!p.cohost, ctl: p.ctl || '', acct: !!p.acct, hand: !!p.hand, cam: null, hasCam: false, camPaused: false, screen: null, mic: false, micPaused: false, spoke: 0 });
   x.prods = markRaw({}); // 对方在发的：source -> producer id
   st.peers.push(x);
   for (const pr of p.producers || []) onProduce(x, pr);
@@ -128,13 +133,14 @@ function addPeer(p) {
 function onProduce(peer, pr) {
   peer.prods[pr.source] = pr.id;
   if (pr.source === 'mic') { peer.mic = true; peer.micPaused = !!pr.paused; }
-  if (pr.source === 'cam') { peer.hasCam = true; syncCams(); } else subscribe(peer, pr.source);
+  // 摄像头暂停着（手机切到了后台）：格子里显示头像，不是卡住的一帧
+  if (pr.source === 'cam') { peer.hasCam = true; peer.camPaused = !!pr.paused; syncCams(); } else subscribe(peer, pr.source);
 }
 function offProduce(peer, id) {
   for (const k of Object.keys(peer.prods)) {
     if (peer.prods[k] !== id) continue;
     delete peer.prods[k];
-    if (k === 'cam') { peer.hasCam = false; peer.cam = null; }
+    if (k === 'cam') { peer.hasCam = false; peer.cam = null; peer.camPaused = false; }
     else if (k === 'screen') peer.screen = null;
     else if (k === 'mic') { peer.mic = false; peer.micPaused = false; }
   }
@@ -170,6 +176,7 @@ function dropConsumer(id, tell) {
   try { x.c.close(); } catch (e) {}
   if (x.el) x.el.remove();
   if (tell) call('unconsume', { id }).catch(() => {});
+  if (x.source === 'phonecam') { if (phoneCamId === id) { st.phoneCam = null; phoneCamId = ''; syncComposer(); } return; }
   const p = peerOf(x.peer);
   if (!p) return;
   if (x.source === 'cam') p.cam = null;
@@ -207,7 +214,7 @@ function onEvent(m) {
   } else if (m.ev === 'produce') { const p = peerOf(m.peer); if (p) onProduce(p, m.producer); }
   else if (m.ev === 'unproduce') { const p = peerOf(m.peer); if (p) offProduce(p, m.id); }
   else if (m.ev === 'consumer-closed') { if (ownCons && ownCons.id === m.id) { try { ownCons.close(); } catch (e) {} ownCons = null; st.ownScreen = null; } else dropConsumer(m.id); }
-  else if (m.ev === 'pause') { const p = peerOf(m.peer); if (p && p.prods.mic === m.id) p.micPaused = !!m.paused; }
+  else if (m.ev === 'pause') { const p = peerOf(m.peer); if (p && p.prods.mic === m.id) p.micPaused = !!m.paused; else if (p && p.prods.cam === m.id) p.camPaused = !!m.paused; }
   else if (m.ev === 'speaker') {
     st.speaker = m.peer || '';
     const p = peerOf(m.peer);
@@ -242,6 +249,14 @@ function onEvent(m) {
     if (m.on) st.tip = '';
     else if (m.refused) st.tip = m.reason || '那台电脑上没有允许共享';
     else if (m.reason && m.reason !== '已停止共享') st.tip = '客户端的共享停了：' + m.reason;
+  } else if (m.ev === 'phone') onPhone(m);
+  else if (m.ev === 'phone-took') {
+    // 手机接上了摄像头 / 麦克风：电脑上自己开着的那一路服务器已经关了，这边把本地的轨道也收掉
+    const p = producers[m.source], t = local[m.source];
+    delete producers[m.source]; delete local[m.source];
+    try { p && p.close(); } catch (e) {}
+    try { t && t.stop(); } catch (e) {}
+    if (m.source === 'cam') st.cam = null; else if (m.source === 'mic') st.mic = false;
   } else if (m.ev === 'admitted') { if (st.phase === 'waiting') enter(m.data).catch((e) => { st.phase = 'lobby'; st.err = e.message; }); }
   else if (m.ev === 'closed') {
     if (st.phase === 'waiting') { st.phase = 'ended'; st.ended = m.reason || '会议结束了'; quitting = true; }
@@ -260,6 +275,7 @@ async function enter(r) {
   Object.assign(st, { me: r.me, title: r.title, host: r.host, cohost: !!r.cohost, speaker: r.speaker || '', settings: r.settings || st.settings, phase: 'room', peers: [], waiting: [], reconnecting: false });
   for (const p of r.peers) addPeer(p);
   log('join', { n: r.peers.length + 1 });
+  syncPhoneCam();
   // 人多、或者主持人设了入会静音：不自动开麦
   if (want && want.mic && !r.quiet) toggleMic();
   else if (want && want.mic) st.tip = '人比较多，进来时没有开麦克风，要说话时再打开';
@@ -303,6 +319,9 @@ async function reconnect() {
   const micOn = st.mic;
   dropRemote();
   st.peers = []; st.speaker = ''; st.waiting = []; st.viaClient = false;
+  // 手机那头服务器先挂着，这边回来后它会重新推（届时收到 phone）
+  if (st.phone) st.phone = { lost: true };
+  st.phoneQr = null;
   log('reconnect', {}, 'warn');
   for (const wait of [500, 1000, 2000, 3000, 5000, 5000, 5000, 8000, 8000]) {
     await new Promise((r) => setTimeout(r, wait));
@@ -365,6 +384,8 @@ export async function toggleMic() {
   if (st.micBusy || st.reconnecting) return;
   st.micBusy = true;
   try {
+    // 用的是手机的麦克风：静音 / 解除静音的是手机那一路
+    if (st.phone && st.phone.mic) { const x = st.phone.mic; await call('pause', x.paused ? { id: x.id, on: false } : { id: x.id }); return; }
     const p = producers.mic;
     if (!p) {
       const s = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
@@ -382,6 +403,8 @@ export async function toggleCam() {
   if (st.camBusy || st.reconnecting) return;
   st.camBusy = true;
   try {
+    // 用的是手机的摄像头：关掉的是手机那一路（手机上能再打开）
+    if (st.phone && st.phone.cam) { await call('phone-off', { source: 'cam' }); return; }
     if (producers.cam) { await unpublish('cam'); st.cam = null; syncComposer(); return; }
     const s = await navigator.mediaDevices.getUserMedia({ video: { width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } } });
     const track = s.getVideoTracks()[0];
@@ -460,7 +483,10 @@ function syncComposer() {
   if (st.viaClient) { if (!compTimer) compTimer = setTimeout(sendCompLayers, Math.max(0, 50 - (Date.now() - compAt))); return; }
   const c = composer;
   if (!c) return;
-  const want = st.scene.some((l) => l.kind === 'cam') && local.cam && local.cam.readyState === 'live' ? local.cam : null;
+  // 摄像头小窗用自己正在发的摄像头：电脑上的，或者扫码连着的手机推的那一路（电脑这边订着它的画面）
+  const phoneTrack = st.phoneCam && st.phoneCam.getVideoTracks()[0];
+  const camSrc = local.cam && local.cam.readyState === 'live' ? local.cam : phoneTrack && phoneTrack.readyState === 'live' ? phoneTrack : null;
+  const want = st.scene.some((l) => l.kind === 'cam') ? camSrc : null;
   if (want !== c.camSrc) {
     try { c.camClone && c.camClone.stop(); } catch (e) {}
     c.camSrc = want; c.camClone = null;
@@ -602,6 +628,67 @@ export function requestControl(p) {
   else st.tip = '浏览器拦住了新窗口，允许弹出窗口后再试';
 }
 
+// ---------- 手机当摄像头 / 麦克风 ----------
+// 电脑上显示一个二维码，手机扫了打开 phone.html，用手机的摄像头、麦克风以自己的名义推进会议（服务器 phone-* 那几条）。
+// 二维码里的手机码一次性、5 分钟内有效；地址在 # 后面，不经服务器日志
+let phoneCamId = '', phoneLostTimer = null;
+const isIp = (h) => /^\d+\.\d+\.\d+\.\d+$/.test(h) || h.indexOf(':') >= 0;
+export async function showPhoneQr() {
+  try {
+    const r = await call('phone-token');
+    const u = new URL('phone.html', location.href);
+    u.search = ''; u.hash = r.token;
+    let warn = '';
+    // 手机浏览器只在 https 下让网页用摄像头；本机地址手机连不到
+    if (/^(localhost|127\.|\[?::1)/.test(u.hostname) || /\.localhost$/.test(u.hostname)) warn = '这个页面是用本机地址打开的，手机连不到。用电脑的局域网地址或域名打开会议，再扫码';
+    else if (u.protocol === 'http:' && !isIp(u.hostname)) u.protocol = 'https:';
+    else if (u.protocol === 'http:') warn = '这是 http 的 IP 地址：手机浏览器只在 https 下给网页用摄像头和麦克风，扫了多半用不了';
+    st.phoneQr = { url: u.href, until: Date.now() + r.ttl * 1000, warn };
+    log('phone-qr', { warn: !!warn });
+  } catch (e) { st.tip = e.message; }
+}
+export const hidePhoneQr = () => { st.phoneQr = null; };
+export const phoneOff = (source) => act('phone-off', source ? { source } : {});
+function onPhone(m) {
+  clearTimeout(phoneLostTimer);
+  if (m.on) {
+    const first = !st.phone || st.phone.lost;
+    st.phone = { cam: m.cam, mic: m.mic, bg: !!m.bg, facing: m.facing || '', label: m.label || '' };
+    if (first) { st.phoneQr = null; log('phone-on', {}); }
+    if (/手机/.test(st.tip)) st.tip = '';
+    syncPhoneCam();
+    return;
+  }
+  st.phone = m.back ? { lost: true } : null;
+  syncPhoneCam();
+  if (m.back) {
+    st.tip = '手机断开了（锁屏、切到别的应用或者网络变了），回到那个页面会自动接上';
+    phoneLostTimer = setTimeout(() => { if (st.phone && st.phone.lost) { st.phone = null; st.tip = '手机没有连回来，要用的话重新扫码'; } }, 95000);
+  } else if (/在手机上结束/.test(m.reason || '')) st.tip = '手机那边结束了';
+  else if (m.reason && !/电脑上断开了手机|离开了会议/.test(m.reason)) st.tip = '手机：' + m.reason;
+  log('phone-off', { back: !!m.back });
+}
+// 自己这边看手机的画面：订阅自己名下手机推的那一路摄像头（服务器只放行这一种“订自己”）
+async function syncPhoneCam() {
+  const want = st.phone && st.phone.cam ? st.phone.cam.id : '';
+  const cur = phoneCamId && consumers.get(phoneCamId);
+  if (cur && cur.c.producerId === want) return;
+  if (cur) dropConsumer(phoneCamId, true);
+  if (!want || !recvT || pending.has('phonecam')) return;
+  pending.add('phonecam');
+  try {
+    const r = await call('consume', { producer: want, caps: device.rtpCapabilities });
+    const c = await recvT.consume({ id: r.id, producerId: r.producer, kind: r.kind, rtpParameters: r.rtpParameters });
+    consumers.set(c.id, { c, peer: st.me, source: 'phonecam', el: null });
+    phoneCamId = c.id;
+    st.phoneCam = markRaw(new MediaStream([c.track]));
+    syncComposer();
+    await call('resume', { id: c.id });
+    setLayer(c.id, consumers.get(c.id), 1);
+  } catch (e) { log('phonecam-fail', { msg: e.message }, 'warn'); }
+  finally { pending.delete('phonecam'); if (st.phone && st.phone.cam && st.phone.cam.id !== (consumers.get(phoneCamId) || { c: {} }).c.producerId) syncPhoneCam(); }
+}
+
 // ---------- 我的会议：个人会议号、预约 ----------
 const token = () => lsGet('sd_token');
 export async function loadMine() {
@@ -638,7 +725,7 @@ function finish(reason) {
   dropRemote();
   for (const k of Object.keys(local)) { try { local[k].stop(); } catch (e) {} delete local[k]; }
   stopComposer();
-  Object.assign(st, { peers: [], waiting: [], chat: [], unread: 0, chatOpen: false, hand: false, mic: false, cam: null, screen: null, viaClient: false, shareCtl: false, shareDevices: [], compScreen: '', compCam: '', ownScreen: null, scene: [], layerOk: false, cohost: false, speaker: '', lastSpeaker: '', tip: '', reconnecting: false });
+  Object.assign(st, { peers: [], waiting: [], chat: [], unread: 0, chatOpen: false, hand: false, mic: false, cam: null, screen: null, viaClient: false, shareCtl: false, shareDevices: [], compScreen: '', compCam: '', ownScreen: null, scene: [], layerOk: false, phone: null, phoneCam: null, phoneQr: null, cohost: false, speaker: '', lastSpeaker: '', tip: '', reconnecting: false });
   st.phase = 'ended'; st.ended = reason;
   log('end', { reason });
   if (ws) { try { ws.close(); } catch (e) {} }

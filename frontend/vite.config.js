@@ -5,7 +5,7 @@ import { resolve } from 'node:path';
 
 // 两套产物：
 //   --mode native → native/ui/v/（原生端主窗口 index.html + 文件传输窗口 files.html，被 Tauri 打进程序里）
-//   --mode web    → web/console/（网页控制台，由服务器静态托管，地址 /console/；另有参会页 meet.html，会议链接 /m/<房间号> 跳到它）
+//   --mode web    → web/console/（网页控制台，由服务器静态托管，地址 /console/；另有参会页 meet.html，会议链接 /m/<房间号> 跳到它；手机扫码当摄像头的 phone.html）
 // 全部本地打包、相对路径引用，不依赖任何 CDN（被控端和内网环境可能上不了外网）。
 // 网页控制台里的管理页、诊断页是异步组件（WebApp.vue 里的 import()），各自单独成包，管理员点进去才下载。
 const here = fileURLToPath(new URL('.', import.meta.url));
@@ -42,7 +42,7 @@ export default defineConfig(({ mode }) => {
       reportCompressedSize: false,
       rollupOptions: {
         input: web
-          ? { index: resolve(root, 'index.html'), meet: resolve(root, 'meet.html') }
+          ? { index: resolve(root, 'index.html'), meet: resolve(root, 'meet.html'), phone: resolve(root, 'phone.html') }
           : { index: resolve(root, 'index.html'), files: resolve(root, 'files.html') },
       },
     },

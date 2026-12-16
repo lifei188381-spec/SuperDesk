@@ -426,6 +426,146 @@ test('会议：原生客户端凭共享码把屏幕推进来（SDP 入口）', {
   }
 });
 
+test('会议：手机扫码当自己的摄像头 / 麦克风（伴随连接、断线续上）', { skip: hasMediasoup ? false : '没装 mediasoup' }, async () => {
+  const s = await startServer();
+  const socks = [];
+  const open = async () => { const p = await peer(s.ws); socks.push(p); return p; };
+  const VP8b = { ...VP8, encodings: [{ ssrc: 44444444 }] }, OPUSb = { ...OPUS, encodings: [{ ssrc: 55555555 }] };
+  try {
+    const a = await open();
+    const { room } = await a.call('create', { token: s.token });
+    const ja = await a.call('join', { room, token: s.token });
+    const b = await open();
+    const jb = await b.call('join', { room, name: '小乙' });
+    await a.ev('joined');
+
+    // 手机码：在会议里的人才能要；乱填的进不来；一次性
+    const ph = await open();
+    await assert.rejects(ph.call('phone-token'), /还没进会议/);
+    await assert.rejects(ph.call('phone', { token: 'nope' }), /二维码不对/);
+    await assert.rejects(ph.call('phone-transport'), /先扫码/);
+    const { token, ttl } = await b.call('phone-token');
+    assert.strictEqual(ttl, 300);
+    // 小乙自己在电脑上开着摄像头：手机的摄像头接上后顶替它
+    const tb = await b.call('transport', { dir: 'send' });
+    const own = await b.call('produce', { transport: tb.id, kind: 'video', source: 'cam', rtpParameters: VP8 });
+    await a.ev('produce');
+    const r = await ph.call('phone', { token, label: 'iPhone' });
+    assert.deepStrictEqual([r.title, r.name, typeof r.key, !!r.caps.codecs.length], ['admin 的会议', '小乙', 'string', true]);
+    assert.deepStrictEqual(await b.ev('phone'), { ev: 'phone', on: true, cam: null, mic: null, bg: false, facing: '', label: 'iPhone' });
+    assert.strictEqual((await ph.ev('state')).cam, null);
+    await assert.rejects((await open()).call('phone', { token }), /二维码不对/);
+    // 手机那条连接不是参会者：订阅、聊天、进房间、发屏幕都不行
+    await assert.rejects(ph.call('chat', { text: '在吗' }), /还没进会议/);
+    await assert.rejects(ph.call('transport', { dir: 'recv' }), /还没进会议/);
+    await assert.rejects(ph.call('join', { room, name: '混进来' }), /这条连接|已经在/);
+    const tp = await ph.call('phone-transport');
+    await assert.rejects(ph.call('phone-transport'), /已经有了/);
+    await assert.rejects(ph.call('phone-produce', { transport: tp.id, kind: 'video', source: 'screen', rtpParameters: VP8b }), /只能发摄像头和麦克风/);
+
+    // 推摄像头：别人看到的是“小乙”的摄像头（原来电脑上那路关掉），小乙的页面收到“手机接管了摄像头”
+    const pc = await ph.call('phone-produce', { transport: tp.id, kind: 'video', source: 'cam', rtpParameters: VP8b });
+    assert.deepStrictEqual(await a.ev('unproduce'), { ev: 'unproduce', peer: jb.me, id: own.id });
+    assert.deepStrictEqual(await a.ev('produce'), { ev: 'produce', peer: jb.me, producer: { id: pc.id, kind: 'video', source: 'cam', paused: false } });
+    assert.deepStrictEqual(await b.ev('phone-took'), { ev: 'phone-took', source: 'cam' });
+    assert.deepStrictEqual((await b.ev('phone')).cam, { id: pc.id, paused: false });
+    assert.deepStrictEqual((await ph.ev('state')).cam, { id: pc.id, paused: false });
+    const pm = await ph.call('phone-produce', { transport: tp.id, kind: 'audio', source: 'mic', rtpParameters: OPUSb });
+    await a.ev('produce');
+    await b.ev('phone');
+    await ph.ev('state');
+    // 别人订阅得到；后进来的人在小乙名下看到这两路
+    await a.call('transport', { dir: 'recv' });
+    const c = await a.call('consume', { producer: pc.id, caps: ja.caps });
+    const d = await open();
+    const jd = await d.call('join', { room, name: '小丁' });
+    assert.deepStrictEqual(jd.peers.find((q) => q.id === jb.me).producers.map((q) => q.source).sort(), ['cam', 'mic']);
+    d.terminate();
+    await a.ev('left');
+
+    // 在电脑上静音手机的麦克风：别人看到静音，手机那头也知道
+    await b.call('pause', { id: pm.id });
+    assert.deepStrictEqual(await a.ev('pause'), { ev: 'pause', peer: jb.me, id: pm.id, paused: true });
+    assert.deepStrictEqual((await ph.ev('state')).mic, { id: pm.id, paused: true });
+    // 手机自己解除静音；主持人全员静音也管得到手机
+    await ph.call('phone-pause', { source: 'mic', on: false });
+    assert.strictEqual((await a.ev('pause')).paused, false);
+    await a.call('mute', { all: true });
+    await b.ev('force-mute');
+    assert.deepStrictEqual((await ph.next((m) => m.ev === 'state' && m.mic && m.mic.paused)).mic, { id: pm.id, paused: true });
+    // 主持人不让自己解除静音：手机上也解不开
+    await a.call('set', { allowUnmute: false });
+    await assert.rejects(ph.call('phone-pause', { source: 'mic', on: false }), /没有允许自己解除静音/);
+    await a.call('set', { allowUnmute: true });
+    // 切到后台：报给电脑上的本人
+    await ph.call('phone-info', { bg: true, facing: 'user' });
+    assert.deepStrictEqual(await b.next((m) => m.ev === 'phone' && m.bg).then((m) => [m.bg, m.facing]), [true, 'user']);
+    // 自己在电脑上看得到手机的画面（只有画面，自己的声音不回放）
+    await b.call('transport', { dir: 'recv' });
+    await b.call('consume', { producer: pc.id, caps: jb.caps });
+    await assert.rejects(b.call('consume', { producer: pm.id, caps: jb.caps }), /已经停了这一路/);
+
+    // 电脑上关掉“摄像头”：关的是手机那路，手机收到 off；电脑这边自己不能再开同一路之外的东西不受影响
+    await b.call('unproduce', { id: pc.id });
+    assert.deepStrictEqual(await a.ev('unproduce'), { ev: 'unproduce', peer: jb.me, id: pc.id });
+    assert.deepStrictEqual(await a.ev('consumer-closed'), { ev: 'consumer-closed', id: c.id });
+    assert.deepStrictEqual(await ph.ev('off'), { ev: 'off', source: 'cam' });
+    assert.strictEqual((await ph.next((m) => m.ev === 'state' && !m.cam)).cam, null);
+
+    // 手机自己断了（锁屏、换网络）：两路停，本人收到“等它连回来”；手机凭续连码回来接着推
+    ph.terminate();
+    assert.deepStrictEqual(await a.ev('unproduce'), { ev: 'unproduce', peer: jb.me, id: pm.id });
+    const lost = await b.next((m) => m.ev === 'phone' && m.on === false);
+    assert.deepStrictEqual([lost.back, /重新连上/.test(lost.reason)], [true, true]);
+    const ph2 = await open();
+    await ph2.call('phone', { token: r.key, back: true });
+    await assert.rejects((await open()).call('phone', { token: r.key, back: true }), /断开太久了/);
+    const tp2 = await ph2.call('phone-transport');
+    await ph2.call('phone-produce', { transport: tp2.id, kind: 'video', source: 'cam', rtpParameters: VP8b });
+    await a.ev('produce');
+
+    // 电脑上的页面断线：手机先挂起（停推、连接留着），页面凭重连凭据回来后手机接着推
+    b.terminate();
+    await ph2.ev('hold');
+    await a.next((m) => m.ev === 'left' && m.peer === jb.me);
+    await assert.rejects(ph2.call('phone-produce', { transport: tp2.id, kind: 'audio', source: 'mic', rtpParameters: OPUSb }), /暂时断开了/);
+    const b2 = await open();
+    const jb2 = await b2.call('join', { room, rejoin: jb.key });
+    assert.deepStrictEqual((await ph2.ev('resume')).name, '小乙');
+    assert.deepStrictEqual((await b2.ev('phone')).on, true);
+    // 通道还在，重新发；别人看到的挂在新的身份名下
+    await ph2.call('phone-produce', { transport: tp2.id, kind: 'video', source: 'cam', rtpParameters: { ...VP8, encodings: [{ ssrc: 66666666 }] } });
+    assert.strictEqual((await a.next((m) => m.ev === 'produce' && m.producer.source === 'cam')).peer, jb2.me);
+
+    // 新扫一部手机：旧的让位
+    const { token: t2 } = await b2.call('phone-token');
+    const ph3 = await open();
+    await ph3.call('phone', { token: t2 });
+    assert.match((await ph2.ev('closed')).reason, /换了一部手机/);
+    // 手机上点结束：本人收到，不再等它回来
+    // 连接随即关掉，不另给应答
+    ph3.send(JSON.stringify({ type: 'phone-bye' }));
+    assert.deepStrictEqual(await b2.next((m) => m.ev === 'phone' && m.on === false && m.reason !== '换了一部手机'), { ev: 'phone', on: false, reason: '已在手机上结束' });
+    await ph3.gone;
+    const { token: t4 } = await b2.call('phone-token');
+    const ph5 = await open();
+    await ph5.call('phone', { token: t4 });
+    // 电脑上点“断开手机”、本人离开会议：手机都收到 closed
+    await b2.call('phone-off', {});
+    assert.match((await ph5.ev('closed')).reason, /断开了手机/);
+    await ph5.gone;
+    const { token: t3 } = await b2.call('phone-token');
+    const ph4 = await open();
+    await ph4.call('phone', { token: t3 });
+    await b2.call('leave');
+    assert.match((await ph4.ev('closed')).reason, /离开了会议/);
+    await ph4.gone;
+  } finally {
+    socks.forEach((q) => { try { q.terminate(); } catch {} });
+    s.stop();
+  }
+});
+
 // 信令连接（/ws）上的一头：设备或者登录了的控制端
 function sig(url) {
   const w = new WebSocket(url), queue = [], waiters = [];
