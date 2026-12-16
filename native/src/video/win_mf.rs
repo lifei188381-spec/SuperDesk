@@ -206,6 +206,9 @@ struct WgcCapture {
     cursor_gen: u32,
     staging: Option<(ID3D11Texture2D, u32, u32)>,
     out: (usize, usize),
+    /// 会议合成器（见 compose/mod.rs）。这条备用采集路只在屏幕有变化时才出帧：屏幕不动时摄像头图层也跟着停（docs/compositor.md 第 5 节）
+    comp: Option<Arc<crate::compose::Compositor>>,
+    comp_buf: Vec<u8>,
 }
 
 #[cfg(not(feature = "win7"))]
@@ -270,7 +273,7 @@ impl WgcCapture {
         // Windows 11 起可以去掉采集时屏幕四周的黄框；旧系统不支持就忽略
         let _ = session.SetIsBorderRequired(false);
         session.StartCapture()?;
-        Ok(Self { device, context, pool, session, cursor_gen, staging: None, out: (out_w, out_h) })
+        Ok(Self { device, context, pool, session, cursor_gen, staging: None, out: (out_w, out_h), comp: crate::compose::for_thread(), comp_buf: Vec::new() })
     }
 
     /// 取下一帧并转成目标尺寸的 NV12；只在画面有变化时才有新帧
@@ -316,7 +319,17 @@ impl WgcCapture {
                 self.context.Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
                 let (sw, sh, stride) = (desc.Width as usize, desc.Height as usize, mapped.RowPitch as usize);
                 let src = std::slice::from_raw_parts(mapped.pData as *const u8, stride * sh);
-                let nv12 = bgra_to_nv12(src, sw, sh, stride, self.out.0, self.out.1);
+                let scene = self.comp.as_ref().map(|c| c.scene(sw as u32, sh as u32)).filter(|s| !s.is_empty());
+                let nv12 = match scene {
+                    // 会议图层：拷一份出来叠上去再转
+                    Some(s) => {
+                        self.comp_buf.clear();
+                        self.comp_buf.extend_from_slice(src);
+                        crate::compose::raster::blend(&mut self.comp_buf, stride, sw as u32, sh as u32, &s.tiles);
+                        bgra_to_nv12(&self.comp_buf, sw, sh, stride, self.out.0, self.out.1)
+                    }
+                    None => bgra_to_nv12(src, sw, sh, stride, self.out.0, self.out.1),
+                };
                 self.context.Unmap(staging, 0);
                 Ok(nv12)
             }
@@ -1981,6 +1994,11 @@ struct DdaSub {
     /// 会议里共享应用：别的地方涂黑（见 sharepick.rs）。共享采集是几个会话共用的，所以在各自这一份上涂
     mask: Option<crate::sharepick::WinMask>,
     masked: Vec<u8>,
+    /// 会议合成器（见 compose/mod.rs）：图层在这里叠到画面上；以及最近一幅原始画面和叠的是哪个版本。
+    /// 屏幕不动、只有图层在变（摄像头一直在动）时，拿最近那幅原始画面重新叠一次
+    comp: Option<Arc<crate::compose::Compositor>>,
+    last_clean: Option<(Arc<Vec<u8>>, usize, usize)>,
+    comp_ver: u64,
 }
 
 impl DdaSub {
@@ -2000,6 +2018,9 @@ impl DdaSub {
             timed_frames: 0,
             mask: crate::sharepick::WinMask::for_thread(),
             masked: Vec::new(),
+            comp: crate::compose::for_thread(),
+            last_clean: None,
+            comp_ver: 0,
         })
     }
 
@@ -2010,30 +2031,61 @@ impl DdaSub {
             std::thread::sleep(self.min_interval - since);
         }
         let t1 = Instant::now();
-        let (bgra, w, h) = {
-            let guard = self.hub.frame.lock().unwrap();
-            let last = self.last_seq;
-            let (guard, _) = self.hub.cv.wait_timeout_while(guard, timeout, |f| f.as_ref().is_none_or(|f| f.seq <= last || f.bgra.is_none())).unwrap();
-            let Some(f) = guard.as_ref().filter(|f| f.seq > last) else {
+        let deadline = t1 + timeout;
+        let (bgra, w, h) = loop {
+            // 有合成器时分小段等：屏幕没有新画面、但图层变了（摄像头来了新的一帧）也要按帧率出画面
+            let slice = if self.comp.is_some() { deadline.saturating_duration_since(Instant::now()).min(self.min_interval) } else { timeout };
+            let got = {
+                let guard = self.hub.frame.lock().unwrap();
+                let last = self.last_seq;
+                let (guard, _) = self.hub.cv.wait_timeout_while(guard, slice, |f| f.as_ref().is_none_or(|f| f.seq <= last || f.bgra.is_none())).unwrap();
+                match guard.as_ref().filter(|f| f.seq > last) {
+                    Some(f) => {
+                        let bgra = f.bgra.clone()?;
+                        self.last_seq = f.seq;
+                        Some((bgra, f.w, f.h))
+                    }
+                    None => None,
+                }
+            };
+            if let Some(v) = got {
+                if self.comp.is_some() {
+                    self.last_clean = Some(v.clone());
+                }
+                break v;
+            }
+            if let (Some(c), Some(l)) = (&self.comp, &self.last_clean) {
+                if c.version() != self.comp_ver {
+                    break l.clone();
+                }
+            }
+            if Instant::now() >= deadline {
                 // 没等到新画面：等的这段不算编码耗时（见 win_nv 里同一处）
                 crate::video::note_wait(t0.elapsed());
                 return None;
-            };
-            let bgra = f.bgra.clone()?;
-            self.last_seq = f.seq;
-            (bgra, f.w, f.h)
+            }
         };
         let t2 = Instant::now();
         crate::video::note_wait(t2 - t0);
         self.last_out = paced(self.last_out, self.min_interval, t2);
-        let nv12 = match &self.mask {
-            Some(m) => {
-                self.masked.clear();
-                self.masked.extend_from_slice(&bgra);
+        let scene = self.comp.as_ref().map(|c| c.scene(w as u32, h as u32));
+        if let Some(s) = &scene {
+            self.comp_ver = s.ver;
+        }
+        let scene = scene.filter(|s| !s.is_empty());
+        let nv12 = if self.mask.is_some() || scene.is_some() {
+            self.masked.clear();
+            self.masked.extend_from_slice(&bgra);
+            if let Some(m) = &self.mask {
                 m.apply(&mut self.masked, w, h, w * 4);
-                bgra_to_nv12(&self.masked, w, h, w * 4, self.out.0, self.out.1)
             }
-            None => bgra_to_nv12(&bgra, w, h, w * 4, self.out.0, self.out.1),
+            // 图层盖在涂黑之后：只共享应用时图层照样看得见
+            if let Some(s) = &scene {
+                crate::compose::raster::blend(&mut self.masked, w * 4, w as u32, h as u32, &s.tiles);
+            }
+            bgra_to_nv12(&self.masked, w, h, w * 4, self.out.0, self.out.1)
+        } else {
+            bgra_to_nv12(&bgra, w, h, w * 4, self.out.0, self.out.1)
         };
         for (slot, d) in self.timing.iter_mut().zip([t1 - t0, t2 - t1, t2.elapsed()]) {
             *slot += d.as_micros() as u64;
@@ -3094,6 +3146,10 @@ impl WinPipeline {
         // 会议里共享应用：要在内存里的画面上涂黑别的地方，画面不能只留在显卡上
         if !crate::displays::capture_apps().is_empty() {
             bail!("只共享应用，走读回");
+        }
+        // 会议合成器：图层叠在读回的内存画面上（docs/compositor.md 第 5 节）
+        if crate::compose::for_thread().is_some() {
+            bail!("会议合成图层，走读回");
         }
         let sub = win_mfgpu::D3dSub::new(width, height, fps)?;
         match MfEncoder::new_dev(width, height, fps, kbps, format, format == Codec::Av1, Some((&sub.mgr, sub.luid, sub.vendor))) {

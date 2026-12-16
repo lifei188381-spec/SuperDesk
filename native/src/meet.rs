@@ -154,10 +154,20 @@ where
 
 async fn run(url: &str, token: &str, title: &str, sel: Sel, cancel: Arc<tokio::sync::Notify>, notify: Arc<dyn Fn(Value) + Send + Sync>) -> Result<String> {
     let (mut ws, _) = tokio::time::timeout(Duration::from_secs(10), tokio_tungstenite::connect_async(url)).await.map_err(|_| anyhow!("连接会议服务器超时"))?.context("连接会议服务器")?;
-    // layers：能把主讲人在页面上摆的图层（摄像头小窗、图片）显示在本机屏幕上（overlay.rs 的 meet_layers）。
+    // 图层（摄像头小窗、图片）默认由合成器在编码前叠进画面（compose/mod.rs，docs/compositor.md）；
+    // 设了 SUPERDESK_MEET_LAYERS=window 时还用旧做法：真的显示在本机屏幕上（overlay.rs 的 meet_layers）
+    let comp = (!crate::compose::legacy_windows()).then(|| crate::compose::Compositor::new(crate::compose::matte_supported()));
+    // layers：能摆图层；compose：图层叠在画面里（不在本机屏幕上）；matte：摄像头能去背景。
     // device：本机设备码，账号名下的话别人可以请求控制这台电脑（还要本人在会议里打开、本机点接受）
     let device = crate::config::read().id;
-    ask(&mut ws, 1, json!({ "type": "companion", "token": token, "layers": 1, "device": device })).await.context("凭共享码进会议")?;
+    let mut hello = json!({ "type": "companion", "token": token, "layers": 1, "device": device });
+    if let Some(c) = &comp {
+        hello["compose"] = json!(1);
+        if c.matte_ok() {
+            hello["matte"] = json!(1);
+        }
+    }
+    ask(&mut ws, 1, hello).await.context("凭共享码进会议")?;
 
     // 连接：只发不收。转发端有公网地址，这边主动连过去，不用中继、不用 mDNS
     let mut media = MediaEngine::default();
@@ -211,6 +221,8 @@ async fn run(url: &str, token: &str, title: &str, sel: Sel, cancel: Arc<tokio::s
     tokio::pin!(deadline);
     let mut started = false;
     let mut cam_state = String::new();
+    // 合成器的摄像头（有摄像头图层时开着）
+    let mut cam: Option<crate::compose::CamHandle> = None;
     let why = loop {
         tokio::select! {
             _ = &mut deadline, if !started => break Err(anyhow!("20 秒内没连上会议的转发端口（服务器的会议端口可能没放行）")),
@@ -226,7 +238,7 @@ async fn run(url: &str, token: &str, title: &str, sel: Sel, cancel: Arc<tokio::s
                     kick_rx = Some(rx);
                     let pt = sender.get_parameters().await?.rtp_parameters.codecs.first().map(|c| c.payload_type).ok_or_else(|| anyhow!("没有协商出视频编码"))?;
                     let ssrc = *track.ssrcs().await.first().ok_or_else(|| anyhow!("视频轨没有 SSRC"))?;
-                    start_video(track.clone(), pt, ssrc, key_req.clone(), stop.clone(), sel.clone());
+                    start_video(track.clone(), pt, ssrc, key_req.clone(), stop.clone(), sel.clone(), comp.clone());
                     let apt = audio_sender.get_parameters().await.ok().and_then(|p| p.rtp_parameters.codecs.first().map(|c| c.payload_type));
                     match (apt, audio_track.ssrcs().await.first().copied()) {
                         _ if !sel.audio => log::info!("会议共享：没选共享电脑声音"),
@@ -252,10 +264,38 @@ async fn run(url: &str, token: &str, title: &str, sel: Sel, cancel: Arc<tokio::s
                     if m["ev"] == "closed" {
                         break Ok(m["reason"].as_str().unwrap_or("共享结束了").to_string());
                     }
-                    // 主讲人在页面上摆的图层：真的显示在这台电脑的屏幕上，采集到的屏幕自然带着
+                    // 主讲人在页面上摆的图层：交给合成器叠进画面（旧做法：真的显示在这台电脑的屏幕上，采集到的屏幕自然带着）
                     if m["ev"] == "layers" {
                         let layers = m["layers"].clone();
-                        let cam = tokio::task::spawn_blocking(move || crate::overlay::meet_layers(layers)).await.unwrap_or_default();
+                        let state = match &comp {
+                            Some(c) => {
+                                c.set_layers(&layers);
+                                if !c.wants_cam() {
+                                    if cam.take().is_some() {
+                                        c.cam_gone();
+                                    }
+                                    String::new()
+                                } else if cam.is_some() {
+                                    "ok".to_string()
+                                } else if !cam_state.is_empty() && cam_state != "ok" {
+                                    // 已经试过打不开：拖动小窗时清单会连着发很多次，不要每次都重试
+                                    cam_state.clone()
+                                } else {
+                                    // 第一次打开摄像头要一两秒，不占网络这边的线程
+                                    let c = c.clone();
+                                    match tokio::task::spawn_blocking(move || crate::compose::open_camera(&c)).await {
+                                        Ok(Ok(h)) => {
+                                            cam = Some(h);
+                                            "ok".to_string()
+                                        }
+                                        Ok(Err(e)) => e.to_string(),
+                                        Err(_) => "busy".to_string(),
+                                    }
+                                }
+                            }
+                            None => tokio::task::spawn_blocking(move || crate::overlay::meet_layers(layers)).await.unwrap_or_default(),
+                        };
+                        let cam = state;
                         if cam != cam_state {
                             log::info!("会议图层：摄像头小窗 {}", if cam.is_empty() { "已去掉" } else { cam.as_str() });
                             cam_state = cam;
@@ -265,7 +305,15 @@ async fn run(url: &str, token: &str, title: &str, sel: Sel, cancel: Arc<tokio::s
                         use base64::Engine;
                         if let (Some(id), Ok(bytes)) = (m["id"].as_str(), base64::engine::general_purpose::STANDARD.decode(m["data"].as_str().unwrap_or_default())) {
                             let id = id.to_string();
-                            let _ = tokio::task::spawn_blocking(move || crate::overlay::meet_image(&id, &bytes)).await;
+                            match &comp {
+                                Some(c) => {
+                                    let c = c.clone();
+                                    let _ = tokio::task::spawn_blocking(move || c.set_image(&id, &bytes)).await;
+                                }
+                                None => {
+                                    let _ = tokio::task::spawn_blocking(move || crate::overlay::meet_image(&id, &bytes)).await;
+                                }
+                            }
                         }
                     }
                 }
@@ -276,8 +324,11 @@ async fn run(url: &str, token: &str, title: &str, sel: Sel, cancel: Arc<tokio::s
         }
     };
     stop.store(true, Ordering::Relaxed);
-    // 图层随共享一起收掉（没摆过时这里什么都不做）
-    let _ = tokio::task::spawn_blocking(|| crate::overlay::meet_layers(json!([]))).await;
+    // 摄像头随共享一起关；旧做法的图层窗口也收掉（没摆过时这里什么都不做）
+    drop(cam);
+    if comp.is_none() {
+        let _ = tokio::task::spawn_blocking(|| crate::overlay::meet_layers(json!([]))).await;
+    }
     drop(viewer);
     let _ = ws.close(None).await;
     let _ = pc.close().await;
@@ -285,9 +336,9 @@ async fn run(url: &str, token: &str, title: &str, sel: Sel, cancel: Arc<tokio::s
 }
 
 /// 采集 + 编码在独立线程，编好的帧交给异步任务写进 WebRTC（和远控的做法一样，见 session::start_video）
-fn start_video(track: Arc<TrackLocalStaticSample>, pt: u8, ssrc: u32, key_req: Arc<AtomicBool>, stop: Arc<AtomicBool>, sel: Sel) {
+fn start_video(track: Arc<TrackLocalStaticSample>, pt: u8, ssrc: u32, key_req: Arc<AtomicBool>, stop: Arc<AtomicBool>, sel: Sel, comp: Option<Arc<crate::compose::Compositor>>) {
     let (tx, mut rx) = mpsc::channel::<(Vec<u8>, Duration)>(4);
-    if let Err(e) = std::thread::Builder::new().name("meet-video".into()).spawn(move || video_thread(tx, key_req, stop, sel)) {
+    if let Err(e) = std::thread::Builder::new().name("meet-video".into()).spawn(move || video_thread(tx, key_req, stop, sel, comp)) {
         log::error!("会议共享：启动视频线程失败：{e}");
         return;
     }
@@ -303,8 +354,10 @@ fn start_video(track: Arc<TrackLocalStaticSample>, pt: u8, ssrc: u32, key_req: A
     });
 }
 
-fn video_thread(tx: mpsc::Sender<(Vec<u8>, Duration)>, key_req: Arc<AtomicBool>, stop: Arc<AtomicBool>, sel: Sel) {
+fn video_thread(tx: mpsc::Sender<(Vec<u8>, Duration)>, key_req: Arc<AtomicBool>, stop: Arc<AtomicBool>, sel: Sel, comp: Option<Arc<crate::compose::Compositor>>) {
     let gap = Duration::from_millis(1000 / FPS as u64);
+    // 这个线程上建的采集流水线把图层叠进画面（见 compose/mod.rs）
+    crate::compose::set_for_thread(comp);
     while !stop.load(Ordering::Relaxed) {
         // 共享应用：采这些应用的窗口大多所在的那块屏，只要它们（加上图层）的窗口；共享屏幕：采选的那块屏
         if sel.apps.is_empty() {

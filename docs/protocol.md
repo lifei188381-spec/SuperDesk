@@ -735,9 +735,9 @@ Linux 的系统转发：
 
 1. 会议窗口的页面向服务器要共享码：`share-token` → `{token, room, ttl}`（一次性，2 分钟有效；有人正在共享、自己已经在共享时要不到）。
 2. 页面把共享码和选择交给本机客户端（Tauri 命令 `meet_share {token, title, sel: {screen, apps, audio}}`），客户端开始采集。**只有本机的人在本机会议窗口里点了才会共享**：服务器和别的参会者都发不起“让某台电脑共享”的请求，以前那条“在网页上选自己账号名下的另一台设备、经信令通知它共享”的路已经去掉。
-3. 客户端另开一条 `/meet` 连接：`companion {token, device?, layers?: 1}` → `{title, name}`。`device` 是客户端的设备码，只在这台设备确实登记在本人账号名下时才认（给“允许别人请求控制这台电脑”用，见下）；`layers` 见 10.6。这条连接是“伴随连接”，不算参会者：不进名单，不能订阅、聊天、进房间，只能推这一路。
+3. 客户端另开一条 `/meet` 连接：`companion {token, device?, layers?: 1, compose?: 1, matte?: 1}` → `{title, name}`。`device` 是客户端的设备码，只在这台设备确实登记在本人账号名下时才认（给“允许别人请求控制这台电脑”用，见下）；`layers`、`compose`、`matte` 见 10.6。这条连接是“伴随连接”，不算参会者：不进名单，不能订阅、聊天、进房间，只能推这一路。
 4. `publish {sdp}`：一份标准的 SDP offer（一条视频轨、可再带一条音轨，只发不收），回 `{sdp}` answer。转发端不认 SDP，换算在 `server/meetsdp.js`：视频要 H.264 约束基线档或 VP8，声音 Opus；对方列的格式挨个试，转发端收下哪个算哪个。别的客户端只要会标准 WebRTC 协商也能走这个入口。
-5. 推上了，本人的页面收到 `companion {on: true, screen, layers}`，客户端也经 Tauri 事件 `meet-share {on: true}` 告诉页面；其他人收到 `produce`。停：页面上点停止（`companion-stop` + 命令 `meet_stop`）、本人离开、会议窗口关掉、会议结束、连接断了——伴随连接收到 `closed`，本人收到 `companion {on: false, reason}`。
+5. 推上了，本人的页面收到 `companion {on: true, screen, layers, compose, matte}`，客户端也经 Tauri 事件 `meet-share {on: true}` 告诉页面；其他人收到 `produce`。停：页面上点停止（`companion-stop` + 命令 `meet_stop`）、本人离开、会议窗口关掉、会议结束、连接断了——伴随连接收到 `closed`，本人收到 `companion {on: false, reason}`。
 
 “网页不能共享”是产品上的分工，不是安全边界：会写标准 WebRTC 的人照样能拿共享码自己推一路浏览器共享。安全上要守住的是第 2 步——没有任何一条路能让别人替这台电脑开始共享。
 
@@ -749,11 +749,13 @@ Linux 的系统转发：
 
 共享屏幕的人可以在共享画面上摆自己的摄像头小窗、图片（最多 8 层，摄像头一层，位置和宽度是相对画面的比例，可以拖动、改大小、切圆形、调叠放次序）。**合成在共享的人这一头做**，推出去的就是合好的那一路：观看的人、以后的录制都不用知道有图层这回事，服务器也不碰画面。
 
-- 图层真的显示在那台电脑的主屏上（Mac：一个置顶、鼠标穿透的透明窗口，摄像头是系统的预览图层；Windows：每层一个逐像素透明的分层窗口，摄像头用 Media Foundation 读），采集到的屏幕自然带着。坐在那台电脑前的人看到的就是会议里看到的。摄像头是**那台电脑的**摄像头，不是页面的。
-  - 页面 `comp-layers {layers: [{id, kind: 'cam' | 'img', x, y, w, round, img}]}`：服务器校验后只转给这个人自己的伴随连接（`{ev: 'layers'}`）；`comp-img {id, data}`：PNG / JPEG 原始字节的 base64，最多约 240 KB、一次共享 16 张，页面先压好，转给伴随连接（`{ev: 'img'}`）。服务器不存。
+- 新客户端（握手报了 `compose: 1`）在**编码前合成**：屏幕采到的每一帧先叠上图层再送编码器，图层不出现在那台电脑的屏幕上，只在推出去的画面里（坐在电脑前的人在会议窗口的预览里看）。设计、各平台做法和测试清单见 [compositor.md](compositor.md)、[compositor-test.md](compositor-test.md)。摄像头是**那台电脑的**摄像头，不是页面的。
+- 报了 `matte: 1` 的客户端还能给摄像头小窗**去背景**（人像分割，只留人；目前只有 Mac，macOS 12 起，用系统的 Vision）。
+- 老客户端（只报 `layers: 1`），或者新客户端设了环境变量 `SUPERDESK_MEET_LAYERS=window`：图层真的显示在那台电脑的主屏上（Mac：一个置顶、鼠标穿透的透明窗口，摄像头是系统的预览图层；Windows：每层一个逐像素透明的分层窗口，摄像头用 Media Foundation 读），采集到的屏幕自然带着。这条路留一个版本作后备。
+  - 页面 `comp-layers {layers: [{id, kind: 'cam' | 'img', x, y, w, round, matte, img}]}`（`matte` 只对摄像头层、而且客户端报了 `matte: 1` 时才转 `true`，否则一律 `false`）：服务器校验后只转给这个人自己的伴随连接（`{ev: 'layers'}`）；`comp-img {id, data}`：PNG / JPEG 原始字节的 base64，最多约 240 KB、一次共享 16 张，页面先压好，转给伴随连接（`{ev: 'img'}`）。服务器不存。
   - 伴随连接 `layers-state {cam}` 报摄像头的状态（`ok` / `unsupported` 程序包没申请摄像头权限 / `denied` 系统设置里不让用 / `none` 没有摄像头 / `busy` 打不开），转给本人（`{ev: 'comp-cam'}`），页面据此提示。
-  - 只有握手时报了 `layers: 1` 的客户端才给摆（`companion {layers: true}`），老客户端硬发也会被拒绝。
-  - 摆的时候页面订阅自己客户端推上来的屏幕当预览，看到的就是别人看到的。共享一停（任何一种停法）客户端就把图层收掉；客户端退出时图层进程随之退出。
+  - 只有握手时报了 `layers: 1` 的客户端才给摆（`companion {layers: true}`），老客户端硬发也会被拒绝。`companion` 事件里的 `matte` 为 `true` 时页面才在摄像头小窗上显示“去背景”开关。
+  - 摆的时候页面订阅自己客户端推上来的屏幕当预览，看到的就是别人看到的。共享一停（任何一种停法）客户端就把图层收掉、关掉摄像头；走透明窗口的老办法时，客户端退出时图层进程随之退出。
   - Mac 程序包要声明 `NSCameraUsageDescription`（打包脚本里已加），没声明就去碰摄像头系统会直接杀进程，所以客户端先查声明，没有就报 `unsupported`。
 
 ### 10.7 手机当摄像头、麦克风
@@ -781,7 +783,7 @@ Linux 的系统转发：
 ### 10.8 还没做的
 
 - 按档位限制人数和时长。
-- 录制的逐字稿、纪要（录制本身见 10.9，方案见 [meeting-minutes.md](meeting-minutes.md)）；一场会跨多个转发进程（上百人）、虚拟背景、白板、分组讨论、研讨会模式。
+- 录制的逐字稿、纪要（录制本身见 10.9，方案见 [meeting-minutes.md](meeting-minutes.md)）；一场会跨多个转发进程（上百人）、参会页自己摄像头的虚拟背景（客户端共享时摄像头小窗的去背景见 10.6）、Windows 上的去背景、图层里的文字、白板、分组讨论、研讨会模式。
 
 ### 10.9 录制（录制 + 会后合成 + 我的录像；云端实跑过，NAS 待实测）
 

@@ -28,6 +28,8 @@ openh264 = { version = "0.9", optional = true }
 arboard = "3"
 # 剪贴板图片在两端之间按 PNG 传（Cargo.lock 里本来就有，经 tauri 引入）
 png = "0.18"
+# JPEG 解码：Windows 隐私屏保的自定义图片（src/overlay_win.rs）、会议合成器的图片图层（src/compose/image.rs）
+zune-jpeg = "0.5"
 rand = "0.9"
 base64 = "0.22"
 dirs = "6"
@@ -69,8 +71,6 @@ libc = "0.2"
 objc2 = "0.6"
 
 [target.'cfg(windows)'.dependencies]
-# 隐私屏保自定义图片（JPEG）在被控端解码（src/overlay_win.rs）
-zune-jpeg = "0.5"
 windows-service = "0.8"
 winreg = "0.55"
 # 手柄：经 ViGEmBus 驱动虚拟 Xbox 360 手柄（纯 Rust 直接发 IOCTL，不带 DLL；驱动需用户自行安装）

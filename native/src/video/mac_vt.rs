@@ -266,6 +266,8 @@ struct Encoder {
     /// 真彩：采到的 BGRA 先转成 8 位 4:4:4 再编（见文件头）；转换出过错（只报一次）
     to444: Option<To444>,
     to444_err: AtomicBool,
+    /// 会议合成器：图层在送进编码器（和转 4:4:4）之前叠上去（见 compose/mod.rs、docs/compositor.md 第 5 节）
+    compose: Option<MacCompose>,
     /// 和 Output 里的是同一份
     stats: Arc<Stats>,
 }
@@ -278,8 +280,46 @@ unsafe impl Send for Encoder {}
 unsafe impl Sync for Encoder {}
 
 impl Encoder {
-    /// 一幅新采到的画面：真彩时先在显卡上转成 4:4:4
+    /// 一幅新采到的画面：会议里先叠图层（记下原始画面，屏幕不动、图层在变时拿它重叠），再按需转 4:4:4
     fn encode_new(&self, buffer: *mut c_void) {
+        if let Some(mc) = &self.compose {
+            unsafe { CFRetain(buffer as CFTypeRef) };
+            *mc.last_src.lock().unwrap() = Some(RetainedBuffer(buffer));
+            if let Some(d) = mc.apply(buffer) {
+                self.encode_fresh(d);
+                unsafe { CFRelease(d as CFTypeRef) };
+                return;
+            }
+        }
+        self.encode_fresh(buffer)
+    }
+
+    /// 屏幕没有新画面、但图层变了（摄像头一直在动、主讲人挪了小窗）：拿最近一幅原始画面重新叠一次
+    fn recompose(&self) {
+        let Some(mc) = &self.compose else { return };
+        if mc.comp.version() == mc.ver.load(Ordering::Relaxed) {
+            return;
+        }
+        let pb = {
+            let g = mc.last_src.lock().unwrap();
+            match g.as_ref() {
+                Some(b) => unsafe { CFRetain(b.0 as CFTypeRef) as *mut c_void },
+                None => return,
+            }
+        };
+        match mc.apply(pb) {
+            Some(d) => {
+                self.encode_fresh(d);
+                unsafe { CFRelease(d as CFTypeRef) };
+            }
+            // 图层都去掉了：把干净的画面编一帧，免得最后一幅带着图层的画面一直留在对端
+            None => self.encode_fresh(pb),
+        }
+        unsafe { CFRelease(pb as CFTypeRef) };
+    }
+
+    /// 真彩时先在显卡上转成 4:4:4，再编
+    fn encode_fresh(&self, buffer: *mut c_void) {
         let Some(c) = &self.to444 else {
             return self.encode(buffer, true);
         };
@@ -547,8 +587,14 @@ impl VtPipeline {
             bail!("Mac 上的真彩只能用 H.265 编");
         }
         let to444 = if c444 { Some(To444::new(width, height)?) } else { None };
+        // 会议合成器（本线程上有的话，见 compose/mod.rs）：采集改要 BGRA，图层在 RGB 上叠
+        let compose = match crate::compose::for_thread() {
+            Some(c) => Some(MacCompose::new(c, width, height)?),
+            None => None,
+        };
+        let rgb = c444 || compose.is_some();
         let out = Arc::into_raw(Arc::new(Output { hevc, want444: c444, ..Default::default() }));
-        let session = match unsafe { create_session(width, height, fps, kbps, hevc, c444, out as *mut c_void) } {
+        let session = match unsafe { create_session(width, height, fps, kbps, hevc, c444, rgb, out as *mut c_void) } {
             Ok(s) => s,
             Err(e) => {
                 unsafe { drop(Arc::from_raw(out)) };
@@ -571,6 +617,7 @@ impl VtPipeline {
             inflight: unsafe { (*out).inflight.clone() },
             to444,
             to444_err: AtomicBool::new(false),
+            compose,
             stats: unsafe { (*out).stats.clone() },
         });
 
@@ -618,12 +665,13 @@ impl VtPipeline {
                 log::info!("只采 {} 个应用的窗口（选了 {} 个，另排除 {} 个窗口）", sel.len(), apps.len(), excluded.len());
                 SCContentFilter::create().with_display(display).with_including_applications(&sel, &excluded).build()?
             };
-            // 真彩：要 BGRA（420v 色度在采集时就丢了），sRGB 色彩空间，再自己转 4:4:4
+            // 真彩：要 BGRA（420v 色度在采集时就丢了），sRGB 色彩空间，再自己转 4:4:4。
+            // 会议合成也要 BGRA（图层在 RGB 上叠），编码器自己转 4:2:0
             let config = SCStreamConfiguration::new()
                 .with_width(width)
                 .with_height(height)
-                .with_pixel_format(if c444 { PixelFormat::BGRA } else { PixelFormat::YCbCr_420v });
-            let config = if c444 { config.with_color_space_name("kCGColorSpaceSRGB").map_err(|e| anyhow!("设色彩空间失败：{e:?}"))? } else { config };
+                .with_pixel_format(if rgb { PixelFormat::BGRA } else { PixelFormat::YCbCr_420v });
+            let config = if rgb { config.with_color_space_name("kCGColorSpaceSRGB").map_err(|e| anyhow!("设色彩空间失败：{e:?}"))? } else { config };
             let config = config
                 .with_minimum_frame_interval(&SckTime::new(1, fps.max(1) as i32))
                 // 控制端自己画指针时，画面里就不带指针了（见 cursor.rs）
@@ -664,7 +712,7 @@ impl VtPipeline {
 pub fn hevc_available() -> bool {
     static OK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *OK.get_or_init(|| unsafe {
-        match create_session(1280, 720, 30, 2000, true, false, std::ptr::null_mut()) {
+        match create_session(1280, 720, 30, 2000, true, false, false, std::ptr::null_mut()) {
             Ok(s) => {
                 VTCompressionSessionInvalidate(s);
                 CFRelease(s as CFTypeRef);
@@ -683,7 +731,7 @@ pub fn hevc_available() -> bool {
 pub fn c444_caps() -> std::result::Result<(bool, bool), String> {
     static C: std::sync::OnceLock<std::result::Result<(bool, bool), String>> = std::sync::OnceLock::new();
     C.get_or_init(|| unsafe {
-        let s = match create_session(1280, 720, 30, 2000, true, false, std::ptr::null_mut()) {
+        let s = match create_session(1280, 720, 30, 2000, true, false, false, std::ptr::null_mut()) {
             Ok(s) => s,
             Err(e) => return Err(format!("对方的 Mac 不能硬件编 H.265，用不了真彩（{e:#}）")),
         };
@@ -779,6 +827,107 @@ impl Drop for To444 {
     }
 }
 
+/// 会议合成（docs/compositor.md 第 5 节）：采到的 BGRA 画面拷进自己缓冲池里的一块，把图层贴片盖上去，再送编码。
+/// 采集给的缓冲区是 ScreenCaptureKit 自己池子里的，不能往上画。贴片只有小窗那么大，CPU 叠就够了：
+/// 1080p 一帧拷贝 + 叠加约 1～2 毫秒，会议只有 15 帧
+struct MacCompose {
+    comp: Arc<crate::compose::Compositor>,
+    pool: *mut c_void,
+    size: (usize, usize),
+    /// 最近一幅原始画面（屏幕不动时拿它重叠），以及上次叠的是合成器的哪个版本
+    last_src: Mutex<Option<RetainedBuffer>>,
+    ver: AtomicU64,
+    warned: AtomicBool,
+}
+unsafe impl Send for MacCompose {}
+unsafe impl Sync for MacCompose {}
+
+const BGRA: u32 = u32::from_be_bytes(*b"BGRA");
+
+impl MacCompose {
+    fn new(comp: Arc<crate::compose::Compositor>, w: u32, h: u32) -> Result<Self> {
+        unsafe {
+            let (fmt, wv, hv) = (cf_i32(BGRA as i32), cf_i32(w as i32), cf_i32(h as i32));
+            let empty = cf_dict(&[], &[]);
+            let attrs = cf_dict(
+                &[kCVPixelBufferPixelFormatTypeKey, kCVPixelBufferWidthKey, kCVPixelBufferHeightKey, kCVPixelBufferIOSurfacePropertiesKey],
+                &[fmt.0, wv.0, hv.0, empty.0],
+            );
+            let mut pool = std::ptr::null_mut();
+            let st = CVPixelBufferPoolCreate(std::ptr::null(), std::ptr::null(), attrs.0, &mut pool);
+            if st != 0 || pool.is_null() {
+                bail!("建合成用的像素缓冲池失败：{st}");
+            }
+            Ok(Self { comp, pool, size: (w as usize, h as usize), last_src: Mutex::new(None), ver: AtomicU64::new(0), warned: AtomicBool::new(false) })
+        }
+    }
+
+    /// 叠好图层的新缓冲区（调用方负责 CFRelease）。没有图层、或者画面不是 BGRA 时返回 None：照原样编
+    fn apply(&self, src: *mut c_void) -> Option<*mut c_void> {
+        unsafe {
+            let (w, h) = (CVPixelBufferGetWidth(src), CVPixelBufferGetHeight(src));
+            let scene = self.comp.scene(w as u32, h as u32);
+            self.ver.store(scene.ver, Ordering::Relaxed);
+            if scene.is_empty() {
+                return None;
+            }
+            if CVPixelBufferGetPixelFormatType(src) != BGRA {
+                if !self.warned.swap(true, Ordering::Relaxed) {
+                    log::warn!("会议合成：采到的画面不是 BGRA，图层叠不上");
+                }
+                return None;
+            }
+            let mut dst = std::ptr::null_mut();
+            let st = if (w, h) == self.size {
+                CVPixelBufferPoolCreatePixelBuffer(std::ptr::null(), self.pool, &mut dst)
+            } else {
+                // 切显示器的一瞬间画面尺寸可能和池子不一样：单独建一块
+                let empty = cf_dict(&[], &[]);
+                let attrs = cf_dict(&[kCVPixelBufferIOSurfacePropertiesKey], &[empty.0]);
+                CVPixelBufferCreate(std::ptr::null(), w, h, BGRA, attrs.0, &mut dst)
+            };
+            if st != 0 || dst.is_null() {
+                return None;
+            }
+            if CVPixelBufferLockBaseAddress(src, 1) != 0 {
+                CFRelease(dst as CFTypeRef);
+                return None;
+            }
+            if CVPixelBufferLockBaseAddress(dst, 0) != 0 {
+                CVPixelBufferUnlockBaseAddress(src, 1);
+                CFRelease(dst as CFTypeRef);
+                return None;
+            }
+            let (sb, sbpr) = (CVPixelBufferGetBaseAddress(src), CVPixelBufferGetBytesPerRow(src));
+            let (db, dbpr) = (CVPixelBufferGetBaseAddress(dst), CVPixelBufferGetBytesPerRow(dst));
+            let ok = !sb.is_null() && !db.is_null() && sbpr >= w * 4 && dbpr >= w * 4;
+            if ok {
+                for y in 0..h {
+                    std::ptr::copy_nonoverlapping(sb.add(y * sbpr), db.add(y * dbpr), w * 4);
+                }
+                let canvas = std::slice::from_raw_parts_mut(db, dbpr * h);
+                crate::compose::raster::blend(canvas, dbpr, w as u32, h as u32, &scene.tiles);
+            }
+            CVPixelBufferUnlockBaseAddress(dst, 0);
+            CVPixelBufferUnlockBaseAddress(src, 1);
+            if !ok {
+                CFRelease(dst as CFTypeRef);
+                return None;
+            }
+            // 色彩空间等标注跟着原始画面走
+            CVBufferPropagateAttachments(src, dst);
+            Some(dst)
+        }
+    }
+}
+
+impl Drop for MacCompose {
+    fn drop(&mut self) {
+        *self.last_src.lock().unwrap() = None;
+        unsafe { CFRelease(self.pool as CFTypeRef) };
+    }
+}
+
 /// 从 HEVC 的 SPS（带两字节 NAL 头）读 chroma_format_idc：0 黑白、1 是 4:2:0、2 是 4:2:2、3 是 4:4:4
 fn hevc_sps_chroma(sps: &[u8]) -> Option<u32> {
     // 去掉防竞争字节（00 00 03 里的 03）
@@ -842,7 +991,8 @@ fn hevc_sps_chroma(sps: &[u8]) -> Option<u32> {
     ue()
 }
 
-unsafe fn create_session(width: u32, height: u32, fps: u32, kbps: u32, hevc: bool, c444: bool, refcon: *mut c_void) -> Result<*mut c_void> {
+/// rgb：送进来的是 BGRA（真彩、会议合成），要把色彩标注写进码流
+unsafe fn create_session(width: u32, height: u32, fps: u32, kbps: u32, hevc: bool, c444: bool, rgb: bool, refcon: *mut c_void) -> Result<*mut c_void> {
     // 低延迟码率控制（macOS 11.3+）：硬件编码器按实时通话的方式出帧
     let spec = cf_dict(&[kVTVideoEncoderSpecification_EnableLowLatencyRateControl], &[kCFBooleanTrue]);
     let mut session: *mut c_void = std::ptr::null_mut();
@@ -877,13 +1027,15 @@ unsafe fn create_session(width: u32, height: u32, fps: u32, kbps: u32, hevc: boo
             CFRelease(session as CFTypeRef);
             bail!("硬件编码器不接受 4:4:4 档次：{st}");
         }
-        // 色彩标注写进码流（VUI）：不写的话解码端只能猜矩阵，颜色会偏
-        set(kVTCompressionPropertyKey_YCbCrMatrix, kCVImageBufferYCbCrMatrix_ITU_R_709_2, "YCbCrMatrix");
-        set(kVTCompressionPropertyKey_ColorPrimaries, kCVImageBufferColorPrimaries_ITU_R_709_2, "ColorPrimaries");
-        set(kVTCompressionPropertyKey_TransferFunction, kCVImageBufferTransferFunction_ITU_R_709_2, "TransferFunction");
     } else {
         let profile = if hevc { kVTProfileLevel_HEVC_Main_AutoLevel } else { kVTProfileLevel_H264_ConstrainedBaseline_AutoLevel };
         set(kVTCompressionPropertyKey_ProfileLevel, profile, "ProfileLevel");
+    }
+    if rgb {
+        // 色彩标注写进码流（VUI）：不写的话解码端只能猜矩阵，颜色会偏。送 BGRA 时编码器按这个矩阵转 YCbCr
+        set(kVTCompressionPropertyKey_YCbCrMatrix, kCVImageBufferYCbCrMatrix_ITU_R_709_2, "YCbCrMatrix");
+        set(kVTCompressionPropertyKey_ColorPrimaries, kCVImageBufferColorPrimaries_ITU_R_709_2, "ColorPrimaries");
+        set(kVTCompressionPropertyKey_TransferFunction, kCVImageBufferTransferFunction_ITU_R_709_2, "TransferFunction");
     }
     set(kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse, "AllowFrameReordering");
     let bps = cf_i32((kbps as i32).saturating_mul(1000));
@@ -922,6 +1074,9 @@ impl Pipeline for VtPipeline {
             if since >= gap {
                 self.enc.encode_held();
             }
+        } else if self.enc.compose.is_some() && self.enc.last_fresh.lock().unwrap().elapsed() >= gap {
+            // 会议图层变了、屏幕却没出新画面：按帧率重叠一次（下面最多等 IDLE_GAP，所以图层的变化 33 毫秒内就会看到）
+            self.enc.recompose();
         }
         // 画面静止时也要按 IDLE_GAP 的节奏醒来重发（见下面），所以最多等到下一次该发的时刻
         let idle_wait = IDLE_GAP.saturating_sub(self.enc.last_encode.lock().unwrap().elapsed()).max(Duration::from_millis(1));
@@ -1024,6 +1179,9 @@ impl Drop for VtPipeline {
             }
         }
         *self.enc.last_buffer.lock().unwrap() = None;
+        if let Some(mc) = &self.enc.compose {
+            *mc.last_src.lock().unwrap() = None;
+        }
         // 会话已失效，不会再有回调，可以安全释放输出队列
         unsafe { drop(Arc::from_raw(self.out)) };
     }
@@ -1041,6 +1199,10 @@ extern "C" {
     fn CVPixelBufferPoolCreate(a: CFTypeRef, pool_attrs: CFTypeRef, pb_attrs: CFTypeRef, out: *mut *mut c_void) -> i32;
     fn CVPixelBufferPoolCreatePixelBuffer(a: CFTypeRef, pool: *mut c_void, out: *mut *mut c_void) -> i32;
     fn CVBufferSetAttachment(buf: *mut c_void, key: CFTypeRef, value: CFTypeRef, mode: u32);
+    fn CVBufferPropagateAttachments(src: *mut c_void, dst: *mut c_void);
+    fn CVPixelBufferGetWidth(pb: *mut c_void) -> usize;
+    fn CVPixelBufferGetHeight(pb: *mut c_void) -> usize;
+    fn CVPixelBufferGetPixelFormatType(pb: *mut c_void) -> u32;
     static kCVPixelBufferIOSurfacePropertiesKey: CFTypeRef;
     static kCVPixelBufferPixelFormatTypeKey: CFTypeRef;
     static kCVPixelBufferWidthKey: CFTypeRef;

@@ -586,6 +586,7 @@ onBeforeUnmount(() => {
                 <div v-if="phText(l)" class="ph">{{ phText(l) }}</div>
                 <button class="lbtn lx" title="去掉这个图层" aria-label="去掉这个图层" @pointerdown.stop @click.stop="delLayer(l.id)"><svg class="ic" viewBox="0 0 24 24" v-html="IC.close"></svg></button>
                 <button v-if="l.kind === 'cam'" class="lbtn lr" :title="l.round ? '改成方形' : '改成圆形'" :aria-label="l.round ? '改成方形' : '改成圆形'" @pointerdown.stop @click.stop="setLayer(l.id, { round: !l.round })"><svg class="ic" viewBox="0 0 24 24"><rect v-if="l.round" x="5" y="5" width="14" height="14" rx="2" /><circle v-else cx="12" cy="12" r="7" /></svg></button>
+                <button v-if="l.kind === 'cam' && st.layerMatte" class="lbtn lm" :class="{ on: l.matte }" :title="l.matte ? '保留背景' : '去掉背景（只留人）'" :aria-label="l.matte ? '保留背景' : '去掉背景（只留人）'" @pointerdown.stop @click.stop="setLayer(l.id, { matte: !l.matte })"><svg class="ic" viewBox="0 0 24 24"><circle cx="12" cy="8" r="3.5" /><path d="M5 20c0-3.9 3.1-7 7-7s7 3.1 7 7" /><path v-if="!l.matte" d="M3 3l18 18" /></svg></button>
                 <span class="lh" title="拖动改大小" @pointerdown.stop="startDrag($event, l, 'size')"></span>
               </div>
             </div>
@@ -1003,6 +1004,8 @@ video.mirror{transform:scaleX(-1)}
 .lbtn .ic{width:14px;height:14px}
 .lbtn.lx{right:-12px}
 .lbtn.lr{left:-12px}
+.lbtn.lm{left:-12px;top:auto;bottom:-12px}
+.lbtn.lm.on{background:var(--brand)}
 .lh{position:absolute;right:-8px;bottom:-8px;width:16px;height:16px;border-radius:4px;background:var(--brand);cursor:nwse-resize;display:none;touch-action:none}
 .layer:hover .lbtn,.layer.sel .lbtn,.layer:focus-within .lbtn{display:flex}
 .layer:hover .lh,.layer.sel .lh,.layer:focus-within .lh{display:block}

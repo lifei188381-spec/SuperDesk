@@ -355,7 +355,7 @@ test('会议：原生客户端凭共享码把屏幕推进来（SDP 入口）', {
     await assert.rejects(x.call('companion', { token: 'nope' }), /共享码不对/);
     await assert.rejects(x.call('publish', { sdp: OFFER }), /先凭共享码连进来/);
     const { token } = await b.call('share-token');
-    assert.deepStrictEqual(await x.call('companion', { token, layers: 1 }), { title: 'admin 的会议', name: '小乙' });
+    assert.deepStrictEqual(await x.call('companion', { token, layers: 1, compose: 1, matte: 1 }), { title: 'admin 的会议', name: '小乙' });
     const y = await open();
     await assert.rejects(y.call('companion', { token }), /共享码不对/);
     // 伴随连接不是参会者：订阅、聊天、再进房间都不行
@@ -380,13 +380,13 @@ test('会议：原生客户端凭共享码把屏幕推进来（SDP 入口）', {
     assert.match(sdp, /a=fingerprint:sha-256 [0-9A-F:]{95}/);
     const p1 = await a.ev('produce'), p2 = await a.ev('produce');
     assert.deepStrictEqual([p1.peer, p1.producer.source, p1.producer.kind, p2.producer.source], [jb.me, 'screen', 'video', 'screen-audio']);
-    assert.deepStrictEqual(await b.ev('companion'), { ev: 'companion', on: true, screen: p1.producer.id, layers: true });
+    assert.deepStrictEqual(await b.ev('companion'), { ev: 'companion', on: true, screen: p1.producer.id, layers: true, compose: true, matte: true });
     // 图层：小乙在页面上摆，摆法和图片只转给他自己的客户端；格式不对的不转
     await assert.rejects(a.call('comp-layers', { layers: [] }), /没在用客户端共享/);
-    await b.call('comp-layers', { layers: [{ id: 'c1', kind: 'cam', x: 0.8, y: 2, w: 0.2, round: true, evil: 1 }, { id: 'i1', kind: 'img', img: 'p1', x: -1, y: 0.1, w: 0.3 }, { id: 'bad id', kind: 'img', img: 'p1' }] });
+    await b.call('comp-layers', { layers: [{ id: 'c1', kind: 'cam', x: 0.8, y: 2, w: 0.2, round: true, matte: true, evil: 1 }, { id: 'i1', kind: 'img', img: 'p1', x: -1, y: 0.1, w: 0.3, matte: true }, { id: 'bad id', kind: 'img', img: 'p1' }] });
     assert.deepStrictEqual((await x.ev('layers')).layers, [
-      { id: 'c1', kind: 'cam', x: 0.8, y: 1, w: 0.2, round: true, img: '' },
-      { id: 'i1', kind: 'img', x: 0, y: 0.1, w: 0.3, round: false, img: 'p1' },
+      { id: 'c1', kind: 'cam', x: 0.8, y: 1, w: 0.2, round: true, img: '', matte: true },
+      { id: 'i1', kind: 'img', x: 0, y: 0.1, w: 0.3, round: false, img: 'p1', matte: false },
     ]);
     await assert.rejects(b.call('comp-layers', { layers: [{ id: 'c1', kind: 'cam' }, { id: 'c2', kind: 'cam' }] }), /只能有一个/);
     await assert.rejects(b.call('comp-layers', { layers: Array.from({ length: 9 }, (_, i) => ({ id: 'l' + i, kind: 'cam' })) }), /最多 8 个/);
@@ -430,7 +430,7 @@ test('会议：原生客户端凭共享码把屏幕推进来（SDP 入口）', {
     const x2 = await open();
     await x2.call('companion', { token: t2 });
     await x2.call('publish', { sdp: OFFER });
-    assert.strictEqual((await b.ev('companion')).layers, false);
+    { const ev = await b.ev('companion'); assert.deepStrictEqual([ev.layers, ev.compose, ev.matte], [false, false, false]); }
     // 老客户端（没报 layers）：页面不给摆图层，硬发也不转
     await assert.rejects(b.call('comp-layers', { layers: [] }), /版本太旧/);
     x2.terminate();

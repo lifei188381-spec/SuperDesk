@@ -5,7 +5,8 @@
 //! - 选了应用时，采集只要这几个应用的窗口，别的地方是黑的：
 //!   - macOS：ScreenCaptureKit 本来就能“这块屏上只要这几个应用”（video/mac_vt.rs 建过滤器时用 `capture_pids`）；
 //!   - Windows：照常采整块屏，每帧按当时的窗口叠放把其余部分涂黑（`WinMask`，video/win_mf.rs 的读回流水线里用）。
-//! - 图层（摄像头小窗、图片）是图层子进程的窗口：共享应用时它也算进去，不然叠不上。
+//! - 图层（摄像头小窗、图片）默认在编码前合成进画面（compose/mod.rs），不是窗口；用旧做法（`SUPERDESK_MEET_LAYERS=window`）时
+//!   它们是图层子进程的窗口：共享应用时它也算进去，不然叠不上。
 // 选择面板只由会议窗口用（ui.rs）；不带界面的版本里只有采集那头会用到 capture_pids / WinMask
 #![cfg_attr(not(feature = "ui"), allow(dead_code))]
 use serde_json::{json, Value};
@@ -26,11 +27,14 @@ pub fn targets() -> Value {
     json!({ "screens": screens, "apps": apps })
 }
 
-/// 共享应用时实际要采的进程：选中的 + 图层子进程（有的话）
+/// 共享应用时实际要采的进程：选中的 + 图层子进程（有的话）。
+/// 图层子进程只在旧做法（图层是屏幕上真的窗口）时才要算进来；默认图层由合成器叠进画面（compose/mod.rs），不采它的窗口
 pub fn capture_pids(apps: &[i32]) -> Vec<i32> {
     let mut v = apps.to_vec();
-    if let Some(p) = crate::overlay::child_pid() {
-        v.push(p as i32);
+    if crate::compose::legacy_windows() {
+        if let Some(p) = crate::overlay::child_pid() {
+            v.push(p as i32);
+        }
     }
     v
 }
