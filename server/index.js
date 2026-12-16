@@ -61,7 +61,9 @@ const defaults = {
   proxy: [],
   // 会议（server/meet.js，docs/protocol.md 第 10 节）：要另装可选依赖 mediasoup（npm install mediasoup，Node 22 以上）。
   // port：转发端口，UDP + TCP 都要从路由器转发进来；maxPeers：一个房间最多几人；announcedIp：对外公布的地址，留空用和中继同一个
-  meet: { enabled: true, port: 8770, announcedIp: '', maxPeers: 16, maxRooms: 50, maxUpKbps: 6000, workers: 1 },
+  // record：会议录制（server/record.js，docs/protocol.md 10.9），要另装 FFmpeg，没装就没有录制、其余照常。
+  // keepDays：录像默认保留几天；dir：录像放哪（留空是数据目录下的 recordings/）；其余选项见 record.js 的 DEFAULTS
+  meet: { enabled: true, port: 8770, announcedIp: '', maxPeers: 16, maxRooms: 50, maxUpKbps: 6000, workers: 1, record: { enabled: true, keepDays: 30, dir: '' } },
 };
 let config = defaults;
 if (fs.existsSync(CONFIG_FILE)) {
@@ -432,6 +434,39 @@ function readBodyBuf(req, limit) {
   });
 }
 
+// ---------- 会议录像的播放 ----------
+const htmlEsc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+/** 发 MP4：支持 Range（拖进度条、手机浏览器都要），不缓存 */
+function sendVideo(req, res, f, download) {
+  let st;
+  try { st = fs.statSync(f.path); } catch { res.writeHead(404, { 'Content-Type': 'text/plain' }); return res.end('not found'); }
+  const name = `${String(f.title || '会议录像').replace(/[\\/:*?"<>|\u0000-\u001f]/g, ' ').slice(0, 60)} ${new Date(f.startedAt || st.mtimeMs).toISOString().slice(0, 10)}.mp4`;
+  const head = {
+    'Content-Type': 'video/mp4', 'Accept-Ranges': 'bytes', 'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer',
+    'Content-Disposition': `${download ? 'attachment' : 'inline'}; filename*=UTF-8''${encodeURIComponent(name)}`,
+  };
+  const m = /^bytes=(\d*)-(\d*)$/.exec(String(req.headers.range || ''));
+  let a = 0, b = st.size - 1, code = 200;
+  if (m && (m[1] || m[2])) {
+    if (m[1]) { a = Number(m[1]); if (m[2]) b = Math.min(b, Number(m[2])); } else a = Math.max(0, st.size - Number(m[2]));
+    if (a > b || a >= st.size) { res.writeHead(416, { 'Content-Range': `bytes */${st.size}` }); return res.end(); }
+    code = 206;
+    head['Content-Range'] = `bytes ${a}-${b}/${st.size}`;
+  }
+  head['Content-Length'] = String(b - a + 1);
+  res.writeHead(code, head);
+  if (req.method === 'HEAD') return res.end();
+  fs.createReadStream(f.path, { start: a, end: b }).pipe(res);
+}
+/** 分享链接打开的小页面：只有标题和播放器，不加载任何脚本 */
+function recPage(f, token) {
+  const t = htmlEsc(f.title || '会议录像');
+  const when = new Date(f.startedAt).toLocaleString('zh-CN', { hour12: false });
+  return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex"><title>${t} · 会议录像</title>
+<style>body{margin:0;background:#0e1116;color:#e6e8eb;font:15px/1.6 -apple-system,"PingFang SC","Microsoft YaHei",sans-serif}main{max-width:1100px;margin:0 auto;padding:20px}h1{font-size:20px;margin:0 0 4px}p{color:#9aa3ad;margin:0 0 14px}video{width:100%;max-height:80vh;background:#000;border-radius:8px}a{color:#7cb3ff}</style></head>
+<body><main><h1>${t}</h1><p>${htmlEsc(when)} 的会议录像 · <a href="${token}/file?dl=1">下载</a></p><video src="${token}/file" controls playsinline preload="metadata"></video></main></body></html>`;
+}
+
 /** 所有 HTTP 请求的入口：处理过程中抛出的任何错误都在这里接住（回 400 / 500 并记一条），不让一个坏请求拖垮进程 */
 function serve(req, res) {
   handle(req, res).catch((e) => {
@@ -753,6 +788,21 @@ async function handle(req, res) {
   // 原生客户端“在浏览器里打开控制台”用的是 /?self=设备码
   if (url.pathname === '/' && !framed && /[?&]self=/.test(url.search)) return redirect('console/' + url.search);
   if (url.pathname === '/console') return redirect('console/' + url.search);
+  // 会议录像（server/record.js）：自己播放用签名地址 /rec/file/<编号>?e=&s=（6 小时有效，“我的录像”里要）；
+  // 分享链接 /r/<分享码> 是一个只有播放器的小页面，/r/<分享码>/file 是视频本身
+  const recFile = /^\/rec\/file\/([\w-]{6,40})$/.exec(url.pathname);
+  if (recFile) {
+    const f = recorder && recorder.fileBySig(recFile[1], url.searchParams.get('e'), url.searchParams.get('s'));
+    if (!f) return send(404, '录像不存在，或者播放地址过期了（回“我的录像”里重新打开）', 'text/plain; charset=utf-8', { 'Cache-Control': 'no-store' });
+    return sendVideo(req, res, f, url.searchParams.get('dl') === '1');
+  }
+  const recShare = /^\/r\/([\w-]{20,64})(\/file)?$/.exec(url.pathname);
+  if (recShare) {
+    const f = recorder && recorder.fileByShare(recShare[1]);
+    if (!f) return send(404, '<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>录像</title><p style="font:16px sans-serif;margin:40px">这个分享链接已经失效了（被收回、过期，或者录像已经删除）。</p>', 'text/html; charset=utf-8', { 'Cache-Control': 'no-store' });
+    if (recShare[2]) return sendVideo(req, res, f, url.searchParams.get('dl') === '1');
+    return send(200, recPage(f, recShare[1]), 'text/html; charset=utf-8', { 'Cache-Control': 'no-store', 'Content-Security-Policy': "default-src 'none'; media-src 'self'; style-src 'unsafe-inline'", 'X-Robots-Tag': 'noindex' });
+  }
   // 会议链接 /m/<房间号>：给参会页（控制台同一套构建里的另一个入口）
   const mm = /^\/m\/([a-z0-9]{6,20})$/.exec(url.pathname);
   if (mm) return redirect('../console/meet.html#' + mm[1]);
@@ -2771,7 +2821,17 @@ wssTunnel.on('connection', (ws, req) => {
 });
 
 // ---------- 会议（server/meet.js）：房间 + 转发，信令走 /meet ----------
+// 会议录制（server/record.js）：服务器“不落盘音视频”的明确例外，要装了 FFmpeg、主持人亲手开始才会录
+const recorder = config.meet.enabled === false ? null : require('./record').createRecorder({
+  config: config.meet.record,
+  dataDir: DATA_DIR,
+  secret: data.secret + '.rec',
+  note: (ev, d) => tele.srv(ev, d, 'info', { rate: ev, max: 200 }),
+});
+if (recorder && !recorder.available && config.meet.record && config.meet.record.enabled !== false) console.log('[会议] 没有录制功能：' + recorder.why);
+process.on('exit', () => { try { recorder && recorder.abort(); } catch {} });
 const meet = require('./meet').createMeet({
+  recorder,
   config: config.meet,
   checkToken,
   publicIp: resolvePublicIp,

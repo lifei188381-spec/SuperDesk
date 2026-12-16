@@ -23,6 +23,7 @@ const st = reactive({
   reconnecting: false,
   wantCam: true, wantMic: false, facing: 'user',
   cam: null, mic: null, // 服务器那边的状态：{ id, paused } 或 null
+  rec: false, // 会议正在录制（手机推的声音也会被录下来；摄像头不录）
   preview: null, // 摄像头的画面（自己看）
   needTap: false, // 摄像头 / 麦克风被系统停了，要点一下才能重新打开
   busy: false,
@@ -248,7 +249,7 @@ const info = () => call('phone-info', { bg: document.hidden, facing: st.facing }
 // ---------- 服务器发来的 ----------
 function onEvent(m) {
   if (m.ev === 'state') {
-    st.cam = m.cam; st.mic = m.mic;
+    st.cam = m.cam; st.mic = m.mic; st.rec = !!m.rec;
     // 电脑上（或者主持人）静音了：本地也停发，省上行
     for (const s of ['cam', 'mic']) { const p = prods[s], x = m[s]; if (p && x && p.id === x.id && p.paused !== x.paused) { if (x.paused) p.pause(); else p.resume(); } }
   } else if (m.ev === 'off') {
@@ -401,7 +402,7 @@ const IC = {
       <video v-if="st.preview" v-stream="st.preview" class="pv" :class="{ mirror: st.facing === 'user', dim: !camOn }" autoplay playsinline muted></video>
       <div v-else class="pv none"><p class="muted">没有开摄像头</p></div>
       <header class="top">
-        <b>{{ st.title }}</b>
+        <b>{{ st.title }}<span v-if="st.rec" class="recbadge">● 录制中</span></b>
         <span>以 {{ st.name }} 的名义 · {{ st.hold ? '电脑上的会议页断线了，等它回来…' : st.reconnecting ? '连接断了，正在重新连接…' : [camOn && '画面', micOn && '声音'].filter(Boolean).join('、') ? '正在推' + [camOn && '画面', micOn && '声音'].filter(Boolean).join('、') : '画面和声音都关着' }}</span>
       </header>
       <p v-if="st.tip" class="tip" @click="st.tip = ''">{{ st.tip }}</p>
@@ -441,6 +442,7 @@ html,body,#app{height:100%;margin:0;background:#0e1116;color:#e8ebef}
 .pv.none{display:flex;align-items:center;justify-content:center}
 .top{position:absolute;left:0;right:0;top:0;padding:max(12px,env(safe-area-inset-top)) 16px 26px;background:linear-gradient(rgba(0,0,0,.65),transparent);display:flex;flex-direction:column;gap:2px;font-size:13px}
 .top b{font-size:15px}
+.recbadge{margin-left:8px;padding:1px 8px;border-radius:999px;background:#e53935;color:#fff;font-size:12px;font-weight:600;vertical-align:2px}
 .tip{position:absolute;left:12px;right:12px;top:calc(max(12px,env(safe-area-inset-top)) + 56px);margin:0;padding:9px 12px;border-radius:10px;background:rgba(58,45,16,.92);color:#f5c46a;font-size:13.5px}
 .tip.info{top:auto;bottom:calc(max(14px,env(safe-area-inset-bottom)) + 84px);background:rgba(22,40,63,.92);color:#9cc4ff;text-align:center}
 .tap{position:absolute;inset:0;z-index:5;background:rgba(0,0,0,.75);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;padding:24px}

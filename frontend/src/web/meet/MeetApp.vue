@@ -8,6 +8,7 @@ import {
   st, peek, create, join, leave, endAll, kick, toggleMic, toggleCam, toggleScreen, canShare, setVisible,
   toggleHand, lowerHand, sendChat, openChat, mutePeer, muteAll, setSetting, admit, deny, loadShareDevices, shareVia,
   setCohost, giveHost, setShareControl, requestControl, loadMine, saveMeeting, delMeeting,
+  toggleRecord, loadRecordings, setRecordingKeep, delRecording, retryRecording, shareRecording, recordingUrl, shareLink,
   addCamLayer, addImgLayer, setLayer, delLayer, topLayer, previewOwn,
   showPhoneQr, hidePhoneQr, phoneOff,
 } from './room';
@@ -41,7 +42,7 @@ const name = ref(st.name), pass = ref(''), wantMic = ref(true), wantCam = ref(fa
 async function onHash() {
   const r = roomOfHash();
   if (st.phase === 'room' || st.phase === 'waiting') return;
-  if (!r) { st.phase = 'home'; loadMine(); return; }
+  if (!r) { st.phase = 'home'; loadMine(); loadRecordings(); return; }
   await peek(r);
   // 人已经不少了：默认不开麦进去
   wantMic.value = st.count < 6;
@@ -69,6 +70,28 @@ async function doSched() {
   if (await saveMeeting({ title: sched.value.title, pass: sched.value.pass, start, minutes: sched.value.minutes, waiting: sched.value.waiting })) { schedOpen.value = false; sched.value.title = ''; sched.value.pass = ''; }
 }
 function onDelMeeting(m) { if (confirm(`删除预约的会议“${m.title}”？`)) delMeeting(m.id); }
+// 我的录像：只有发起会议的账号看得到；合成好了能播放、生成分享链接、改保留天数、删除
+const REC_STATUS = { recording: '录制中', queued: '排队合成', composing: '合成中', failed: '没成功' };
+const fmtDur = (sec) => { sec = Math.max(0, Math.round(sec || 0)); const h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60), x = sec % 60, p = (n) => String(n).padStart(2, '0'); return h ? `${h}:${p(m)}:${p(x)}` : `${m}:${p(x)}`; };
+const fmtSize = (b) => (b >= 1e9 ? (b / 1e9).toFixed(1) + ' GB' : Math.max(0.1, b / 1e6).toFixed(1) + ' MB');
+const fmtDay = (t) => { const d = new Date(t); return `${d.getMonth() + 1} 月 ${d.getDate()} 日`; };
+const keepOpts = computed(() => [7, 30, 90, 180, 365].filter((d) => !st.recs || d <= st.recs.maxKeepDays));
+const playing = ref(null); // { title, url }
+async function onPlay(r) { const url = await recordingUrl(r.id); if (url) playing.value = { title: r.title, url }; }
+const copiedRec = ref('');
+async function onShareRec(r) {
+  const x = r.share ? r : await shareRecording(r.id, true, 0);
+  if (!x || !x.share) return;
+  const link = shareLink(x.share.token);
+  try { await navigator.clipboard.writeText(link); copiedRec.value = r.id; setTimeout(() => { copiedRec.value = ''; }, 1800); } catch (e) { st.err = '复制不了，分享链接是：' + link; }
+}
+function onUnshare(r) { if (confirm('收回分享链接？已经发出去的链接会打不开。')) shareRecording(r.id, false); }
+function onDelRec(r) { if (confirm(`删除录像“${r.title}”？删了就找不回来了。`)) delRecording(r.id); }
+// 有在合成的：隔几秒刷新一下进度
+let recPoll = null;
+watch(() => st.phase === 'home' && !!st.recs && st.recs.list.some((r) => r.status !== 'ready' && r.status !== 'failed'), (on) => {
+  clearInterval(recPoll); recPoll = on ? setInterval(loadRecordings, 4000) : null;
+});
 const doJoin = () => join(name.value, pass.value, { mic: wantMic.value, cam: wantCam.value });
 const again = () => { st.ended = ''; st.err = ''; onHash(); };
 const loginUrl = './';
@@ -285,6 +308,15 @@ const phoneLine = computed(() => {
   return (p.label || '手机') + (p.bg ? '：切到了后台，画面暂停了' : used ? '：正在用它的' + used : '：已连上，还没有开始推');
 });
 function pickShare(d) { shareMenu.value = false; if (d) shareVia(d); else toggleScreen(); }
+// 录制：只有主持人能开停；开之前说清楚录什么、谁能看
+function onRecord() {
+  if (st.rec.on) { if (confirm('停止录制？会后会合成一个视频，只有发起会议的账号能在“我的录像”里看。')) toggleRecord(); return; }
+  if (confirm('开始录制？\n\n会录下屏幕共享和所有人的声音（不录摄像头），所有人都会看到“录制中”。\n会后合成一个视频，只有发起会议的账号能在“我的录像”里看，默认保留 30 天。')) toggleRecord();
+}
+const recNow = ref(Date.now());
+let recTick = null;
+watch(() => st.rec.on, (on) => { clearInterval(recTick); recTick = on ? setInterval(() => { recNow.value = Date.now(); }, 1000) : null; recNow.value = Date.now(); }, { immediate: true });
+const recFor = computed(() => (st.rec.on && st.rec.since ? fmtDur((recNow.value - st.rec.since) / 1000) : ''));
 function onEnd() { if (confirm('结束会议？所有人都会被请出去。')) endAll(); }
 function onGive(t) { if (confirm(`把主持人转让给 ${t.name}？你会变回普通成员。`)) { giveHost(t.id); openRow.value = ''; } }
 function onKick(t) { if (confirm(`请 ${t.name} 离开会议？`)) kick(t.id); }
@@ -308,6 +340,7 @@ onBeforeUnmount(() => {
   window.removeEventListener('resize', onResize);
   window.removeEventListener('beforeunload', warnLeave);
   endDrag();
+  clearInterval(recTick); clearInterval(recPoll);
   if (boxWatch) boxWatch.disconnect();
 });
 </script>
@@ -362,6 +395,35 @@ onBeforeUnmount(() => {
           <div class="line"><button class="btn pri">保存</button><button type="button" class="btn" @click="schedOpen = false">取消</button></div>
         </form>
       </section>
+
+      <section v-if="st.logged && st.recs && st.recs.list.length" class="sec mine">
+        <label>我的录像</label>
+        <div v-for="r in st.recs.list" :key="r.id" class="mrow rec">
+          <div class="mt">
+            <b>{{ r.title }}</b>
+            <span>{{ fmtWhen(r.startedAt) }} · {{ fmtDur(r.duration) }}{{ r.status === 'ready' ? ' · ' + fmtSize(r.size) : '' }}{{ r.video ? '' : ' · 只有声音' }}{{ r.speakers.length ? ' · ' + r.speakers.join('、') : '' }}</span>
+            <span v-if="r.status !== 'ready'" :class="r.status === 'failed' ? 'bad' : 'live'">{{ REC_STATUS[r.status] || r.status }}{{ r.status === 'composing' ? ` ${r.progress}%` : '' }}{{ r.error ? '：' + r.error : '' }}</span>
+            <span v-else-if="r.note" class="muted2">{{ r.note }}</span>
+            <span class="muted2">
+              保留到 {{ fmtDay(r.expiresAt) }}（
+              <select :value="r.keepDays" aria-label="保留天数" @change="setRecordingKeep(r.id, +$event.target.value)">
+                <option v-for="d in [...new Set([...keepOpts, r.keepDays])].sort((a, b) => a - b)" :key="d" :value="d">{{ d }} 天</option>
+              </select>）
+              <template v-if="r.share"> · 已分享<button class="lnk" @click="onUnshare(r)">收回</button></template>
+            </span>
+          </div>
+          <button v-if="r.status === 'failed'" class="btn sm" @click="retryRecording(r.id)">重试</button>
+          <button class="btn sm" :disabled="r.status === 'recording'" @click="onDelRec(r)">删除</button>
+          <button v-if="r.status === 'ready'" class="btn sm" @click="onShareRec(r)">{{ copiedRec === r.id ? '已复制' : r.share ? '复制分享链接' : '生成分享链接' }}</button>
+          <button v-if="r.status === 'ready'" class="btn sm pri" @click="onPlay(r)">播放</button>
+        </div>
+      </section>
+    </div>
+    <div v-if="playing" class="qr-wrap" @click.self="playing = null">
+      <div class="player" role="dialog" :aria-label="playing.title">
+        <div class="ph"><strong>{{ playing.title }}</strong><button class="x" aria-label="关闭" @click="playing = null"><svg class="ic" viewBox="0 0 24 24" v-html="IC.close"></svg></button></div>
+        <video :src="playing.url" controls autoplay playsinline preload="metadata"></video>
+      </div>
     </div>
   </main>
 
@@ -371,6 +433,7 @@ onBeforeUnmount(() => {
       <h1>{{ st.title }}</h1>
       <p class="hint">{{ st.start ? `预约在 ${fmtWhen(st.start)} 开始 · ` : '' }}{{ st.count ? `已有 ${st.count} 人在会议里` : '还没有人进来' }}</p>
       <p v-if="st.err" class="err" role="alert">{{ st.err }}</p>
+      <p v-if="st.recLobby" class="rec-note" role="note"><span class="dot"></span>这场会议正在录制：进去后你的声音和你共享的屏幕会被录下来（不录摄像头）。</p>
       <div class="sec">
         <label for="m-name">你的名字</label>
         <input id="m-name" v-model="name" :placeholder="st.logged ? '别人看到的名字（不填就用账号名）' : '别人看到的名字'" maxlength="30" autocomplete="name">
@@ -413,6 +476,7 @@ onBeforeUnmount(() => {
       <svg v-if="st.settings.lock" class="ic" viewBox="0 0 24 24" aria-label="会议已锁定" v-html="IC.lock"></svg>
       <strong class="ttl">{{ st.title }}</strong>
       <span class="muted">{{ all.length }} 人</span>
+      <button v-if="st.rec.on" class="recbadge" :disabled="!iAmHost" :title="iAmHost ? '停止录制' : `${st.rec.by || '主持人'}在录制这场会议：屏幕共享和所有人的声音`" :aria-label="'录制中 ' + recFor" @click="onRecord"><span class="dot"></span>录制中 {{ recFor }}</button>
       <span class="grow"></span>
       <div v-if="!screenStream" class="seg" role="group" aria-label="视图">
         <button :class="{ on: view === 'gallery' }" :aria-pressed="view === 'gallery'" @click="setView('gallery')"><svg class="ic" viewBox="0 0 24 24" v-html="IC.grid"></svg><span>画廊</span></button>
@@ -551,6 +615,8 @@ onBeforeUnmount(() => {
         </div>
         <div v-if="iAmMod" class="host">
           <button class="btn sm" @click="onMuteAll">全员静音</button>
+          <button v-if="iAmHost && (st.canRecord || st.rec.on)" class="btn sm" :class="{ danger: st.rec.on }" :disabled="st.recBusy" @click="onRecord">{{ st.rec.on ? '停止录制' : '开始录制' }}</button>
+          <span v-else-if="iAmHost" class="muted">这台服务器不能录制（没装 FFmpeg 或没开录制）</span>
           <label><input type="checkbox" :checked="st.settings.allowUnmute" @change="setSetting('allowUnmute', $event.target.checked)"> 允许成员自己解除静音</label>
           <label><input type="checkbox" :checked="st.settings.muteOnJoin" @change="setSetting('muteOnJoin', $event.target.checked)"> 进入会议时静音</label>
           <label><input type="checkbox" :checked="st.settings.waiting" @change="setSetting('waiting', $event.target.checked)"> 等候室（放行后才能进）</label>
@@ -653,6 +719,22 @@ onBeforeUnmount(() => {
 .mrow .mt{flex:1;min-width:0;display:flex;flex-direction:column;gap:1px;font-size:12.5px;color:var(--muted)}
 .mrow .mt b{color:var(--fg);font-size:13.5px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .mrow .live{color:var(--ok)}
+.mrow .bad{color:var(--err,#f07070)}
+.mrow .muted2{color:var(--muted);font-size:12px}
+.mrow.rec{flex-wrap:wrap}
+.mrow.rec select{font-size:12px;padding:0 2px;background:transparent;color:inherit;border:none}
+.lnk{background:none;border:none;color:var(--accent,#5b9dff);cursor:pointer;font-size:12px;padding:0 4px}
+.player{background:#111;border-radius:12px;padding:10px;width:min(960px,96vw);display:flex;flex-direction:column;gap:8px}
+.player .ph{display:flex;align-items:center;gap:8px;color:#eee}
+.player .ph strong{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.player video{width:100%;max-height:80vh;background:#000;border-radius:8px}
+.rec-note{display:flex;align-items:center;gap:8px;margin:0 0 12px;padding:8px 12px;border-radius:9px;background:rgba(229,57,53,.12);color:#e53935;font-size:13px;line-height:1.5}
+.dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:#e53935;flex:none}
+.recbadge{display:inline-flex;align-items:center;gap:6px;padding:3px 10px;border-radius:999px;border:none;background:#e53935;color:#fff;font-size:12.5px;font-weight:600;white-space:nowrap;font-variant-numeric:tabular-nums;cursor:pointer}
+.recbadge:disabled{cursor:default;opacity:1}
+.recbadge .dot{background:#fff;animation:recblink 1.6s infinite}
+@keyframes recblink{50%{opacity:.25}}
+.btn.danger{color:#e53935}
 .btn.add{align-self:flex-start}
 .sched{display:flex;flex-direction:column;gap:8px}
 .door select{height:38px;padding:0 8px;border-radius:9px;border:1px solid var(--line);background:var(--input);color:var(--fg);font:inherit}
