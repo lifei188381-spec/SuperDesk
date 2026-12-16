@@ -693,6 +693,7 @@ unsafe extern "system" fn mouse_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESU
 // 右下角一张带程序图标的卡片：标题、每个连接一行（谁 / 在做什么 / 几点开始 / 断开），多个连接时还有“全部断开”。
 // 右上角的按钮把它折成一颗小胶囊（图标 + “远程连接中”），点一下再展开；有新的连接进来会自动展开。
 // 整张卡可以拖着挪位置，挪过以后之后的展开 / 折叠都以右下角为准对齐。
+// 有人“请求连接”（不知道密码，等本机的人同意，见 ask.rs）时也是这张卡片里的一行：谁、核对码，右边“拒绝”“接受”两个按钮。
 // 本进程按物理像素工作（SetProcessDPIAware），尺寸按系统缩放比例放大，高分屏上字才不会小得看不清。
 
 /// 浮窗里的一行：会话号、谁、在做什么、几点开始
@@ -706,6 +707,8 @@ struct IndRow {
     btn: Vec<u16>,
     /// 配对码那一行：第一行的字放大
     big: bool,
+    /// “请求连接”那一行：右边是“拒绝”“接受”两个按钮，没有“断开”
+    ask: bool,
 }
 
 /// 开始时刻（本地时间的 时:分）
@@ -730,6 +733,8 @@ enum IndHit {
     Kick(usize),
     KickAll,
     Toggle,
+    /// “请求连接”那一行的按钮：第几行、是不是“接受”
+    Ask(usize, bool),
 }
 
 // 尺寸（按 96 DPI 的逻辑像素，用时乘缩放比例）
@@ -761,14 +766,29 @@ fn px(v: i32) -> i32 {
 
 /// 浮窗现在的大小（物理像素）
 fn ind_size() -> (i32, i32) {
-    let (n, mini) = UI.with(|u| {
+    let (n, conns, mini) = UI.with(|u| {
         let u = u.borrow();
-        (u.ind_rows.len(), u.ind_collapsed)
+        (u.ind_rows.len(), ind_conns(&u.ind_rows), u.ind_collapsed)
     });
     if mini {
         return (px(IND_MINI_W), px(IND_MINI_H));
     }
-    (px(IND_W), px(IND_HEAD + IND_ROW * n as i32 + if n > 1 { IND_FOOT } else { IND_PAD }))
+    (px(IND_W), px(IND_HEAD + IND_ROW * n as i32 + if conns > 1 { IND_FOOT } else { IND_PAD }))
+}
+
+/// 真正的连接有几个（“请求连接”那一行不算）：两个以上才有“全部断开”
+fn ind_conns(rows: &[IndRow]) -> usize {
+    rows.iter().filter(|r| !r.ask).count()
+}
+
+/// “请求连接”那一行的两个按钮：（拒绝, 接受）
+fn ind_ask_buttons(i: usize) -> (RECT, RECT) {
+    let w = px(IND_W);
+    let top = px(IND_HEAD + IND_ROW * i as i32 + 13);
+    (
+        RECT { left: w - px(14 + 112), top, right: w - px(14 + 58), bottom: top + px(28) },
+        RECT { left: w - px(14 + 54), top, right: w - px(14), bottom: top + px(28) },
+    )
 }
 
 fn rect_has(r: &RECT, x: i32, y: i32) -> bool {
@@ -793,9 +813,9 @@ fn ind_button(i: usize, n: usize) -> RECT {
 }
 
 fn ind_hit(x: i32, y: i32) -> IndHit {
-    let (n, mini) = UI.with(|u| {
+    let (n, mini, asks, conns) = UI.with(|u| {
         let u = u.borrow();
-        (u.ind_rows.len(), u.ind_collapsed)
+        (u.ind_rows.len(), u.ind_collapsed, u.ind_rows.iter().map(|r| r.ask).collect::<Vec<bool>>(), ind_conns(&u.ind_rows))
     });
     if mini {
         // 折起来时整颗胶囊就是“展开”按钮（拖动照样能挪位置，见 WM_MOUSEMOVE）
@@ -805,11 +825,19 @@ fn ind_hit(x: i32, y: i32) -> IndHit {
         return IndHit::Toggle;
     }
     for i in 0..n {
-        if rect_has(&ind_button(i, n), x, y) {
+        if asks[i] {
+            let (deny, accept) = ind_ask_buttons(i);
+            if rect_has(&deny, x, y) {
+                return IndHit::Ask(i, false);
+            }
+            if rect_has(&accept, x, y) {
+                return IndHit::Ask(i, true);
+            }
+        } else if rect_has(&ind_button(i, n), x, y) {
             return IndHit::Kick(i);
         }
     }
-    if n > 1 && rect_has(&ind_button(n, n), x, y) {
+    if conns > 1 && rect_has(&ind_button(n, n), x, y) {
         return IndHit::KickAll;
     }
     IndHit::None
@@ -867,11 +895,14 @@ fn indicator(v: &Value) {
             who: wide(it["who"].as_str().filter(|s| !s.is_empty()).unwrap_or("未知")),
             kind: it["kind"].as_str().unwrap_or("").to_string(),
             since: wide(&match it["until"].as_u64() {
+                // 核对码：对方的屏幕上也有一份，两个人可以核对是不是同一次请求
+                _ if it["ask"] == true => format!(" · 核对码 {}", it["code"].as_str().unwrap_or("")),
                 Some(t) => format!(" · {} 前有效", hhmm(t)),
                 None => format!(" · {} 开始", hhmm(it["since"].as_u64().unwrap_or(0))),
             }),
             btn: wide(it["btn"].as_str().filter(|s| !s.is_empty()).unwrap_or("断开")),
             big: it["pair"] == true,
+            ask: it["ask"] == true,
         })
         .collect();
     let (head, mini) = (v["head"].as_str().unwrap_or("").to_string(), v["mini"].as_str().unwrap_or("").to_string());
@@ -1013,6 +1044,14 @@ unsafe extern "system" fn ind_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                     }
                 }
                 IndHit::KickAll => crate::overlay::emit(json!({ "ev": "kick", "sid": "" })),
+                IndHit::Ask(i, ok) => {
+                    // “请求连接”的回答：行的编号是 ask:<请求号>
+                    if let Some(row) = UI.with(|u| u.borrow().ind_rows.get(i).map(|r| r.sid.clone())) {
+                        if let Some(sid) = row.strip_prefix("ask:") {
+                            crate::overlay::emit(json!({ "ev": "ask", "sid": sid, "ok": ok }));
+                        }
+                    }
+                }
                 IndHit::None => {}
             }
             LRESULT(0)
@@ -1069,6 +1108,7 @@ fn kind_color(kind: &str, dark: bool) -> u32 {
     match kind {
         "控制" => if dark { 0xFF8A80 } else { 0xC62828 },
         "观看" => if dark { 0x7CB8FF } else { 0x1E6FD9 },
+        "请求连接" => if dark { 0xFFB454 } else { 0xB45309 },
         _ => if dark { 0x5FD39A } else { 0x1B8A50 },
     }
 }
@@ -1081,6 +1121,7 @@ unsafe fn paint_indicator(dc: HDC, rc: &RECT) {
         (u.ind_rows.clone(), u.ind_collapsed, u.ind_hover, u.ind_head.clone(), u.ind_mini.clone())
     });
     let n = rows.len();
+    let conns = ind_conns(&rows);
     let fill = |r: &RECT, col: u32| {
         let b = CreateSolidBrush(rgb(col));
         FillRect(dc, r, b);
@@ -1174,7 +1215,7 @@ unsafe fn paint_indicator(dc: HDC, rc: &RECT) {
         // 每个连接一行：上面是谁，下面是在做什么、几点开始；右边“断开”
         for (i, r) in rows.iter().enumerate() {
             let top = px(IND_HEAD + IND_ROW * i as i32);
-            let right = rc.right - px(14 + 64 + 12);
+            let right = rc.right - px(14 + if r.ask { 112 } else { 64 } + 12);
             if i > 0 {
                 fill(&RECT { left: px(14), top, right: rc.right - px(14), bottom: top + px(1).max(1) }, c.line);
             }
@@ -1187,13 +1228,24 @@ unsafe fn paint_indicator(dc: HDC, rc: &RECT) {
             let line = RECT { left: px(14), top: top + px(29), right, bottom: top + px(46) };
             text(&kind, line, kind_color(&r.kind, dark), flags_l);
             text(&r.since, RECT { left: line.left + sz.cx, ..line }, c.muted, flags_l);
+            if r.ask {
+                // 两个按钮：拒绝（悬停变红）、接受（实心的绿色）
+                let (deny, accept) = ind_ask_buttons(i);
+                let on_deny = hover == IndHit::Ask(i, false);
+                round(&deny, px(8), Some(if on_deny { c.btn_hover } else { c.btn }), None);
+                round(&accept, px(8), Some(if hover == IndHit::Ask(i, true) { 0x24963A } else { 0x2FB344 }), None);
+                SelectObject(dc, f_btn.into());
+                text(&wide("拒绝"), deny, if on_deny { c.danger } else { c.text }, DT_CENTER | DT_VCENTER);
+                text(&wide("接受"), accept, 0xFFFFFF, DT_CENTER | DT_VCENTER);
+                continue;
+            }
             let b = ind_button(i, n);
             let on = hover == IndHit::Kick(i);
             round(&b, px(8), Some(if on { c.btn_hover } else { c.btn }), None);
             SelectObject(dc, f_btn.into());
             text(&r.btn, b, if on && !r.big { c.danger } else { c.text }, DT_CENTER | DT_VCENTER);
         }
-        if n > 1 {
+        if conns > 1 {
             let top = px(IND_HEAD + IND_ROW * n as i32);
             fill(&RECT { left: px(14), top, right: rc.right - px(14), bottom: top + px(1).max(1) }, c.line);
             let b = ind_button(n, n);

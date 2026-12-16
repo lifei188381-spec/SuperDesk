@@ -441,6 +441,7 @@ function connectSignal() {
       sigReady = true;
       if (EXT_WAIT && !EMBED.device) showExtStandby();
       // 免登录入口不发设备列表：连上就直接发起（登录的等第一份设备列表，见下面的 devices）
+      anonAsk = !!m.ask;
       if (ANON && m.anon && EMBED.device && !anonTried && !remote.pc) { anonTried = true; embedConnect(); }
       remote.tryResume();
     } else if (m.type === 'plan') {
@@ -543,6 +544,37 @@ const pairAsk = (device, data) => new Promise((ok, fail) => {
 });
 // 连任何设备（自己账号的、管理员也一样）都要先和对方直接核对验证码 / 固定密码（协议第 3.6 节），服务器只转交、看不到密码。
 // 核对通过后 connect 里只带 gp 标记。密码不对时抛的错带 wrong
+// 不知道密码：请坐在那台设备前的人点“接受”（规范 3.5，web/pair.js 的 request）。同意后对方给本控制端记一张通行票，
+// 和核对密码通过一样往下走。等的时候显示核对码（对方屏幕上也有一份，两个人可以核对），可以取消。
+// 免登录入口默认不让用（服务器的 open.ask），那时不显示这个入口
+let anonAsk = false;
+const canAskPeer = () => !!(window.SDPAIR && SDPAIR.request) && (!ANON || anonAsk);
+const pairMore = (sid, ms) => new Promise((ok, fail) => {
+  const t = setTimeout(() => { if (pairWait && pairWait.sid === sid) { pairWait = null; fail(new Error('对方没有应答')); } }, ms);
+  pairWait = { sid, ok: (d) => { clearTimeout(t); pairWait = null; ok(d); } };
+});
+async function guestAsk(device, name) {
+  const ctl = window.SDPAIR && window.SDID && (await SDID.myPub());
+  if (!ctl || !SDPAIR.request) throw new Error('这个浏览器太旧，发不了连接请求');
+  let sid = '', gone = false;
+  const box = askWaitBox(name, () => {
+    // 取消：让对方把询问收起来，这边不再等
+    gone = true;
+    if (sid) sigSend({ type: 'pair', device: device.id, data: { v: 1, k: 'guest', step: 'ask-cancel', sid } });
+    if (pairWait) pairWait.ok({ err: '已取消', code: 'cancel' });
+  });
+  tele('log', 'guest.ask', { device: device.id });
+  try {
+    const r = await SDPAIR.request(ctl, (data) => { sid = data.sid; return gone ? Promise.resolve({ err: '已取消', code: 'cancel' }) : pairAsk(device.id, data); }, pairMore, (w) => box.wait(w.code, w.wait));
+    tele('log', 'guest.ask.ok', { device: device.id });
+    return r;
+  } catch (e) {
+    const err = e || new Error('请求失败');
+    if (gone) err.code = 'cancel';
+    tele('log', 'guest.ask.fail', { device: device.id, code: String(err.code || '') });
+    throw err;
+  } finally { box.close(); }
+}
 async function guestProve(device, pass) {
   const ctl = window.SDPAIR && window.SDID && (await SDID.myPub());
   if (!ctl) throw new Error('这个浏览器太旧，核对不了密码');
@@ -628,7 +660,13 @@ function keepPass(pass, remember) {
 }
 // 问验证码 / 固定密码的小窗（不用 prompt：有的内核不支持，调用直接抛错）。取消返回 null，否则 { pass, remember }。
 // 网页端不记密码，没有“记住”框；客户端的远控窗口有，默认勾不勾由程序给（记住过的、连接时勾了的默认勾上）
-function askPass(name, why) {
+function askPass(name, why, noAsk) {
+  askPass.css();
+  const old = document.getElementById('pass-ask');
+  if (old) old.remove();
+  return askPass.open(name, why, noAsk);
+}
+askPass.css = () => {
   if (!document.getElementById('pass-ask-css')) {
     const css = document.createElement('style');
     css.id = 'pass-ask-css';
@@ -643,11 +681,17 @@ function askPass(name, why) {
 #pass-ask .hint { margin: 10px 0 14px; color: #8b929c; font-size: 12px; line-height: 1.5; }
 #pass-ask .row { display: flex; gap: 8px; justify-content: flex-end; }
 #pass-ask button { height: 32px; padding: 0 14px; border-radius: 8px; border: 1px solid #39414d; background: transparent; color: #e6e9ee; cursor: pointer; width: auto; margin: 0; }
-#pass-ask button[type=submit] { background: #c8102e; border-color: #c8102e; color: #fff; }`;
+#pass-ask button[type=submit] { background: #c8102e; border-color: #c8102e; color: #fff; }
+#pass-ask .row .grow { flex: 1; }
+#pass-ask button.link { border: 0; padding: 0; height: auto; color: #7cb8ff; background: none; font-size: 13px; text-align: left; }
+#pass-ask button.link:hover { text-decoration: underline; }
+#pass-ask .code { margin: 14px 0 6px; font-size: 34px; letter-spacing: 10px; font-weight: 700; text-align: center; font-variant-numeric: tabular-nums; color: #fff; }
+#pass-ask .code:empty { display: none; }
+#pass-ask .wait { margin: 0 0 6px; color: #c9cfd6; line-height: 1.6; }`;
     document.head.append(css);
   }
-  const old = document.getElementById('pass-ask');
-  if (old) old.remove();
+};
+askPass.open = (name, why, noAsk) => {
   return new Promise((done) => {
     const box = document.createElement('div');
     box.id = 'pass-ask';
@@ -655,7 +699,7 @@ function askPass(name, why) {
       + (canKeep() ? '<label><input type="checkbox"> 记住密码</label>' : '')
       + '<p class="hint">验证码在那台设备的 SuperDesk 首页上；人不在跟前时用它的固定密码。同账号的设备也要输。密码只在这里和那台设备之间核对，不经过服务器'
       + (canKeep() ? '' : '，网页端也不记') + '。</p>'
-      + '<div class="row"><button type="button">取消</button><button type="submit">连接</button></div></form>';
+      + '<div class="row">' + (canAskPeer() && !noAsk ? '<button type="button" class="link" id="pass-ask-peer">不知道密码？请对方同意</button>' : '') + '<span class="grow"></span><button type="button" id="pass-ask-cancel">取消</button><button type="submit">连接</button></div></form>';
     box.querySelector('h3').textContent = '连接“' + (name || '这台设备') + '”';
     box.querySelector('.why').textContent = why || '';
     const form = box.querySelector('form'), input = box.querySelector('input[type=password]'), keep = box.querySelector('input[type=checkbox]');
@@ -667,13 +711,44 @@ function askPass(name, why) {
       if (!p) { input.focus(); return; }
       end({ pass: p, remember: !!(keep && keep.checked) });
     };
-    box.querySelector('button[type=button]').onclick = () => end(null);
+    box.querySelector('#pass-ask-cancel').onclick = () => end(null);
+    const peer = box.querySelector('#pass-ask-peer');
+    if (peer) peer.onclick = () => end({ ask: true });
     // 远控舞台在窗口上监听键盘：这里的按键不往外传
     box.addEventListener('keydown', (e) => { e.stopPropagation(); if (e.key === 'Escape') end(null); });
     box.addEventListener('keyup', (e) => e.stopPropagation());
     document.body.append(box);
     setTimeout(() => input.focus(), 0);
   });
+};
+// “等对方同意”的小窗（和问密码的小窗同一个样子）：先是“正在发送请求”，对方弹出询问后显示核对码和倒计时。onCancel：点了取消
+function askWaitBox(name, onCancel) {
+  askPass.css && askPass.css();
+  const old = document.getElementById('pass-ask');
+  if (old) old.remove();
+  const box = document.createElement('div');
+  box.id = 'pass-ask';
+  box.innerHTML = '<form><h3></h3><p class="wait"></p><div class="code" aria-label="核对码"></div><p class="hint"></p><div class="row"><span class="grow"></span><button type="button">取消</button></div></form>';
+  box.querySelector('h3').textContent = '请“' + (name || '这台设备') + '”同意';
+  const wait = box.querySelector('.wait'), code = box.querySelector('.code'), hint = box.querySelector('.hint');
+  wait.textContent = '正在把请求发给对方…';
+  let timer = 0;
+  box.querySelector('form').onsubmit = (e) => e.preventDefault();
+  box.querySelector('button').onclick = () => onCancel();
+  box.addEventListener('keydown', (e) => { e.stopPropagation(); if (e.key === 'Escape') onCancel(); });
+  box.addEventListener('keyup', (e) => e.stopPropagation());
+  document.body.append(box);
+  return {
+    wait(c, secs) {
+      const end = Date.now() + secs * 1000;
+      code.textContent = c;
+      hint.textContent = '对方的屏幕上弹出了询问，上面也有一个核对码。可以让对方念一下：和这里的一样，才说明对方同意的是你这次请求。';
+      const tick = () => { wait.textContent = '等对方同意…（' + Math.max(0, Math.ceil((end - Date.now()) / 1000)) + ' 秒内没人理会自动取消）'; };
+      tick();
+      timer = setInterval(tick, 1000);
+    },
+    close() { clearInterval(timer); box.remove(); },
+  };
 }
 const sigCall = (o) => new Promise((ok, fail) => {
   if (!sig || sig.readyState !== 1) return fail(new Error('没有连上服务器'));
@@ -1301,14 +1376,30 @@ const remote = (() => {
     proving = true;
     const tok = ++proveTok;
     (async () => {
-      let p = pass, why = '', asked = null;
+      let p = pass, why = '', asked = null, noAsk = false;
+      const title = device.remark || device.name || (EMBED && EMBED.name) || device.id;
+      // 没有密码、而且是凭对方同意进来的（上次连接、或者入口上就点了“请对方同意”）：直接再去请对方同意，不先弹密码框
+      let viaAsk = !p && canAskPeer() && !!(device.viaAsk || (EMBED && EMBED.device === device.id && EMBED.ask) || (LAUNCH && LAUNCH.device === device.id && LAUNCH.ask));
       for (;;) {
-        if (!p) {
+        if (!p && !viaAsk) {
           setMsg('');
-          asked = await askPass(device.remark || device.name || (EMBED && EMBED.name) || device.id, why);
+          asked = await askPass(title, why, noAsk);
           if (!asked) { const e = new Error('没有输入验证码或固定密码，已取消'); e.cancel = true; throw e; }
+          if (asked.ask) { viaAsk = true; asked = null; continue; }
           p = asked.pass;
           setMsg('正在核对密码…');
+        }
+        if (viaAsk) {
+          setMsg('');
+          try { await guestAsk(device, title); device.viaAsk = true; setMsg('对方已同意，正在连接…'); break; } catch (e) {
+            // 对方拒绝、没人理、对方不支持、点了取消：回到输密码的小窗并说明原因（走不通的不再给这个入口）
+            viaAsk = false; device.viaAsk = false;
+            if (EMBED) EMBED.ask = false;
+            if (LAUNCH) LAUNCH.ask = false;
+            noAsk = !!(e && e.code === 'noask');
+            why = e && e.code === 'cancel' ? '' : String((e && e.message) || e);
+            continue;
+          }
         }
         try { await guestProve(device.id, p); break; } catch (e) {
           if (!e || !e.wrong || PREVIEW) throw e;
@@ -1317,9 +1408,11 @@ const remote = (() => {
         }
       }
       // 记在这次会话里，自动重连时不用再问；在这里新输的，报回客户端程序（勾了“记住密码”才记在本机）
-      device.pass = p;
-      if (EMBED && EMBED.device === device.id) EMBED.pass = p;
-      if (asked) keepPass(p, asked.remember);
+      if (p) {
+        device.pass = p;
+        if (EMBED && EMBED.device === device.id) EMBED.pass = p;
+        if (asked) keepPass(p, asked.remember);
+      }
     })().then(() => {
       if (tok !== proveTok) return;
       proving = false;

@@ -170,6 +170,9 @@ fn ensure_proc(st: &mut State) -> Result<(), String> {
                 } else if v["ev"] == "hotkey" {
                     log::info!("本机按了紧急解除键：关掉隐私屏、清除笔迹");
                     local_release("被控端本机按了紧急解除键");
+                } else if v["ev"] == "ask" {
+                    // 本机的人在浮窗上回答了“请求连接”（ask.rs）
+                    crate::ask::decide(v["sid"].as_str().unwrap_or_default(), v["ok"] == true);
                 } else if v["ev"] == "kick" {
                     // 本机的人在浮窗上点了“断开”（sid 为空 = 全部断开）
                     crate::viewers::kick(v["sid"].as_str().unwrap_or_default());
@@ -384,13 +387,31 @@ fn rewin(wins: Vec<u32>) {
     let _ = request(json!({ "cmd": "show" }), Duration::from_secs(3));
 }
 
-/// 本机浮窗：列出正在观看 / 控制这台电脑的人；空列表就收起
-pub fn indicator(items: Value) {
+/// 浮窗弹不弹得出来（遮罩子进程起不起得来）。“请求连接”要本机的人回答，弹不出来就得马上告诉对方
+pub fn ready() -> bool {
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        let mut st = ST.lock().unwrap();
+        match ensure_proc(&mut st) {
+            Ok(()) => true,
+            Err(e) => {
+                log::warn!("本机浮窗弹不出来：{e}");
+                false
+            }
+        }
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    false
+}
+
+/// 本机浮窗：列出正在观看 / 控制这台电脑的人，以及等本机回答的“请求连接”（带 ask 的那一行）；空列表就收起。
+/// head / mini：副标题和折起来时的文字，空 = 按连接数写
+pub fn indicator(items: Value, head: &str, mini: &str) {
     #[cfg(any(windows, target_os = "macos"))]
     {
         let mut st = ST.lock().unwrap();
         let list = items.as_array().cloned().unwrap_or_default();
-        let mut cmd = json!({ "cmd": "indicator" });
+        let mut cmd = json!({ "cmd": "indicator", "head": head, "mini": mini });
         let on = !list.is_empty();
         if !on && !st.indicator {
             return;
@@ -405,7 +426,7 @@ pub fn indicator(items: Value) {
         }
     }
     #[cfg(not(any(windows, target_os = "macos")))]
-    let _ = items;
+    let _ = (items, head, mini);
 }
 
 /// 关隐私屏。`only` 给了会话号时，只有它是开隐私屏的那个会话才关

@@ -100,6 +100,10 @@ function askPass(d, mode, view) {
     openRemote(d, mode, p, view);
     return true;
   };
+  const askPeer = () => {
+    if (dd) dd.destroy();
+    openRemote(d, mode, '', view, true);
+  };
   dd = dialog.create({
     title: `连接“${d.title || d.name || fmtCode(d.id)}”`, showIcon: false, positiveText: view ? '观看' : '连接', negativeText: '取消',
     content: () => h('div', { class: 'ask' }, [
@@ -108,6 +112,8 @@ function askPass(d, mode, view) {
         value: v.value, 'onUpdate:value': (x) => { v.value = x; }, autofocus: true, type: 'password', showPasswordOn: 'click', placeholder: '验证码或固定密码',
         inputProps: { autocomplete: 'off', autocapitalize: 'off', spellcheck: false }, onKeydown: (e) => { if (e.key === 'Enter') go(); },
       }),
+      // 不知道密码：进远控页向对方发请求，由坐在那台设备前的人点“接受”
+      h('p', { class: 'ask-peer' }, [h(NButton, { text: true, type: 'primary', onClick: askPeer }, { default: () => '不知道密码？请对方同意' })]),
     ]),
     onPositiveClick: go,
   });

@@ -161,6 +161,34 @@
     }
     throw last;
   }
+  // 当面同意（规范 3.5）：不知道密码时，请坐在那台设备前的人点“接受”。同意后设备给本控制端的公钥记一张通行票，
+  // 和核对密码通过一样。服务器只转交：两边各出一个随机数（控制端先交承诺、后亮出来），连同双方公钥算出 4 位核对码，
+  // 两边屏幕上各显示一份——服务器要是把人换了（换公钥），两边的核对码就对不上。和被控端 native/src/ask.rs 逐字节一致
+  async function askCommit(sid, ctl, n) { return b64(await digest('SHA-256', te('sd1-ask-c\n' + sid + '\n' + ctl + '\n' + n))); }
+  async function askCode(sid, ctl, dev, nc, nd) {
+    var h = await digest('SHA-256', te('sd1-ask-s\n' + sid + '\n' + ctl + '\n' + dev + '\n' + nc + '\n' + nd));
+    return ('000' + ((h[0] * 16777216 + h[1] * 65536 + h[2] * 256 + h[3]) % 10000)).slice(-4);
+  }
+  // ask(data) 发一条并等应答；wait(sid, 毫秒) 不发、只等设备再回一条；onWait({code, wait, sid}) 在对方弹出询问时调用。
+  // 同意返回 { dev, code }；拒绝、超时、对方不支持时抛错，e.code 是 denied / timeout / noask / busy
+  async function request(ctl, ask, wait, onWait) {
+    var sid = b64(crypto.getRandomValues(new Uint8Array(16))), nc = b64(crypto.getRandomValues(new Uint8Array(16)));
+    var bad = function (m, dflt) { var e = new Error(String((m && m.err) || dflt)); e.code = (m && m.code) || ''; return e; };
+    var a = await ask({ v: 1, k: 'guest', step: 'ask', sid: sid, ctl: ctl, c: await askCommit(sid, ctl, nc) });
+    // 老版本的设备不认识这一步，回的是“消息格式不对”
+    if (!a || a.err || a.step !== 'ask') { var e0 = bad(a, '对方的设备不支持请求连接'); if (!e0.code) { e0.code = 'noask'; e0.message = '对方的设备不支持请求连接（版本太旧），请输入验证码或固定密码'; } throw e0; }
+    var dev = String(a.dev || ''), nd = String(a.n || '');
+    if (!/^[A-Za-z0-9_-]{43}$/.test(dev) || !/^[A-Za-z0-9_-]{16,64}$/.test(nd)) throw new Error('应答格式不对');
+    var code = await askCode(sid, ctl, dev, nc, nd);
+    var r = await ask({ v: 1, k: 'guest', step: 'ask-open', sid: sid, n: nc });
+    if (r && r.step === 'ask-wait') {
+      var secs = Math.min(Math.max(Number(r.wait) || 60, 5), 300);
+      if (onWait) onWait({ code: code, wait: secs, sid: sid });
+      try { r = await wait(sid, (secs + 10) * 1000); } catch (e) { r = { err: '对方一直没有应答', code: 'timeout' }; }
+    }
+    if (!r || r.step !== 'ask-done' || r.ok !== true) throw bad(r, '对方没有同意');
+    return { dev: dev, code: code };
+  }
   // 设备那一侧（被控端在 Rust 里实现同样的步骤；这里给测试和以后的网页被控端用）
   async function respond(device, code, dev, m, _y) { return respondAs('pair', normCode(code), device, dev, m, _y); }
   async function respondAs(label, secret, device, dev, m, _y) {
@@ -172,6 +200,6 @@
     return { msg: { v: 1, step: 2, sid: m.sid, dev: dev, y: b64(yd), mac: b64(c.dev) }, expect: b64(c.ctl) };
   }
 
-  window.SDPAIR = { begin: begin, answer: answer, respond: respond, normCode: normCode, guest: guest, beginAs: beginAs, respondAs: respondAs,
+  window.SDPAIR = { begin: begin, answer: answer, respond: respond, normCode: normCode, guest: guest, beginAs: beginAs, respondAs: respondAs, request: request, askCommit: askCommit, askCode: askCode,
     _r255: { encode: encode, decode: decode, fromUniform: fromUniform, mul: mul, add: add, base: function () { return decode(unb64('4vKuCmq8TnGohKlhxQBRX1jjC2qlgt2NtqZZReCNLXY')); }, consts: { D: D, SQRT_M1: SQRT_M1, SQRT_AD_MINUS_ONE: SQRT_AD_MINUS_ONE, INVSQRT_A_MINUS_D: INVSQRT_A_MINUS_D, ONE_MINUS_D_SQ: ONE_MINUS_D_SQ, D_MINUS_ONE_SQ: D_MINUS_ONE_SQ, P: P } } };
 })();

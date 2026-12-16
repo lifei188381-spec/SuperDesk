@@ -105,12 +105,19 @@ class Controller extends Peer {
     c.anon = ok.anon === true;
     c.user = ok.user || null;
     c.asks = new Map();
+    c.early = new Map();
     c.waiting = [];
     c._attach(ws, ok);
     return c;
   }
   _message(m) {
     if (m.type === 'pair' && m.data && this.asks.has(m.data.sid)) { this.asks.get(m.data.sid)(m.data); return true; }
+    // 当面同意的结果可能紧跟着“已弹出”那一条到（同一批数据里），这时还没人在等：先留着，wait() 来了再给
+    if (m.type === 'pair' && m.data && typeof m.data.sid === 'string' && typeof m.data.step === 'string' && m.data.step.startsWith('ask')) {
+      this.early.set(m.data.sid, m.data);
+      if (this.early.size > 8) this.early.delete(this.early.keys().next().value);
+      return true;
+    }
     if (m.type === 'session' || m.type === 'error') { const w = this.waiting.shift(); if (w) { w(m); return true; } }
     if (m.type === 'devices') { this.devices = m.list || []; this.emit('devices', this.devices); return true; }
     return false;
@@ -124,6 +131,24 @@ class Controller extends Peer {
       this.send({ type: 'pair', device: String(device), data });
     });
   }
+  /** 不发消息，只等设备再回一条同一个 sid 的 pair 应答（当面同意的结果是隔一会儿才来的第二条） */
+  wait(sid, ms = 70000) {
+    return new Promise((resolve, reject) => {
+      if (this.early.has(sid)) { const d = this.early.get(sid); this.early.delete(sid); return resolve(d); }
+      const done = (f, v) => { clearTimeout(timer); this.asks.delete(sid); f(v); };
+      const timer = setTimeout(() => done(reject, new Error('设备没有应答')), ms);
+      this.asks.set(sid, (d) => done(resolve, d));
+    });
+  }
+  /**
+   * 不知道密码：请设备前的人同意（规范 3.5）。onWait({code, wait, sid}) 在设备弹出询问时调用，code 要显示给用户，
+   * 让两边的人核对。同意后和 verify 一样可以 connect。设备公钥没经过密码确认，这里不钉。
+   */
+  request(device, { onWait } = {}) {
+    return access.request(this.key.pub, (d) => this.ask(device, d), (sid, ms) => this.wait(sid, ms), { onWait });
+  }
+  /** 取消一次还在等的请求 */
+  cancelRequest(device, sid) { this.send({ type: 'pair', device: String(device), data: access.requestCancel(sid) }); }
   /** 和设备核对验证码 / 固定密码。通过后把设备公钥钉住（它是用密码确认过的） */
   async verify(device, pass) {
     const r = await access.verify(device, pass, this.key.pub, (d) => this.ask(device, d));
@@ -192,6 +217,7 @@ class Device extends Peer {
    * @param {string} [o.secret] 注册口令；不给随机取（要和设备码一起存下来，下次带同一个）
    * @param {object} [o.key]    身份密钥；不给新生成
    * @param {string} [o.code]   验证码；o.fixed = {salt, hash} 固定密码；o.acctOnly 仅同账号
+   * @param {(q: {who, code, sid, wait}) => Promise<boolean>} [o.onAsk] 当面同意（规范 3.5）：弹出询问、等本机的人点接受 / 拒绝。给了才报 ask1
    * @param {string[]} [o.caps] 另外要报的能力位（gpake1、norelay 总是报）
    * @param {string[]} [o.rawCaps] 原样报这些能力位（只给测试装旧版本用）；o.ident = false 不带身份证明
    * @param {object} [o.extra]  注册消息里另外要带的字段（规范之外的，如 os、arch）
@@ -203,7 +229,7 @@ class Device extends Peer {
     this.key = o.key || identity.key();
     this.id = o.id || String(100000000 + crypto.randomInt(900000000));
     this.secret = o.secret || crypto.randomBytes(24).toString('base64url');
-    this.gate = new access.Gate({ id: this.id, pub: this.key.pub, code: o.code, fixed: o.fixed, acctOnly: o.acctOnly, onCode: (c) => this.emit('code', c) });
+    this.gate = new access.Gate({ id: this.id, pub: this.key.pub, code: o.code, fixed: o.fixed, acctOnly: o.acctOnly, onCode: (c) => this.emit('code', c), onAsk: o.onAsk, onAskEnd: o.onAskEnd });
   }
   /** 注册上线。设备码被占用时自动换一个再试（最多 5 次） */
   async start() {
@@ -212,7 +238,7 @@ class Device extends Peer {
       try {
         const { ws, ok } = await enter(o.ws, {
           type: 'host', key: o.hostKey, id: this.id, secret: this.secret, name: o.name || 'SuperDesk SDK', platform: o.platform || process.platform, version: o.version || '0.0.0',
-          caps: o.rawCaps || [...new Set(['gpake1', 'norelay', ...(o.caps || [])])], ...(o.ident === false ? {} : { ident: identity.registerProof(this.key, this.id) }), ...(o.reach ? { reach: o.reach } : {}), ...(o.extra || {}),
+          caps: o.rawCaps || [...new Set(['gpake1', 'norelay', ...(o.onAsk ? ['ask1'] : []), ...(o.caps || [])])], ...(o.ident === false ? {} : { ident: identity.registerProof(this.key, this.id) }), ...(o.reach ? { reach: o.reach } : {}), ...(o.extra || {}),
         });
         this.okMsg = ok;
         this._attach(ws, ok);
@@ -233,7 +259,11 @@ class Device extends Peer {
   }
   _message(m) {
     if (m.type === 'pair') {
-      if (m.data && m.data.k === 'guest') this.send({ type: 'pair', to: m.from, data: this.gate.handle(m.data, { acct: m.acct === true, who: m.who }) });
+      if (m.data && m.data.k === 'guest') {
+        const reply = (data) => this.send({ type: 'pair', to: m.from, data });
+        const r = this.gate.handle(m.data, { acct: m.acct === true, who: m.who, reply });
+        if (r) reply(r);
+      }
       return true;
     }
     if (m.type === 'session') {

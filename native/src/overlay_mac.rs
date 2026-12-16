@@ -966,6 +966,7 @@ fn install_hotkey() {
 // 屏幕右下角一张带程序图标的卡片：标题、每个连接一行（谁 / 在做什么 / 几点开始 / 断开），多个连接时还有“全部断开”。
 // 右上角的按钮把它折成一颗小胶囊（图标 + “远程连接中”），点一下再展开；有新的连接进来会自动展开。
 // 卡片可以拖着挪位置，展开 / 折叠时以右下角为准对齐。
+// 有人“请求连接”（不知道密码，等本机的人同意，见 ask.rs）时也是这张卡片里的一行：谁、核对码，右边“拒绝”“接受”两个按钮。
 
 /// 浮窗的状态：面板、每一行的会话号（按钮 tag 是下标；-1 全部断开，-2 折叠 / 展开）、原始条目、折起来没有
 #[derive(Default)]
@@ -985,6 +986,9 @@ thread_local! {
 
 const TAG_ALL: isize = -1;
 const TAG_TOGGLE: isize = -2;
+/// “请求连接”那一行的两个按钮：接受是 TAG_ACCEPT + 行下标，拒绝是 TAG_DENY + 行下标
+const TAG_ACCEPT: isize = 1000;
+const TAG_DENY: isize = 2000;
 
 /// 按钮点击的接收者：运行时建一个只有 `click:` 方法的类
 fn click_target() -> Retained<AnyObject> {
@@ -1007,8 +1011,17 @@ fn click_target() -> Retained<AnyObject> {
             });
             return;
         }
+        if tag >= TAG_ACCEPT {
+            // “请求连接”的回答：行的编号是 ask:<请求号>
+            let ok = tag < TAG_DENY;
+            let row = IND.with(|i| i.borrow().sids.get((tag - if ok { TAG_ACCEPT } else { TAG_DENY }) as usize).cloned().unwrap_or_default());
+            if let Some(sid) = row.strip_prefix("ask:") {
+                crate::overlay::emit(json!({ "ev": "ask", "sid": sid, "ok": ok }));
+            }
+            return;
+        }
         let sid = if tag < 0 { String::new() } else { IND.with(|i| i.borrow().sids.get(tag as usize).cloned().unwrap_or_default()) };
-        if tag >= 0 && sid.is_empty() {
+        if tag >= 0 && (sid.is_empty() || sid.starts_with("ask:")) {
             return;
         }
         crate::overlay::emit(json!({ "ev": "kick", "sid": sid }));
@@ -1174,6 +1187,7 @@ fn kind_color(kind: &str, dark: bool) -> u32 {
     match kind {
         "控制" => if dark { 0xFF8A80 } else { 0xC62828 },
         "观看" => if dark { 0x7CB8FF } else { 0x1E6FD9 },
+        "请求连接" => if dark { 0xFFB454 } else { 0xB45309 },
         _ => if dark { 0x5FD39A } else { 0x1B8A50 },
     }
 }
@@ -1224,8 +1238,10 @@ fn layout_indicator() {
         (i.head.clone(), i.mini.clone())
     });
     let n = items.len();
+    // 真正的连接有几个（“请求连接”那一行不算）：两个以上才有“全部断开”
+    let conns = items.iter().filter(|it| it["ask"] != true).count();
     let dark = crate::overlay::ui_dark();
-    let (w, h) = if collapsed { (IND_MINI_W, IND_MINI_H) } else { (IND_W, IND_HEAD + IND_ROW * n as f64 + if n > 1 { 48.0 } else { 8.0 }) };
+    let (w, h) = if collapsed { (IND_MINI_W, IND_MINI_H) } else { (IND_W, IND_HEAD + IND_ROW * n as f64 + if conns > 1 { 48.0 } else { 8.0 }) };
     let (c_bg, c_border, c_title, c_text, c_muted, c_line) =
         if dark { (0x1A1D23u32, 0x343A45u32, 0xFFFFFFu32, 0xE6E9EEu32, 0x8B94A3u32, 0x2A2F38u32) } else { (0xFFFFFF, 0xDCD8D4, 0x1A1C20, 0x24262B, 0x6B7280, 0xECE9E6) };
     unsafe {
@@ -1349,7 +1365,9 @@ fn layout_indicator() {
                     add_layer(&hline(14.0, top, w - 28.0, c_line));
                 }
                 let who = it["who"].as_str().filter(|s| !s.is_empty()).unwrap_or("未知");
-                let tw = w - 14.0 - 64.0 - 26.0;
+                // “请求连接”那一行右边是两个按钮，文字让出更多地方
+                let asking = it["ask"] == true;
+                let tw = if asking { w - 14.0 - 112.0 - 22.0 } else { w - 14.0 - 64.0 - 26.0 };
                 // 配对码那一行：第一行的字放大
                 let big = it["pair"] == true;
                 add(&label(who, if big { 17.0 } else { 13.0 }, if big { 0.5 } else { 0.3 }, &ns_rgb(c_text, 1.0), rect(14.0, top - if big { 30.0 } else { 28.0 }, tw, if big { 23.0 } else { 19.0 })));
@@ -1359,10 +1377,18 @@ fn layout_indicator() {
                 let kf: CGRect = msg_send![&kl, frame];
                 add(&kl);
                 let rest = match it["until"].as_u64() {
+                    // 核对码：对方的屏幕上也有一份，两个人可以核对是不是同一次请求
+                    _ if asking => format!(" · 核对码 {}", it["code"].as_str().unwrap_or("")),
                     Some(t) => format!(" · {} 前有效", hhmm(t)),
                     None => format!(" · {} 开始", hhmm(it["since"].as_u64().unwrap_or(0))),
                 };
                 add(&label(&rest, 12.0, 0.0, &ns_rgb(c_muted, 1.0), rect(14.0 + kf.size.width, top - 45.0, (tw - kf.size.width).max(10.0), 16.0)));
+                if asking {
+                    // 默认按钮不设：回车、空格都不会误点成“接受”
+                    add(&button("拒绝", TAG_DENY + i as isize, &target, rect(w - 14.0 - 112.0, top - 13.0 - 28.0, 54.0, 28.0)));
+                    add(&button("接受", TAG_ACCEPT + i as isize, &target, rect(w - 14.0 - 54.0, top - 13.0 - 28.0, 54.0, 28.0)));
+                    continue;
+                }
                 let b = button(it["btn"].as_str().filter(|s| !s.is_empty()).unwrap_or("断开"), i as isize, &target, rect(w - 14.0 - 64.0, top - 13.0 - 28.0, 64.0, 28.0));
                 let responds: bool = msg_send![&b, respondsToSelector: objc2::sel!(setHasDestructiveAction:)];
                 if responds && !big {
@@ -1370,7 +1396,7 @@ fn layout_indicator() {
                 }
                 add(&b);
             }
-            if n > 1 {
+            if conns > 1 {
                 add_layer(&hline(14.0, 48.0, w - 28.0, c_line));
                 add(&button("全部断开", TAG_ALL, &target, rect(w - 14.0 - 100.0, 9.0, 100.0, 30.0)));
             }

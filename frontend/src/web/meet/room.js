@@ -14,17 +14,21 @@ const lsPut = (k, v) => { try { localStorage.setItem(k, v); } catch (e) {} };
 
 export const st = reactive({
   phase: 'home', // home 没带房间号 / lobby 进门前 / waiting 等主持人放行 / room 会议中 / ended 结束了
-  room: '', title: '', needPass: false, count: 0, max: 0,
+  room: '', title: '', needPass: false, count: 0, max: 0, start: 0,
+  mine: null, // 我的会议：{ personal, list }（登录了才有）
   err: '', ended: '', busy: false,
   logged: !!lsGet('sd_token'),
   name: lsGet('sd_meet_name'),
-  me: '', host: '', speaker: '', lastSpeaker: '',
+  me: '', host: '', cohost: false, speaker: '', lastSpeaker: '',
   settings: { lock: false, waiting: false, allowUnmute: true, muteOnJoin: false },
   peers: [], // 别人：{ id, name, host, acct, hand, cam, hasCam, screen, mic, micPaused, spoke }（cam / screen 是 MediaStream）
   waiting: [], // 等着进来的人（只有主持人收得到）：{ id, name }
   chat: [], unread: 0, chatOpen: false, // 聊天：{ from, name, text, t, me }
   hand: false,
   mic: false, micBusy: false, cam: null, camBusy: false, screen: null, screenBusy: false,
+  viaClient: false, // 正在由自己账号下的一台客户端替自己共享屏幕
+  shareCtl: false, // 用客户端共享时：允许别人请求控制那台电脑
+  shareDevices: [], // 能替自己共享的设备：{ id, name, platform }
   reconnecting: false,
   tip: '',
 });
@@ -74,7 +78,7 @@ export async function peek(room) {
   st.room = room;
   try {
     const r = await call('peek', { room });
-    Object.assign(st, { title: r.title, needPass: r.pass, count: r.n, max: r.max, phase: 'lobby' });
+    Object.assign(st, { title: r.title, needPass: r.pass, count: r.n, max: r.max, start: r.start || 0, phase: 'lobby' });
   } catch (e) { st.phase = 'home'; st.err = e.message; }
 }
 export async function create(title, pass) {
@@ -108,7 +112,7 @@ function transportOf(info, dir) {
 }
 const peerOf = (id) => st.peers.find((x) => x.id === id);
 function addPeer(p) {
-  const x = reactive({ id: p.id, name: p.name, host: !!p.host, acct: !!p.acct, hand: !!p.hand, cam: null, hasCam: false, screen: null, mic: false, micPaused: false, spoke: 0 });
+  const x = reactive({ id: p.id, name: p.name, host: !!p.host, cohost: !!p.cohost, ctl: p.ctl || '', acct: !!p.acct, hand: !!p.hand, cam: null, hasCam: false, screen: null, mic: false, micPaused: false, spoke: 0 });
   x.prods = markRaw({}); // 对方在发的：source -> producer id
   st.peers.push(x);
   for (const pr of p.producers || []) onProduce(x, pr);
@@ -203,7 +207,15 @@ function onEvent(m) {
     st.speaker = m.peer || '';
     const p = peerOf(m.peer);
     if (p) { p.spoke = Date.now(); st.lastSpeaker = p.id; }
-  } else if (m.ev === 'host') { st.host = m.peer; for (const p of st.peers) p.host = p.id === m.peer; if (m.peer !== st.me) st.waiting = []; }
+  } else if (m.ev === 'host') {
+    st.host = m.peer;
+    for (const p of st.peers) { p.host = p.id === m.peer; if (p.host) p.cohost = false; }
+    if (m.peer === st.me) st.cohost = false;
+    else if (!st.cohost) st.waiting = [];
+  } else if (m.ev === 'cohost') {
+    if (m.peer === st.me) { st.cohost = !!m.on; if (!m.on) st.waiting = []; st.tip = m.on ? '主持人把你设成了联席主持人' : ''; }
+    else { const p = peerOf(m.peer); if (p) p.cohost = !!m.on; }
+  } else if (m.ev === 'screen-ctl') { const p = peerOf(m.peer); if (p) p.ctl = m.device || ''; }
   else if (m.ev === 'settings') st.settings = m.settings;
   else if (m.ev === 'waiting') st.waiting = m.list || [];
   else if (m.ev === 'hand') { if (m.peer === st.me) st.hand = !!m.on; else { const p = peerOf(m.peer); if (p) p.hand = !!m.on; } }
@@ -213,6 +225,12 @@ function onEvent(m) {
     if (!st.chatOpen && m.from !== st.me) st.unread++;
   } else if (m.ev === 'force-mute') {
     if (producers.mic && st.mic) { producers.mic.pause(); st.mic = false; st.tip = '主持人把你静音了'; }
+  } else if (m.ev === 'companion') {
+    st.viaClient = !!m.on;
+    st.shareCtl = false;
+    if (m.on) st.tip = '';
+    else if (m.refused) st.tip = m.reason || '那台电脑上没有允许共享';
+    else if (m.reason && m.reason !== '已停止共享') st.tip = '客户端的共享停了：' + m.reason;
   } else if (m.ev === 'admitted') { if (st.phase === 'waiting') enter(m.data).catch((e) => { st.phase = 'lobby'; st.err = e.message; }); }
   else if (m.ev === 'closed') {
     if (st.phase === 'waiting') { st.phase = 'ended'; st.ended = m.reason || '会议结束了'; quitting = true; }
@@ -228,7 +246,7 @@ async function enter(r) {
   sendT = transportOf(await call('transport', { dir: 'send' }), 'send');
   recvT = transportOf(await call('transport', { dir: 'recv' }), 'recv');
   if (!st.name) st.name = r.name || '';
-  Object.assign(st, { me: r.me, title: r.title, host: r.host, speaker: r.speaker || '', settings: r.settings || st.settings, phase: 'room', peers: [], waiting: [], reconnecting: false });
+  Object.assign(st, { me: r.me, title: r.title, host: r.host, cohost: !!r.cohost, speaker: r.speaker || '', settings: r.settings || st.settings, phase: 'room', peers: [], waiting: [], reconnecting: false });
   for (const p of r.peers) addPeer(p);
   log('join', { n: r.peers.length + 1 });
   // 人多、或者主持人设了入会静音：不自动开麦
@@ -272,7 +290,7 @@ async function reconnect() {
   st.reconnecting = true;
   const micOn = st.mic;
   dropRemote();
-  st.peers = []; st.speaker = ''; st.waiting = [];
+  st.peers = []; st.speaker = ''; st.waiting = []; st.viaClient = false;
   log('reconnect', {}, 'warn');
   for (const wait of [500, 1000, 2000, 3000, 5000, 5000, 5000, 8000, 8000]) {
     await new Promise((r) => setTimeout(r, wait));
@@ -366,6 +384,7 @@ export async function toggleCam() {
 export const canShare = () => !!(navigator.mediaDevices && navigator.mediaDevices.getDisplayMedia);
 export async function toggleScreen() {
   if (st.screenBusy || st.reconnecting) return;
+  if (st.viaClient) { act('companion-stop'); return; }
   st.screenBusy = true;
   try {
     if (producers.screen) { await unpublish('screen'); await unpublish('screen-audio'); st.screen = null; return; }
@@ -387,6 +406,56 @@ export async function toggleScreen() {
   } finally { st.screenBusy = false; }
 }
 
+// ---------- 用客户端共享屏幕 ----------
+// 自己账号名下在线的客户端可以替自己把那台电脑的屏幕（带系统声音）推进会议：文字比浏览器共享清楚。
+// 这边只是叫一声，推不推要那台电脑前的人在弹窗上点允许
+export async function loadShareDevices() {
+  if (!st.logged) { st.shareDevices = []; return []; }
+  try { st.shareDevices = (await call('share-devices')).list || []; } catch (e) { st.shareDevices = []; }
+  return st.shareDevices;
+}
+export async function shareVia(d) {
+  if (st.peers.some((p) => p.screen) || st.screen) { st.tip = '已经有人在共享屏幕，等对方停了再共享'; return; }
+  try {
+    await call('share-via', { device: d.id });
+    st.tip = `已经通知“${d.name}”，在那台电脑上点“允许”后开始共享`;
+    // 那边没人点：过了时限把提示收掉
+    setTimeout(() => { if (/点“允许”后开始共享/.test(st.tip)) st.tip = '那台电脑上没有人点允许，共享没有开始'; }, 75000);
+  } catch (e) { st.tip = e.message; }
+}
+
+export async function setShareControl(on) {
+  try { await call('share-control', { on }); st.shareCtl = on; } catch (e) { st.tip = e.message; }
+}
+// 请求控制别人用客户端共享的那台电脑：开远控页，进去直接发“请求连接”，由坐在那台电脑前的人点接受（规范 3.5）。
+// 参数的带法和控制台开远控页一样（sig.js 的 openRemote）：放进 localStorage，地址 # 后面带它的钥匙
+export function requestControl(p) {
+  if (!p.ctl) return;
+  if (!st.logged) { st.tip = '要先登录账号，才能请求控制别人的电脑'; return; }
+  const key = 'sd_launch_' + Math.random().toString(36).slice(2, 12);
+  const obj = { sd: 'launch', device: p.ctl, name: p.name + ' 共享的电脑', mode: 'office', pass: '', view: false, ask: true, tab: 'new' };
+  try { localStorage.setItem(key, JSON.stringify({ at: Date.now(), p: obj })); } catch (e) {}
+  let w = null;
+  try { w = window.open(new URL('../remote.html?go=1', location.href).href + '#l=' + key + '&t=new', '_blank'); } catch (e) {}
+  if (w) { try { w.name = JSON.stringify(obj); } catch (e) {} log('ask-control', {}); }
+  else st.tip = '浏览器拦住了新窗口，允许弹出窗口后再试';
+}
+
+// ---------- 我的会议：个人会议号、预约 ----------
+const token = () => lsGet('sd_token');
+export async function loadMine() {
+  if (!st.logged) return;
+  try { st.mine = await call('my-meetings', { token: token() }); } catch (e) { st.mine = null; if (/登录/.test(e.message)) st.logged = false; }
+}
+export async function saveMeeting(m) {
+  st.err = '';
+  try { await call('meeting-save', { token: token(), ...m }); await loadMine(); return true; } catch (e) { st.err = e.message; return false; }
+}
+export async function delMeeting(id) {
+  try { await call('meeting-del', { token: token(), id }); } catch (e) { st.err = e.message; }
+  await loadMine();
+}
+
 // ---------- 举手、聊天、主持人的操作 ----------
 export const toggleHand = () => act('hand', { on: !st.hand });
 export const lowerHand = (id) => act('hand', { peer: id, on: false });
@@ -394,6 +463,8 @@ export function sendChat(text) { text = String(text || '').trim(); return text ?
 export function openChat(on) { st.chatOpen = on; if (on) st.unread = 0; }
 export const kick = (id) => act('kick', { peer: id });
 export const mutePeer = (id) => act('mute', { peer: id });
+export const setCohost = (id, on) => act('cohost', { peer: id, on });
+export const giveHost = (id) => act('host-give', { peer: id });
 export const muteAll = () => act('mute', { all: true });
 export const setSetting = (k, v) => act('set', { [k]: v });
 export const admit = (id) => act('admit', id ? { peer: id } : { all: true });
@@ -405,7 +476,7 @@ function finish(reason) {
   quitting = true;
   dropRemote();
   for (const k of Object.keys(local)) { try { local[k].stop(); } catch (e) {} delete local[k]; }
-  Object.assign(st, { peers: [], waiting: [], chat: [], unread: 0, chatOpen: false, hand: false, mic: false, cam: null, screen: null, speaker: '', lastSpeaker: '', tip: '', reconnecting: false });
+  Object.assign(st, { peers: [], waiting: [], chat: [], unread: 0, chatOpen: false, hand: false, mic: false, cam: null, screen: null, viaClient: false, shareCtl: false, shareDevices: [], cohost: false, speaker: '', lastSpeaker: '', tip: '', reconnecting: false });
   st.phase = 'ended'; st.ended = reason;
   log('end', { reason });
   if (ws) { try { ws.close(); } catch (e) {} }

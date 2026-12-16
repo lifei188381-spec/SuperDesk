@@ -10,6 +10,7 @@
 //! 密码怎么核对（协议 docs/protocol.md 第 3.6 节）：控制端和本机经服务器跑一轮 CPace（pake.rs，用途 guest），
 //! 密码本身不经过服务器。核对通过后给这个控制端的公钥记一张 60 秒内有效、只能用一次的“通行票”，
 //! 随后它发起会话、回 answer 时凭身份签名兑掉这张票（identity::check_answer）。没有票的会话一律拒绝。
+//! 不知道密码的人还有一条路：发“请求连接”，本机的人在浮窗上点了接受，同样记一张票（ask.rs，规范第 3.5 节）。
 use crate::config::Config;
 use sha2::{Digest, Sha256};
 use std::sync::Mutex;
@@ -103,7 +104,7 @@ fn note_fail() {
 // ---------------- 不让服务器看到密码的核对（CPace，协议第 3.6 节） ----------------
 
 /// 通行票多久内要用掉
-const TICKET_SECS: u64 = 60;
+pub const TICKET_SECS: u64 = 60;
 /// 第 1 步到第 3 步之间最多等多久
 const PENDING_SECS: u64 = 60;
 
@@ -191,17 +192,27 @@ pub fn pake(cfg: &Config, who: &str, acct: bool, d: &serde_json::Value) -> serde
                 return gerr(sid, if m == "fixed" { "访问密码不对" } else { "验证码或访问密码不对" });
             }
             FAILS.lock().unwrap().clear();
-            let mut t = TICKETS.lock().unwrap();
-            let now = Instant::now();
-            t.retain(|(_, exp)| *exp > now);
-            if t.len() >= 16 {
-                t.remove(0);
-            }
-            t.push((e.ctl, now + Duration::from_secs(TICKET_SECS)));
+            grant_ticket(&e.ctl);
             json!({ "v": 1, "k": "guest", "step": 4, "sid": sid, "ok": true, "ttl": TICKET_SECS })
         }
         _ => gerr(sid, "消息格式不对"),
     }
+}
+
+/// 给这把控制端公钥记一张通行票：密码核对通过（上面的第 3 步），或者本机的人当面同意了它的连接请求（ask.rs）
+pub fn grant_ticket(ctl: &str) {
+    let mut t = TICKETS.lock().unwrap();
+    let now = Instant::now();
+    t.retain(|(_, exp)| *exp > now);
+    if t.len() >= 16 {
+        t.remove(0);
+    }
+    t.push((ctl.to_string(), now + Duration::from_secs(TICKET_SECS)));
+}
+
+/// 这次会话是哪把控制端公钥兑的票（没兑过就是 None）
+pub fn redeemed_ctl(sid: &str) -> Option<String> {
+    REDEEMED.lock().unwrap().iter().find(|(s, _)| s == sid).map(|(_, k)| k.clone())
 }
 
 /// 已经兑过票的（会话号, 控制端公钥）：同一次会话里重新协商会再来一份 answer，不用再兑一张

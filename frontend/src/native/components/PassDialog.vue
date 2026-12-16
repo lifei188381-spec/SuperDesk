@@ -32,6 +32,13 @@ async function ok() {
   refreshTunnels();
   try { await a.then(p, remember.value); } catch (e) { /* 后续动作自己提示 */ }
 }
+// 不知道密码：开远控窗口，由它向对方发“请求连接”，等坐在那台设备前的人点接受（等待、取消、被拒的提示都在那个窗口里）
+async function askPeer() {
+  const a = st.passAsk;
+  if (!a || !a.askPeer || busy.value) return;
+  st.passAsk = null;
+  try { await a.askPeer(); } catch (e) { /* 后续动作自己提示 */ }
+}
 </script>
 
 <template>
@@ -42,6 +49,7 @@ async function ok() {
         <n-input ref="inp" v-model:value="pass" type="password" show-password-on="click" placeholder="那台设备的验证码或固定密码" :input-props="{ autocomplete: 'off', spellcheck: false }" @keydown.enter.prevent="ok" />
         <n-checkbox v-model:checked="remember" style="margin-top:10px">记住密码</n-checkbox>
         <p class="err">{{ err }}</p>
+        <p v-if="st.passAsk && st.passAsk.askPeer" style="margin:0 0 8px"><n-button text type="primary" @click="askPeer">不知道密码？请对方同意</n-button></p>
         <div class="muted" style="font-size:12px;line-height:1.6">验证码在那台设备的 SuperDesk 首页上；人不在跟前时用它的固定密码（在那台设备的“设置 → 来访验证”里设）。密码只在本机和那台设备之间核对，不经过服务器。</div>
       </form>
       <template #footer>

@@ -6,6 +6,7 @@
 //
 // 对设备的影响：建几次会话、每次马上结束（设备上可能弹同意框或提示有人来访）；D-2 会记一次密码错误。
 // lockout: true 时会故意输错 5 次把设备锁 10 分钟并换掉验证码（D-6），slow: true 时会等 61 秒验票过期（D-5b）。
+// ask: 'accept' / 'deny' 时 D-10 会让设备弹出“请求连接”的询问，要有人在设备前照着点。
 // D-7（不带 gp 的 session）和 D-8（设备码被占用时换码）要一个不守规范的服务方才能测，这里不测。
 'use strict';
 const crypto = require('node:crypto');
@@ -25,6 +26,8 @@ const sdpOf = () => `v=0\r\no=- ${Date.now()} 1 IN IP4 0.0.0.0\r\ns=-\r\nt=0 0\r
  * @param {object} [o.opts]     建会话时带的参数。没有画面的设备（Linux 服务器版）要给 {noVideo: true, term: true}
  * @param {string[]} [o.only]   只跑这几条
  * @param {boolean} [o.slow]    跑票过期的检查（要等 61 秒）
+ * @param {'accept'|'deny'} [o.ask] D-10 走完整的一轮：要有人在设备前照着点接受 / 拒绝。不给就只查“受理不受理、回得快不快”，设备上不弹窗
+ * @param {(w: {code: string, wait: number, expect: string}) => void} [o.onAsk] 设备弹出询问了：把核对码和该点哪个告诉操作的人
  */
 async function run(o) {
   const results = [], open = [];
@@ -132,6 +135,32 @@ async function run(o) {
     must(n <= 6, `错了 ${n - 1} 次才锁定（规范是 5 次）`);
     await c.verify(o.device, o.pass).then(() => must(false, '锁定期间用对的密码还能核对通过'), () => {});
     return `第 ${n} 次尝试被拒`;
+  });
+
+  await check('D-10', '3.5', '当面同意：不受理的马上回绝、不挂着；受理的按本机的人点的结果给不给票', async () => {
+    const c = await ctl();
+    if (!o.ask) {
+      // 只发第一步（承诺），不亮随机数：设备不会弹出询问
+      const sid = crypto.randomBytes(16).toString('base64url'), n = crypto.randomBytes(16).toString('base64url');
+      const r = await c.ask(o.device, { v: 1, k: 'guest', step: 'ask', sid, ctl: c.key.pub, c: access.askCommit(sid, c.key.pub, n) }, 5000).catch(() => must(false, '5 秒内没有应答：不受理也要马上回绝，不能让对方干等'));
+      if (r.err) return '不受理：' + r.err;
+      must(r.step === 'ask' && identity.isPub(r.dev) && /^[A-Za-z0-9_-]{16,64}$/.test(String(r.n || '')), '受理了，但应答里没有设备公钥或随机数');
+      must(r.dev === devPub, '应答里的 dev 和密码核对时给的不是同一把');
+      c.cancelRequest(o.device, sid);
+      return '设备受理当面同意。要测接受 / 拒绝，加 --ask accept 或 --ask deny（要有人在设备前照着点）';
+    }
+    const tell = (w) => { if (o.onAsk) o.onAsk({ ...w, expect: o.ask }); };
+    if (o.ask === 'deny') {
+      await c.request(o.device, { onWait: tell }).then(() => must(false, '该点“拒绝”的，设备却同意了'), (e) => must(e.code === 'denied', '拒绝时的应答不对：' + e.message));
+      must((await attempt(c)).startsWith('denied:'), '被拒绝的控制端被放行了');
+      return;
+    }
+    const r = await c.request(o.device, { onWait: tell });
+    must(r.dev === devPub, '应答里的 dev 和密码核对时给的不是同一把');
+    const first = await attempt(c);
+    must(first === 'accepted', '本机同意以后，签名正确的 answer 没被放行：' + first);
+    must((await attempt(c)).startsWith('denied:'), '一次同意在第二次会话又被放行了');
+    return '核对码 ' + r.code;
   });
 
   return results;

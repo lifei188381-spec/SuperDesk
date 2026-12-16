@@ -3,6 +3,7 @@
 // Windows 正式版不弹黑色控制台窗口，日志写到配置目录下的 agent.log
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 mod access;
+mod ask;
 mod audio;
 mod authz;
 mod bridge;
@@ -32,6 +33,9 @@ mod input;
 mod input;
 mod keymap;
 mod claim;
+// 会议共享（把屏幕推进会议）：要有画面采集，Linux 服务器版没有
+#[cfg(any(target_os = "macos", windows))]
+mod meet;
 mod mesh;
 mod mesh_nat;
 #[cfg(windows)]

@@ -178,6 +178,7 @@ const copyLan = () => s.value.lanGet && navigator.clipboard.writeText(s.value.la
       <div class="sw"><span class="grow"><b>连上先锁屏</b><small>对方需输入本机登录密码</small></span><n-switch :value="!!(s && s.lockConnect)" @update:value="(v) => setLock('c', v)" /></div>
       <div class="sw"><span class="grow"><b>断开后锁屏</b></span><n-switch :value="!!(s && s.lockDisconnect)" @update:value="(v) => setLock('d', v)" /></div>
       <div class="sw"><span class="grow"><b>连接浮窗</b><small>本机显示谁在看、可一键断开</small></span><n-switch :value="!!(s && s.indicator)" @update:value="(v) => setOpt('indicator', v)" /></div>
+      <div v-if="s && s.askOk" class="sw"><span class="grow"><b>允许请求连接</b><small>不知道密码的人可以发请求，本机在浮窗上点“接受”才连得上；关掉后只认验证码 / 固定密码</small></span><n-switch :value="!!s.ask" @update:value="(v) => setOpt('ask', v)" /></div>
       <div class="sw"><span class="grow"><b>桌面壁纸</b><small>对方设备列表里这台电脑的封面。远控时直接发给对方，不经服务器</small></span><n-select :value="(s && s.wallShare) || 'account'" :options="WALL_OPTS" size="small" style="width:150px" @update:value="setWall" /></div>
       <div class="sw"><span class="grow"><b>远控时静音</b><small>本机不出声，声音照传对方</small></span><n-switch :value="!!(s && s.muteLocal)" @update:value="(v) => setOpt('mute', v)" /></div>
       <div v-if="s && s.blankOk" class="sw"><span class="grow"><b>远控时熄掉本机屏幕</b><small>对方用虚拟屏时摘掉本机显示器，不露画面；本机动键鼠、远控结束时自动接回</small></span><n-switch :value="!!s.blankPhysical" @update:value="(v) => setOpt('blank', v)" /></div>

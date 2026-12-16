@@ -8,7 +8,7 @@
 //
 // 会在对方站点留下的痕迹：登记两三个随机设备码（名字以“一致性测试”开头）；记 2 次失败的接入
 // （P-2、P-3，样板实现同一地址 15 分钟内满 5 次会锁，所以别连着跑三遍）；P-17 会让两个测试设备码各占一个组网地址；P-18 要账号令牌（管理员账号才看得到测试设备）；P-10 会把测试账号的
-// 密码核对限额用掉一部分。
+// 密码核对限额用掉一部分，P-19 会把它“请求同意”的限额用掉一部分（请求发给测试自己扮的设备，不会真的弹窗）。
 const crypto = require('node:crypto');
 const WebSocket = require('ws');
 
@@ -390,6 +390,44 @@ async function run(o) {
         passed++;
       }
       must(false, '连发 40 次 step: 1 都被转交了，没有限流');
+    });
+
+    await check('P-19', '4.5', '当面同意的请求（step: "ask"）：没报 ask1 的设备不转交；报了的原样转交；超过限额后被拒', async () => {
+      const c = await ctl();
+      const ask = (sid) => ({ v: 1, k: 'guest', sid, step: 'ask', ctl: 'x', c: 'x', 'x-未知': ['é', 1] });
+      const plain = await host();
+      c.put({ type: 'pair', device: plain.id, data: ask('conf-ask-0') });
+      const no = await c.next((x) => x.type === 'pair' && x.data && x.data.sid === 'conf-ask-0');
+      must(no.data.err && no.data.code === 'noask', '设备没报 ask1 时没有回 code: noask');
+      await plain.none((x) => x.type === 'pair');
+      const h = await host({ msg: { caps: ['gpake1', 'norelay', 'ask1'] } });
+      // 免登录的连接：这家没说可以（ok 里 ask 不是 true）就不转交
+      if (c.mode === 'anon' && c.ok.ask !== true) {
+        c.put({ type: 'pair', device: h.id, data: ask('conf-ask-1') });
+        const r = await c.next((x) => x.type === 'pair' && x.data && x.data.sid === 'conf-ask-1');
+        must(r.data.err && r.data.code === 'noask', '免登录连接的请求没有被回绝');
+        await h.none((x) => x.type === 'pair');
+        return '这家不让免登录的连接请求同意';
+      }
+      let passed = 0;
+      for (let i = 1; i <= 30; i++) {
+        const sid = 'conf-ask-' + i;
+        c.put({ type: 'pair', device: h.id, data: ask(sid) });
+        const r = await Promise.race([
+          c.next((x) => x.type === 'pair' && x.data && x.data.sid === sid && x.data.err).then((x) => x),
+          h.next((x) => x.type === 'pair' && x.data && x.data.sid === sid).then((x) => x),
+        ]);
+        if (r.data.err) {
+          must(passed > 0, '第一次请求就被回绝了：' + r.data.err);
+          return `转交了 ${passed} 次之后开始拒绝`;
+        }
+        if (!passed) {
+          must(same(r.data, ask(sid)), '控制端 → 设备的 data 被改动了');
+          must(typeof r.who === 'string' && r.who, '给设备的 pair 没有 who（设备要拿它告诉本机的人是谁想连）');
+        }
+        passed++;
+      }
+      must(false, '连发 30 次请求都被转交了，没有限流（弹窗会打扰人，必须限）');
     });
 
     // ---- 会留下失败记录的放最后 ----

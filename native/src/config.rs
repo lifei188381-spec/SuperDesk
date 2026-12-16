@@ -59,6 +59,10 @@ pub struct Config {
     /// 隐私：不在本机显示“谁在观看 / 控制这台电脑”的浮窗（默认显示）
     #[serde(default)]
     pub hide_indicator: bool,
+    /// 不接受“请求连接”（规范 3.5，ask.rs）：不知道密码的人发来请求、由本机的人在浮窗上点接受。默认接受；
+    /// 设为 true 后一律回绝，对方只能输验证码 / 固定密码
+    #[serde(default)]
+    pub no_ask: bool,
     /// 组网：开着时本机有一块虚拟网卡，同账号下也开了组网的设备可以用虚拟 IP 互访（mesh.rs，协议第 9 节）。默认关
     #[serde(default)]
     pub net: bool,
@@ -339,6 +343,9 @@ pub fn load_at(p: &std::path::Path) -> Result<Config> {
     }
     if let Some(v) = arg("--indicator").filter(|v| matches!(v.as_str(), "on" | "off")) {
         cfg.hide_indicator = v == "off";
+    }
+    if let Some(v) = arg("--ask").filter(|v| matches!(v.as_str(), "on" | "off")) {
+        cfg.no_ask = v == "off";
     }
     if let Some(v) = arg("--mute-local").filter(|v| matches!(v.as_str(), "on" | "off")) {
         cfg.mute_local = v == "on";

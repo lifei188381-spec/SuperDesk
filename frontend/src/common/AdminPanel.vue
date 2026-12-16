@@ -5,7 +5,7 @@ import { NCard, NButton, NInput, NInputNumber, NSelect, NDataTable, NCheckbox, N
 import { fmtCode, fmtTime } from './fmt';
 
 const props = defineProps({ call: { type: Function, required: true } });
-const ACTION = { login: '登录', register: '注册', connect: '远程控制', tunnel: '端口隧道', ssh: 'SSH 网关', 'user-add': '添加账号', 'user-update': '修改账号', 'user-del': '删除账号', 'device-assign': '设备归属', 'device-forget': '移除设备', 'device-bind': '设备登录账号', 'device-unbind': '设备退出账号', 'invite-add': '生成邀请码', 'invite-del': '删除邀请码', 'password-change': '修改密码', wake: '远程开机', 'wol-bind': '绑定开机代发设备', 'wol-unbind': '解绑开机代发设备', 'wol-test-fail': '开机代发测试失败', 'term-open': '打开远程终端', 'term-close': '关闭远程终端', 'term-denied': '远程终端被拒', 'privacy-on': '开启隐私屏', 'privacy-off': '关闭隐私屏', 'privacy-denied': '隐私屏被拒' };
+const ACTION = { login: '登录', register: '注册', connect: '远程控制', tunnel: '端口隧道', ssh: 'SSH 网关', 'user-add': '添加账号', 'user-update': '修改账号', 'user-del': '删除账号', 'device-assign': '设备归属', 'device-forget': '移除设备', 'device-bind': '设备登录账号', 'device-unbind': '设备退出账号', 'invite-add': '生成邀请码', 'invite-del': '删除邀请码', 'password-change': '修改密码', wake: '远程开机', 'wol-bind': '绑定开机代发设备', 'wol-unbind': '解绑开机代发设备', 'wol-test-fail': '开机代发测试失败', 'term-open': '打开远程终端', 'term-close': '关闭远程终端', 'term-denied': '远程终端被拒', 'privacy-on': '开启隐私屏', 'privacy-off': '关闭隐私屏', 'privacy-denied': '隐私屏被拒', ask: '对方同意连接' };
 
 const users = ref([]), devices = ref([]), log = ref([]), invites = ref([]);
 const msg = ref(''), ok = ref(false), loading = ref(false);

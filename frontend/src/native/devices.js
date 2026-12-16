@@ -49,7 +49,8 @@ export const cur = computed(() => {
 
 export function openDlg(dev, tip) { st.dlg = { dev, tags: grouped.value.tags, tip: tip || '' }; }
 // 谁的设备都要验证码 / 固定密码：本机没记（这次运行里也没输过）就先弹窗问，核对通过后再做 then
-export function askPass(dev, then, tip) { st.passAsk = { dev, then: then || (() => {}), tip: tip || '' }; }
+// askPeer：不知道密码时走的路（只有远程控制有）——开远控窗口，由它向对方发“请求连接”，坐在那台设备前的人点接受（规范 3.5）
+export function askPass(dev, then, tip, askPeer) { st.passAsk = { dev, then: then || (() => {}), tip: tip || '', askPeer: askPeer || null }; }
 const needPassErr = (e) => String(e).includes('需要这台设备的验证码或固定密码');
 
 // 文件传输：对方是 0.12.15 及以上就开独立的双栏文件传输窗口；更老的版本不支持
@@ -57,8 +58,11 @@ export const newEnough = (v) => { const p = String(v || '').split('.').map((x) =
 export async function openRemote(d, mode, view, files) {
   // 没登录：别家站点的设备照连；主服务器上的要它开了免登录入口，否则先去登录
   if (!loggedIn.value && !d.site && !(st.t && st.t.anon)) { st.loginOpen = true; toast('这台服务器要登录后才能连接'); return false; }
-  const go = (pass, remember) => invoke('open_remote', { device: d.id, name: d.remark || d.name, mode, view, files, pass: pass || null, remember: !!remember });
-  if (!d.pass) return new Promise((done) => askPass(d, (p, r) => go(p, r).then(() => done(true), (e) => { toast(e); done(false); })));
+  const go = (pass, remember, ask) => invoke('open_remote', { device: d.id, name: d.remark || d.name, mode, view, files, pass: pass || null, remember: !!remember, ask: !!ask });
+  if (!d.pass) return new Promise((done) => {
+    const end = (p) => p.then(() => done(true), (e) => { toast(e); done(false); });
+    askPass(d, (p, r) => end(go(p, r)), '', () => end(go(null, false, true)));
+  });
   await go();
   return true;
 }

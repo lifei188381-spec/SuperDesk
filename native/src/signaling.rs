@@ -248,7 +248,7 @@ async fn extra_once(cfg: &Config, server: &str, key: &str) -> Result<()> {
     let platform = if cfg!(target_os = "macos") { "darwin" } else if cfg!(windows) { "win32" } else { "linux" };
     out_tx.send(
         json!({ "type": "host", "key": key, "id": cfg.id, "secret": cfg.secret, "name": cfg.name, "platform": platform, "version": crate::update::VERSION,
-                "via": "", "lans": [], "os": crate::status::os_version(), "arch": std::env::consts::ARCH, "caps": ["gpake1", "norelay"], "c444": c444_value(), "net": false,
+                "via": "", "lans": [], "os": crate::status::os_version(), "arch": std::env::consts::ARCH, "caps": if crate::ask::supported() { json!(["gpake1", "norelay", "ask1"]) } else { json!(["gpake1", "norelay"]) }, "c444": c444_value(), "net": false,
                 "reach": crate::reach::current(),
                 "ident": crate::identity::register_proof(&cfg.sk, &cfg.id) })
             .to_string(),
@@ -310,14 +310,7 @@ async fn extra_once(cfg: &Config, server: &str, key: &str) -> Result<()> {
                 }
                 return Err(anyhow!("服务器拒绝接入：{}", m["message"].as_str().unwrap_or("这台服务器要接入密钥，或者填的接入密钥不对")));
             }
-            Some("pair") => {
-                let reply = if m["data"]["k"] == "guest" {
-                    crate::access::pake(cfg, m["who"].as_str().unwrap_or_default(), m["acct"] == true, &m["data"])
-                } else {
-                    json!({ "v": 1, "sid": m["data"]["sid"], "err": "短码配对已经停用，请用这台设备的验证码或固定密码连接" })
-                };
-                let _ = out_tx.send(json!({ "type": "pair", "to": m["from"], "data": reply }).to_string());
-            }
+            Some("pair") => on_pair(cfg, &m, &out_tx),
             Some("session") => start_session(cfg, &m, &ice, &out_tx, &mut sessions, &mut tunnel_sids),
             Some("tunnel-relay") => {
                 let _ = out_tx.send(json!({ "type": "tunnel-relay-deny", "rid": m["rid"], "message": "对方的端口隧道只走点对点" }).to_string());
@@ -473,6 +466,22 @@ fn parse_ice_served(v: &Value) -> Vec<RTCIceServer> {
         .unwrap_or_default()
 }
 
+/// 服务器转来的 `pair` 消息（data.k = "guest"）：验证码 / 固定密码的核对（access.rs），或者不知道密码的人发来的
+/// “请求连接”（step 以 ask 开头，ask.rs）。算完原路回给那个控制端。主服务器和另外注册的服务器共用
+fn on_pair(cfg: &Config, m: &Value, out_tx: &mpsc::UnboundedSender<String>) {
+    let (who, acct, d) = (m["who"].as_str().unwrap_or_default(), m["acct"] == true, &m["data"]);
+    let reply = if d["k"] != "guest" {
+        Some(json!({ "v": 1, "sid": d["sid"], "err": "短码配对已经停用，请用这台设备的验证码或固定密码连接" }))
+    } else if d["step"].as_str().is_some_and(|s| s.starts_with("ask")) {
+        crate::ask::handle(cfg, who, acct, d, &m["from"], out_tx)
+    } else {
+        Some(crate::access::pake(cfg, who, acct, d))
+    };
+    if let Some(reply) = reply {
+        let _ = out_tx.send(json!({ "type": "pair", "to": m["from"], "data": reply }).to_string());
+    }
+}
+
 /// 服务器转来一次新会话：先过“核对过密码没有”这一关，再按种类交给隧道或远控会话。主服务器和另外注册的服务器共用
 fn start_session(cfg: &Config, m: &Value, ice: &[RTCIceServer], out_tx: &mpsc::UnboundedSender<String>, sessions: &mut HashMap<String, mpsc::UnboundedSender<Value>>, tunnel_sids: &mut std::collections::HashSet<String>) {
         let sid = m["sid"].as_str().unwrap_or_default().to_string();
@@ -585,10 +594,18 @@ async fn connect_once(cfg: &mut Config, via: Option<crate::bridge::Found>) -> Re
     caps.push("gpake1");
     // norelay = 不接受“经服务器转发”的端口隧道（见下面的 tunnel-relay）：控制端看到就不去试，直接等点对点
     caps.push("norelay");
+    // ask1 = 受理“请求连接”（ask.rs，规范 3.5）：有界面、弹得出询问的版本才报；没报的，服务器直接替本机回绝，对方不用干等。
+    // 设置里关了也照报，关没关由本机在收到请求时回答（随时能改，不用重新上线）
+    if crate::ask::supported() {
+        caps.push("ask1");
+    }
     // net1 = 能组网（mesh.rs，协议第 9 节）。只有带了虚拟网卡实现的才报
     if crate::mesh::supported() {
         caps.push("net1");
     }
+    // meet1 = 能把屏幕共享进会议（meet.rs，协议第 10.5 节）。要有画面采集
+    #[cfg(any(target_os = "macos", windows))]
+    caps.push("meet1");
     // noscreen = 没有画面（Linux 服务器版）：只能开终端、传文件、开隧道、组网，控制端据此不给“远程控制”
     if cfg!(target_os = "linux") {
         caps.push("noscreen");
@@ -762,15 +779,7 @@ async fn connect_once(cfg: &mut Config, via: Option<crate::bridge::Found>) -> Re
                 break Err(anyhow!("服务器拒绝接入：{}", m["message"].as_str().unwrap_or("这台服务器要接入密钥，或者填的接入密钥不对")));
             }
             // 验证码 / 固定密码的核对：服务器转来的控制端消息，算完原路回给它（access.rs，data.k = "guest"）
-            Some("pair") => {
-                let who = m["who"].as_str().unwrap_or_default();
-                let reply = if m["data"]["k"] == "guest" {
-                    crate::access::pake(cfg, who, m["acct"] == true, &m["data"])
-                } else {
-                    json!({ "v": 1, "sid": m["data"]["sid"], "err": "短码配对已经停用，请用这台设备的验证码或固定密码连接" })
-                };
-                let _ = out_tx.send(json!({ "type": "pair", "to": m["from"], "data": reply }).to_string());
-            }
+            Some("pair") => on_pair(cfg, &m, &out_tx),
             Some("session") => start_session(cfg, &m, &ice, &out_tx, &mut sessions, &mut tunnel_sids),
             Some("tunnel-relay") => {
                 // 这条路上的数据经服务器转发、没有端到端加密，也不带控制端身份、核对不了密码：一律不接受，端口隧道只走点对点
@@ -823,6 +832,9 @@ async fn connect_once(cfg: &mut Config, via: Option<crate::bridge::Found>) -> Re
                 crate::mesh::send(cfg, crate::mesh::Cmd::Peers(m["list"].clone()));
             }
             Some("net") => crate::mesh::send(cfg, crate::mesh::Cmd::Net { from: m["from"].as_str().unwrap_or_default().to_string(), data: m["data"].clone() }),
+            // 账号下的人想把这台电脑的屏幕共享进会议：本机弹窗点了允许才推（meet.rs）
+            #[cfg(any(target_os = "macos", windows))]
+            Some("meet-share") => crate::meet::start(&cfg.server, &m),
             // 服务器上发布了新版本
             Some("update") => crate::update::request_check(m["version"].as_str().unwrap_or_default()),
             Some("signal") => {

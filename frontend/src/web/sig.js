@@ -153,9 +153,10 @@ function markRecent(id) {
 // 桌面浏览器开新标签页；手机 / 装到主屏幕的应用在当前页跳转（新开会跳出应用，软键盘那套判断也会走错分支）。
 const mq = (q) => { try { return !!(window.matchMedia && window.matchMedia(q).matches); } catch (e) { return false; } };
 export const sameTabLaunch = () => mq('(pointer: coarse)') || mq('(display-mode: standalone)') || navigator.standalone === true;
-export function openRemote(d, mode, pass, view) {
+// ask：不知道密码，进远控页后直接向对方发“请求连接”，由坐在那台设备前的人点接受（规范 3.5）
+export function openRemote(d, mode, pass, view, ask) {
   const same = sameTabLaunch();
-  const obj = (tab) => ({ sd: 'launch', device: d.id, name: d.title || d.name || fmtCode(d.id), mode: mode || 'office', pass: pass || '', view: !!view, tab });
+  const obj = (tab) => ({ sd: 'launch', device: d.id, name: d.title || d.name || fmtCode(d.id), mode: mode || 'office', pass: pass || '', view: !!view, ask: !!ask && !pass, tab });
   // 参数两路带过去：window.name（老办法），再加一份放在 localStorage 里、地址的 # 后面带上它的钥匙。
   // 只靠 window.name 时，有的浏览器在新标签页里拿不到（先开空白页再改地址的那一步会把它清掉），
   // 远控页读不到参数就当成“没有入口”直接退回控制台——看起来就是点了卡片没反应。远控页读到就删，90 秒没人读也作废
@@ -169,7 +170,7 @@ export function openRemote(d, mode, pass, view) {
   } catch (e) {}
   const url = (tab) => api('remote.html?go=1') + '#l=' + key + '&t=' + tab;
   markRecent(d.id);
-  tele.log('ui.launch', { device: d.id, mode: mode || 'office', view: !!view, tab: same ? 'same' : 'new', pass: !!pass });
+  tele.log('ui.launch', { device: d.id, mode: mode || 'office', view: !!view, tab: same ? 'same' : 'new', pass: !!pass, ask: !!ask && !pass });
   // 马上要离开 / 切走这一页：先把这条记录发出去，不然“点了没点”事后查不到
   try { tele.flush && tele.flush(); } catch (e) {}
   if (!same) {

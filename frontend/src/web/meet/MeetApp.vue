@@ -6,7 +6,8 @@
 import { ref, computed, watch, nextTick, onMounted, onBeforeUnmount } from 'vue';
 import {
   st, peek, create, join, leave, endAll, kick, toggleMic, toggleCam, toggleScreen, canShare, setVisible,
-  toggleHand, lowerHand, sendChat, openChat, mutePeer, muteAll, setSetting, admit, deny,
+  toggleHand, lowerHand, sendChat, openChat, mutePeer, muteAll, setSetting, admit, deny, loadShareDevices, shareVia,
+  setCohost, giveHost, setShareControl, requestControl, loadMine, saveMeeting, delMeeting,
 } from './room';
 
 const IC = {
@@ -36,7 +37,7 @@ const name = ref(st.name), pass = ref(''), wantMic = ref(true), wantCam = ref(fa
 async function onHash() {
   const r = roomOfHash();
   if (st.phase === 'room' || st.phase === 'waiting') return;
-  if (!r) { st.phase = 'home'; return; }
+  if (!r) { st.phase = 'home'; loadMine(); return; }
   await peek(r);
   // 人已经不少了：默认不开麦进去
   wantMic.value = st.count < 6;
@@ -48,6 +49,22 @@ function goCode() {
   if (location.hash === '#' + m[1]) onHash(); else location.hash = m[1];
 }
 const doCreate = () => create(title.value, newPass.value);
+// 我的会议：个人会议号、预约
+const fmtNo = (id) => (/^\d{9}$/.test(id) ? id.replace(/(\d{3})(?=\d)/g, '$1 ') : id);
+const linkOf = (id) => new URL('../m/' + id, location.href).href;
+const fmtWhen = (t) => { const d = new Date(t), p = (n) => String(n).padStart(2, '0'); return `${d.getMonth() + 1} 月 ${d.getDate()} 日 ${p(d.getHours())}:${p(d.getMinutes())}`; };
+const copiedId = ref('');
+async function copyOf(id) { try { await navigator.clipboard.writeText(linkOf(id)); copiedId.value = id; setTimeout(() => { copiedId.value = ''; }, 1800); } catch (e) { st.err = '复制不了，会议链接是：' + linkOf(id); } }
+const enterRoom = (id) => { location.hash = id; };
+const schedOpen = ref(false);
+const localInput = (t) => { const d = new Date(t - new Date(t).getTimezoneOffset() * 60000); return d.toISOString().slice(0, 16); };
+const sched = ref({ title: '', when: localInput(Math.ceil((Date.now() + 30 * 60000) / 1800000) * 1800000), minutes: 60, pass: '', waiting: false });
+async function doSched() {
+  const start = new Date(sched.value.when).getTime();
+  if (!Number.isFinite(start)) { st.err = '先选开始时间'; return; }
+  if (await saveMeeting({ title: sched.value.title, pass: sched.value.pass, start, minutes: sched.value.minutes, waiting: sched.value.waiting })) { schedOpen.value = false; sched.value.title = ''; sched.value.pass = ''; }
+}
+function onDelMeeting(m) { if (confirm(`删除预约的会议“${m.title}”？`)) delMeeting(m.id); }
 const doJoin = () => join(name.value, pass.value, { mic: wantMic.value, cam: wantCam.value });
 const again = () => { st.ended = ''; st.err = ''; onHash(); };
 const loginUrl = './';
@@ -64,12 +81,14 @@ async function copyLink() {
   catch (e) { st.tip = '复制不了，会议链接是：' + shareUrl.value; }
 }
 const iAmHost = computed(() => st.host === st.me);
+const iAmMod = computed(() => iAmHost.value || st.cohost);
+const openRow = ref(''); // 成员列表里展开了哪个人的操作
 const sharer = computed(() => st.peers.find((p) => p.screen) || null);
 const screenStream = computed(() => (sharer.value ? sharer.value.screen : st.screen));
 const screenName = computed(() => (sharer.value ? sharer.value.name : st.screen ? '你' : ''));
 
-const meTile = computed(() => ({ id: st.me, name: st.name || '我', me: true, host: iAmHost.value, hand: st.hand, cam: st.cam, hasCam: !!st.cam, muted: !st.mic, spoke: 0 }));
-const tileOf = (p) => ({ id: p.id, name: p.name, me: false, host: p.host, hand: p.hand, cam: p.cam, hasCam: p.hasCam, muted: !p.mic || p.micPaused, spoke: p.spoke });
+const meTile = computed(() => ({ id: st.me, name: st.name || '我', me: true, host: iAmHost.value, cohost: st.cohost, hand: st.hand, cam: st.cam, hasCam: !!st.cam, muted: !st.mic, spoke: 0 }));
+const tileOf = (p) => ({ id: p.id, name: p.name, me: false, host: p.host, cohost: p.cohost, hand: p.hand, cam: p.cam, hasCam: p.hasCam, muted: !p.mic || p.micPaused, spoke: p.spoke });
 const all = computed(() => [meTile.value, ...st.peers.map(tileOf)]);
 const hands = computed(() => all.value.filter((t) => t.hand).length);
 
@@ -137,7 +156,17 @@ function unlock() {
   document.querySelectorAll('#meet-audio audio').forEach((a) => { if (a.paused) a.play().catch(() => {}); });
   if (/拦住了声音/.test(st.tip)) st.tip = '';
 }
+// 共享屏幕：自己账号下有在线的客户端时，先让人选用浏览器还是用客户端
+const shareMenu = ref(false);
+async function onShare() {
+  if (st.screen || st.viaClient || shareMenu.value) { shareMenu.value = false; if (st.screen || st.viaClient) toggleScreen(); return; }
+  const list = await loadShareDevices();
+  if (!list.length) return toggleScreen();
+  shareMenu.value = true;
+}
+function pickShare(d) { shareMenu.value = false; if (d) shareVia(d); else toggleScreen(); }
 function onEnd() { if (confirm('结束会议？所有人都会被请出去。')) endAll(); }
+function onGive(t) { if (confirm(`把主持人转让给 ${t.name}？你会变回普通成员。`)) { giveHost(t.id); openRow.value = ''; } }
 function onKick(t) { if (confirm(`请 ${t.name} 离开会议？`)) kick(t.id); }
 function onMuteAll() { if (confirm('把所有人静音？')) muteAll(); }
 const warnLeave = (e) => { if (st.phase === 'room') { e.preventDefault(); e.returnValue = ''; } };
@@ -183,6 +212,34 @@ onBeforeUnmount(() => {
         </div>
       </form>
       <p v-else class="hint">发起会议要先<a :href="loginUrl">登录账号</a>；参加别人的会议不用登录。</p>
+
+      <section v-if="st.logged && st.mine" class="sec mine">
+        <label>我的会议</label>
+        <div class="mrow">
+          <div class="mt"><b>个人会议室</b><span class="mono">{{ fmtNo(st.mine.personal.id) }}</span><span v-if="st.mine.personal.live" class="live">{{ st.mine.personal.live }} 人在开</span></div>
+          <button class="btn sm" @click="copyOf(st.mine.personal.id)">{{ copiedId === st.mine.personal.id ? '已复制' : '复制链接' }}</button>
+          <button class="btn sm pri" @click="enterRoom(st.mine.personal.id)">进入</button>
+        </div>
+        <div v-for="m in st.mine.list" :key="m.id" class="mrow">
+          <div class="mt"><b>{{ m.title }}</b><span>{{ fmtWhen(m.start) }} · {{ m.minutes }} 分钟 · <span class="mono">{{ fmtNo(m.id) }}</span>{{ m.pass ? ' · 有密码' : '' }}</span><span v-if="m.live" class="live">{{ m.live }} 人在开</span></div>
+          <button class="btn sm" @click="copyOf(m.id)">{{ copiedId === m.id ? '已复制' : '复制链接' }}</button>
+          <button class="btn sm" @click="onDelMeeting(m)">删除</button>
+          <button class="btn sm pri" @click="enterRoom(m.id)">进入</button>
+        </div>
+        <button v-if="!schedOpen" class="btn sm add" @click="schedOpen = true">预约会议</button>
+        <form v-else class="sched" @submit.prevent="doSched">
+          <input v-model="sched.title" placeholder="会议名称（可不填）" maxlength="60" autocomplete="off" aria-label="会议名称">
+          <div class="line">
+            <input v-model="sched.when" type="datetime-local" required aria-label="开始时间">
+            <select v-model.number="sched.minutes" aria-label="时长">
+              <option :value="30">30 分钟</option><option :value="60">1 小时</option><option :value="90">1.5 小时</option><option :value="120">2 小时</option><option :value="180">3 小时</option>
+            </select>
+          </div>
+          <input v-model="sched.pass" placeholder="会议密码（可不设）" maxlength="40" autocomplete="off" aria-label="会议密码">
+          <label class="chk"><input v-model="sched.waiting" type="checkbox"> 开等候室（放行后才能进）</label>
+          <div class="line"><button class="btn pri">保存</button><button type="button" class="btn" @click="schedOpen = false">取消</button></div>
+        </form>
+      </section>
     </div>
   </main>
 
@@ -190,7 +247,7 @@ onBeforeUnmount(() => {
   <main v-else-if="st.phase === 'lobby'" class="door">
     <form class="box" @submit.prevent="doJoin">
       <h1>{{ st.title }}</h1>
-      <p class="hint">{{ st.count ? `已有 ${st.count} 人在会议里` : '还没有人进来' }}</p>
+      <p class="hint">{{ st.start ? `预约在 ${fmtWhen(st.start)} 开始 · ` : '' }}{{ st.count ? `已有 ${st.count} 人在会议里` : '还没有人进来' }}</p>
       <p v-if="st.err" class="err" role="alert">{{ st.err }}</p>
       <div class="sec">
         <label for="m-name">你的名字</label>
@@ -229,7 +286,7 @@ onBeforeUnmount(() => {
   </main>
 
   <!-- 会议中 -->
-  <div v-else class="meet" @click="unlock">
+  <div v-else class="meet" @click="unlock(); shareMenu = false">
     <header class="top">
       <svg v-if="st.settings.lock" class="ic" viewBox="0 0 24 24" aria-label="会议已锁定" v-html="IC.lock"></svg>
       <strong class="ttl">{{ st.title }}</strong>
@@ -243,12 +300,14 @@ onBeforeUnmount(() => {
     </header>
     <p v-if="st.reconnecting" class="tip" role="status">连接断了，正在重新连接…</p>
     <p v-else-if="st.tip" class="tip" role="status">{{ st.tip }}<button class="x" aria-label="关闭提示" @click.stop="st.tip = ''"><svg class="ic" viewBox="0 0 24 24" v-html="IC.close"></svg></button></p>
-    <p v-if="iAmHost && st.waiting.length && panel !== 'people'" class="tip info" role="status">
+    <p v-if="iAmMod && st.waiting.length && panel !== 'people'" class="tip info" role="status">
       {{ st.waiting.length === 1 ? `${st.waiting[0].name} 在等着进入会议` : `${st.waiting.length} 个人在等着进入会议` }}
       <span class="grow"></span>
       <button class="btn sm" @click="admit()">{{ st.waiting.length === 1 ? '让他进来' : '都放进来' }}</button>
       <button class="btn sm" @click="togglePanel('people')">查看</button>
     </p>
+
+    <p v-if="st.viaClient" class="tip info" role="status">你的客户端正在把屏幕共享到会议里（你自己这边不显示）<span class="grow"></span><label class="chk"><input type="checkbox" :checked="st.shareCtl" @change="setShareControl($event.target.checked)"> 允许别人请求控制这台电脑</label><button class="btn sm" @click="toggleScreen">停止共享</button></p>
 
     <div class="body">
       <section class="stage" :class="{ staged }">
@@ -256,6 +315,7 @@ onBeforeUnmount(() => {
         <div v-if="screenStream" class="main">
           <video v-stream="screenStream" class="fit" autoplay playsinline muted></video>
           <span class="tag">{{ screenName }} 的屏幕</span>
+          <button v-if="sharer && sharer.ctl" class="btn sm unpin" title="对方在电脑上点了接受后，你就能操作那台电脑" @click="requestControl(sharer)">请求控制</button>
         </div>
         <div v-else-if="mainTile" class="main tile" :class="{ speaking: st.speaker === mainTile.id && !mainTile.muted }">
           <video v-if="mainTile.cam" v-stream="mainTile.cam" class="fit" :class="{ mirror: mainTile.me }" autoplay playsinline muted></video>
@@ -303,7 +363,7 @@ onBeforeUnmount(() => {
       <aside v-if="panel === 'people'" class="side" aria-label="参会者">
         <div class="ph"><strong>参会者（{{ all.length }}）</strong><button class="x" aria-label="关闭" @click="togglePanel('people')"><svg class="ic" viewBox="0 0 24 24" v-html="IC.close"></svg></button></div>
         <div class="scroll">
-          <template v-if="iAmHost && st.waiting.length">
+          <template v-if="iAmMod && st.waiting.length">
             <div class="sub">等着进入（{{ st.waiting.length }}）<button v-if="st.waiting.length > 1" class="btn sm" @click="admit()">都放进来</button></div>
             <ul>
               <li v-for="w in st.waiting" :key="w.id">
@@ -315,20 +375,24 @@ onBeforeUnmount(() => {
             <div class="sub">会议中</div>
           </template>
           <ul>
-            <li v-for="t in all" :key="t.id">
+            <li v-for="t in all" :key="t.id" :class="{ wrap: openRow === t.id }">
               <span class="nm">{{ t.name }}{{ t.me ? '（我）' : '' }}</span>
               <span v-if="t.host" class="muted">主持人</span>
-              <button v-if="t.hand && iAmHost && !t.me" class="x" title="放下他的手" aria-label="放下他的手" @click="lowerHand(t.id)"><svg class="ic hand" viewBox="0 0 24 24" v-html="IC.hand"></svg></button>
+              <span v-else-if="t.cohost" class="muted">联席主持人</span>
+              <button v-if="t.hand && iAmMod && !t.me" class="x" title="放下他的手" aria-label="放下他的手" @click="lowerHand(t.id)"><svg class="ic hand" viewBox="0 0 24 24" v-html="IC.hand"></svg></button>
               <svg v-else-if="t.hand" class="ic hand" viewBox="0 0 24 24" aria-label="举着手" v-html="IC.hand"></svg>
               <svg class="ic" :class="{ off: t.muted }" viewBox="0 0 24 24" :aria-label="t.muted ? '静音中' : '开着麦'" v-html="t.muted ? IC.micOff : IC.mic"></svg>
-              <template v-if="iAmHost && !t.me">
+              <button v-if="iAmMod && !t.me && (iAmHost || !t.muted || (!t.host && !t.cohost))" class="btn sm" :aria-expanded="openRow === t.id" @click="openRow = openRow === t.id ? '' : t.id">管理</button>
+              <div v-if="openRow === t.id && iAmMod && !t.me" class="acts">
                 <button v-if="!t.muted" class="btn sm" @click="mutePeer(t.id)">静音</button>
-                <button class="btn sm" @click="onKick(t)">请出</button>
-              </template>
+                <button v-if="iAmHost || (!t.host && !t.cohost)" class="btn sm" @click="onKick(t)">请出</button>
+                <button v-if="iAmHost" class="btn sm" @click="setCohost(t.id, !t.cohost)">{{ t.cohost ? '取消联席主持人' : '设为联席主持人' }}</button>
+                <button v-if="iAmHost" class="btn sm" @click="onGive(t)">转让主持人</button>
+              </div>
             </li>
           </ul>
         </div>
-        <div v-if="iAmHost" class="host">
+        <div v-if="iAmMod" class="host">
           <button class="btn sm" @click="onMuteAll">全员静音</button>
           <label><input type="checkbox" :checked="st.settings.allowUnmute" @change="setSetting('allowUnmute', $event.target.checked)"> 允许成员自己解除静音</label>
           <label><input type="checkbox" :checked="st.settings.muteOnJoin" @change="setSetting('muteOnJoin', $event.target.checked)"> 进入会议时静音</label>
@@ -361,15 +425,21 @@ onBeforeUnmount(() => {
       <button class="ctl" :class="{ off: !st.cam }" :disabled="st.camBusy" @click="toggleCam">
         <svg class="ic" viewBox="0 0 24 24" v-html="st.cam ? IC.cam : IC.camOff"></svg><span>{{ narrow ? (st.cam ? '关视频' : '开视频') : st.cam ? '关摄像头' : '开摄像头' }}</span>
       </button>
-      <button v-if="canShare()" class="ctl" :class="{ on: !!st.screen }" :disabled="st.screenBusy" @click="toggleScreen">
-        <svg class="ic" viewBox="0 0 24 24" v-html="IC.screen"></svg><span>{{ narrow ? (st.screen ? '停共享' : '共享') : st.screen ? '停止共享' : '共享屏幕' }}</span>
-      </button>
+      <div v-if="canShare() || st.logged" class="ctl-wrap">
+        <button class="ctl" :class="{ on: !!st.screen || st.viaClient }" :disabled="st.screenBusy" :aria-expanded="shareMenu" @click.stop="onShare">
+          <svg class="ic" viewBox="0 0 24 24" v-html="IC.screen"></svg><span>{{ narrow ? (st.screen || st.viaClient ? '停共享' : '共享') : st.screen || st.viaClient ? '停止共享' : '共享屏幕' }}</span>
+        </button>
+        <div v-if="shareMenu" class="menu" role="menu" @click.stop>
+          <button v-if="canShare()" role="menuitem" @click="pickShare(null)"><b>用浏览器共享</b><span>选一个屏幕、窗口或标签页</span></button>
+          <button v-for="d in st.shareDevices" :key="d.id" role="menuitem" @click="pickShare(d)"><b>用客户端共享：{{ d.name }}</b><span>整块屏幕，文字更清楚，带系统声音；要在那台电脑上点允许</span></button>
+        </div>
+      </div>
       <button class="ctl" :class="{ on: st.hand }" :aria-pressed="st.hand" @click="toggleHand">
         <svg class="ic" viewBox="0 0 24 24" v-html="IC.hand"></svg><span>{{ st.hand ? (narrow ? '放下' : '放下手') : '举手' }}</span>
       </button>
       <button class="ctl" :class="{ on: panel === 'people' }" @click="togglePanel('people')">
         <svg class="ic" viewBox="0 0 24 24" v-html="IC.people"></svg><span>{{ narrow ? '成员' : '参会者' }}</span>
-        <b v-if="(iAmHost && st.waiting.length) || hands" class="badge">{{ (iAmHost ? st.waiting.length : 0) + hands }}</b>
+        <b v-if="(iAmMod && st.waiting.length) || hands" class="badge">{{ (iAmMod ? st.waiting.length : 0) + hands }}</b>
       </button>
       <button class="ctl" :class="{ on: panel === 'chat' }" @click="togglePanel('chat')">
         <svg class="ic" viewBox="0 0 24 24" v-html="IC.chat"></svg><span>聊天</span>
@@ -396,7 +466,7 @@ onBeforeUnmount(() => {
 :focus-visible{outline:2px solid var(--gold);outline-offset:2px}
 
 .door{min-height:100%;display:flex;align-items:center;justify-content:center;padding:24px 16px}
-.box{width:100%;max-width:400px;background:var(--card);border:1px solid var(--line);border-radius:14px;padding:26px 24px;display:flex;flex-direction:column;gap:16px}
+.box{width:100%;max-width:440px;background:var(--card);border:1px solid var(--line);border-radius:14px;padding:26px 24px;display:flex;flex-direction:column;gap:16px}
 .box.center{text-align:center}
 .box h1{margin:0;font-size:19px;font-weight:600;overflow-wrap:anywhere}
 .sec{display:flex;flex-direction:column;gap:8px}
@@ -409,6 +479,16 @@ onBeforeUnmount(() => {
 .checks{display:flex;flex-direction:column;gap:8px;font-size:13.5px}
 .checks label{display:flex;align-items:center;gap:8px;cursor:pointer}
 .checks input,.host input{width:16px;height:16px;accent-color:var(--brand);flex:none}
+.mine{border-top:1px solid var(--line);padding-top:16px}
+.mrow{display:flex;align-items:center;gap:6px;padding:8px 10px;border:1px solid var(--line);border-radius:10px;background:var(--card2)}
+.mrow .mt{flex:1;min-width:0;display:flex;flex-direction:column;gap:1px;font-size:12.5px;color:var(--muted)}
+.mrow .mt b{color:var(--fg);font-size:13.5px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.mrow .live{color:var(--ok)}
+.btn.add{align-self:flex-start}
+.sched{display:flex;flex-direction:column;gap:8px}
+.door select{height:38px;padding:0 8px;border-radius:9px;border:1px solid var(--line);background:var(--input);color:var(--fg);font:inherit}
+.chk{display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;white-space:nowrap}
+.chk input{width:16px;height:16px;accent-color:var(--brand);flex:none}
 .hint{margin:0;color:var(--muted);font-size:13px;line-height:1.7}
 .hint a{color:var(--gold)}
 .err{margin:0;padding:9px 12px;border-radius:9px;background:color-mix(in srgb,var(--bad) 14%,transparent);color:var(--bad);font-size:13px}
@@ -464,6 +544,8 @@ video.mirror{transform:scaleX(-1)}
 .scroll{flex:1;min-height:0;overflow-y:auto}
 .side ul{list-style:none;margin:0;padding:6px}
 .side li{display:flex;align-items:center;gap:8px;padding:6px 8px;min-height:42px;border-radius:8px}
+.side li.wrap{flex-wrap:wrap;background:#1d222a}
+.acts{flex-basis:100%;display:flex;flex-wrap:wrap;gap:6px;padding:2px 0 4px}
 .side .nm{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .sub{display:flex;align-items:center;justify-content:space-between;padding:10px 14px 2px;font-size:12px;color:#8d96a3}
 .host{display:flex;flex-direction:column;gap:9px;padding:12px 14px;border-top:1px solid #2a313b;font-size:13px}
@@ -489,6 +571,12 @@ video.mirror{transform:scaleX(-1)}
 .ctl.on{background:#2a313b;border-color:#C9A46A}
 .ctl.bad{background:#A32931;border-color:#A32931;color:#fff}
 .ctl.bad:hover{background:#B8333B}
+.ctl-wrap{position:relative;display:flex}
+.menu{position:absolute;bottom:calc(100% + 8px);left:50%;transform:translateX(-50%);width:300px;max-width:calc(100vw - 16px);padding:6px;border-radius:12px;background:#1d222a;border:1px solid #2a313b;box-shadow:0 8px 24px rgba(0,0,0,.5);z-index:3;display:flex;flex-direction:column;gap:2px}
+.menu button{display:flex;flex-direction:column;align-items:flex-start;gap:2px;padding:9px 10px;border:0;border-radius:8px;background:transparent;color:#e8ebef;font:inherit;text-align:left;cursor:pointer}
+.menu button:hover{background:#2a313b}
+.menu b{font-weight:600;font-size:13.5px}
+.menu span{font-size:12px;color:#8d96a3;line-height:1.5}
 .badge{position:absolute;top:-5px;right:-5px;min-width:18px;height:18px;padding:0 5px;border-radius:9px;background:#f0525a;color:#fff;font-size:11px;font-weight:600;line-height:18px;text-align:center}
 @media (max-width:699px){
   .top .btn span,.seg span{display:none}
@@ -500,6 +588,8 @@ video.mirror{transform:scaleX(-1)}
   .meet{position:relative}
   .bar{gap:5px}
   .ctl{min-width:0;flex:1;padding:8px 2px;font-size:11px}
+  .ctl-wrap{flex:1;min-width:0}
+  .ctl-wrap .ctl{width:100%}
   .ctl span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:100%}
 }
 @media (prefers-reduced-motion:reduce){.tile{transition:none}}

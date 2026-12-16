@@ -11,6 +11,8 @@
 //        [--code 424242]（验证码，不给随机）  [--pass <固定密码>]  [--acct-only]（仅同账号）
 //        [--old]（装成不认识新消息的旧版本：不报 caps）  [--incident]（多发一次事故）  [--exit-after 毫秒]
 //        [--reach open|easy|hard|unknown] [--v6]（自报网络可达性，设备列表里显示“直连 / 中继”）
+//        [--ask allow|deny|stdin|hang]（当面同意，规范 3.5：有人“请求连接”时自动接受 / 自动拒绝 / 在终端里按 y、n 回答 /
+//          一直不理到超时；不给就是没人值守的设备，不报 ask1）  [--ask-delay 毫秒]（allow / deny 过多久再回答，默认 300）
 // 接入密钥：SUPERDESK_DATA_DIR=<数据目录> node server/index.js --show-host-key
 const crypto = require('node:crypto');
 const { Device, identity, access } = require('../../sdk/js');
@@ -35,6 +37,25 @@ const LV = { debug: 0, info: 1, warn: 2, error: 3 };
 // 身份密钥：每次启动现生成，--idseed 给定时由它派生（同一设备码保持同一把）
 const seed = arg('idseed', '');
 const pass = arg('pass', ''), salt = crypto.randomBytes(8).toString('hex');
+// 当面同意：打出一行 `_ask`（谁、核对码），按 --ask 的办法回答
+const askMode = arg('ask', ''), askDelay = Number(arg('ask-delay', 300));
+const askWaiting = new Map(); // sid -> 回答用的函数（stdin 模式）
+const onAsk = (q) => new Promise((done) => {
+  say({ type: '_ask', sid: q.sid, who: q.who, code: q.code, wait: q.wait });
+  if (askMode === 'allow' || askMode === 'deny') return setTimeout(() => { say({ type: '_ask-answer', sid: q.sid, ok: askMode === 'allow' }); done(askMode === 'allow'); }, askDelay);
+  if (askMode === 'stdin') { askWaiting.set(q.sid, done); process.stderr.write(`\n有人请求连接：${q.who}，核对码 ${q.code}。接受按 y 回车，拒绝按 n 回车（${q.wait} 秒内）\n`); }
+  // hang：不回答，等 Gate 自己超时
+});
+if (askMode === 'stdin') {
+  process.stdin.setEncoding('utf8');
+  process.stdin.on('data', (t) => {
+    const ok = /^\s*y/i.test(t), first = askWaiting.entries().next().value;
+    if (!first) return;
+    askWaiting.delete(first[0]);
+    say({ type: '_ask-answer', sid: first[0], ok });
+    first[1](ok);
+  });
+}
 const dev = new Device({
   ws: server.replace(/^http/, 'ws').replace(/\/$/, '') + '/ws',
   hostKey: key,
@@ -45,14 +66,16 @@ const dev = new Device({
   code: arg('code', access.newCode()),
   fixed: pass ? { salt, hash: access.hashPass(salt, pass) } : undefined,
   acctOnly: has('acct-only'),
+  ...(askMode && !old ? { onAsk, onAskEnd: (sid, why) => { askWaiting.delete(sid); say({ type: '_ask-end', sid, why }); } } : {}),
   // --reach open|easy|hard|unknown [--v6]：自报网络可达性（规范 5.4）
   ...(arg('reach', '') ? { reach: { nat: arg('reach', ''), v6: has('v6') } } : {}),
   ...(old ? { rawCaps: [], ident: false } : { caps: ['tele1'] }),
   extra: { lans: ['192.168.1.50'], ...(old ? {} : { os: 'macOS 15.2 (24C101)', arch: 'aarch64' }) },
 });
 
-// 一份带 DTLS 指纹的假 SDP：够签名和验签用，建不了真的连接
-const fakeSdp = () => `v=0\r\no=- ${Date.now()} 1 IN IP4 0.0.0.0\r\ns=-\r\nt=0 0\r\na=fingerprint:sha-256 ${[...crypto.randomBytes(32)].map((b) => b.toString(16).padStart(2, '0').toUpperCase()).join(':')}\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\nc=IN IP4 0.0.0.0\r\na=setup:actpass\r\na=mid:0\r\n`;
+// 一份带 DTLS 指纹的假 SDP：够签名和验签用，建不了真的连接。ICE 口令、SCTP 端口也写上：浏览器才肯收下它并回 answer，
+// 在浏览器里联调时就能看到“answer 带着签名回来、通行票被兑掉”（_accepted）这一步
+const fakeSdp = () => `v=0\r\no=- ${Date.now()} 1 IN IP4 0.0.0.0\r\ns=-\r\nt=0 0\r\na=group:BUNDLE 0\r\na=fingerprint:sha-256 ${[...crypto.randomBytes(32)].map((b) => b.toString(16).padStart(2, '0').toUpperCase()).join(':')}\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\nc=IN IP4 0.0.0.0\r\na=ice-ufrag:${crypto.randomBytes(3).toString('hex')}\r\na=ice-pwd:${crypto.randomBytes(12).toString('hex')}\r\na=setup:actpass\r\na=mid:0\r\na=sctp-port:5000\r\na=max-message-size:262144\r\n`;
 
 dev.on('id', (id) => say({ type: '_id', id }));
 dev.on('code', (code) => say({ type: '_code', code }));

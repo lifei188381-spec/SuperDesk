@@ -68,7 +68,16 @@ test('SDK 写的设备通过设备一致性测试（含锁定）；经免登录�
     const a = await dev('424242');
     const anon = await deviceSuite.run({ ws: decl.ws, device: a.id, pass: '424242' });
     assert.deepStrictEqual(brief(anon).filter((x) => !/ skip：/.test(x)), []);
-    assert.deepStrictEqual(anon.filter((r) => r.status === 'pass').map((r) => r.id), ['D-2', 'D-1', 'D-3', 'D-4', 'D-5']);
+    assert.deepStrictEqual(anon.filter((r) => r.status === 'pass').map((r) => r.id), ['D-2', 'D-1', 'D-3', 'D-4', 'D-5', 'D-10']);
+    // 当面同意（D-10）：有人值守的设备，接受和拒绝各走一轮（经账号，免登录入口默认不让请求）
+    let answer = true;
+    const m = await new Device({ ws: decl.ws, hostKey: s.hostKey, code: '246810', name: '有人的设备', onAsk: () => Promise.resolve(answer) }).start();
+    m.on('session', (x) => x.offer({ type: 'offer', sdp: `v=0\r\na=fingerprint:sha-256 ${x.sid}\r\n` }));
+    devs.push(m);
+    const tk = (await site.login(decl.base, 'admin', s.pw)).token;
+    assert.deepStrictEqual(brief(await deviceSuite.run({ ws: decl.ws, token: tk, device: m.id, pass: '246810', only: ['D-2', 'D-10'], ask: 'accept' })), []);
+    answer = false;
+    assert.deepStrictEqual(brief(await deviceSuite.run({ ws: decl.ws, token: tk, device: m.id, pass: '246810', only: ['D-2', 'D-10'], ask: 'deny' })), []);
     // 账号登录 + 锁定：换一台设备，免得撞上服务方对同一台设备每分钟的核对上限
     const b = await dev('135790');
     const { token } = await site.login(decl.base, 'admin', s.pw);

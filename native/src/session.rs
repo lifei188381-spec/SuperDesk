@@ -105,7 +105,7 @@ impl VideoCfg {
 /// RTCP 拦截器：把浏览器发来的“请求关键帧”（PLI / FIR）交给应用层，
 /// 其余 RTCP 已经被前面的默认拦截器（重传、码率反馈等）处理过，这里不再往上送
 #[derive(Default)]
-struct KeyframeRequestForwarder {
+pub(crate) struct KeyframeRequestForwarder {
     read_queue: VecDeque<TaggedPacket>,
     write_queue: VecDeque<TaggedPacket>,
 }

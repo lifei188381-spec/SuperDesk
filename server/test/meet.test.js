@@ -26,7 +26,7 @@ async function startServer(meet = {}) {
   const pw = (/网页登录初始密码\s*:\s*(\S+)/.exec(out) || [])[1];
   const base = `http://127.0.0.1:${port}`;
   const token = (await (await fetch(base + '/api/login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username: 'admin', password: pw }) })).json()).token;
-  return { base, ws: `ws://127.0.0.1:${port}/meet`, token, stop: () => { proc.removeAllListeners('exit'); proc.kill(); fs.rmSync(dir, { recursive: true, force: true }); } };
+  return { base, ws: `ws://127.0.0.1:${port}/meet`, sig: `ws://127.0.0.1:${port}/ws`, hostKey: JSON.parse(fs.readFileSync(path.join(dir, 'data.json'), 'utf8')).hostKey, token, stop: () => { proc.removeAllListeners('exit'); proc.kill(); fs.rmSync(dir, { recursive: true, force: true }); } };
 }
 function peer(url) {
   const w = new WebSocket(url), queue = [], waiters = [];
@@ -40,6 +40,7 @@ function peer(url) {
     setTimeout(() => { const k = waiters.indexOf(x); if (k >= 0) { waiters.splice(k, 1); at.message += '，队列里有 ' + JSON.stringify(queue).slice(0, 300); j(at); } }, ms);
   });
   w.ev = (name, ms) => w.next((m) => m.ev === name, ms);
+  w.none = async (f, ms = 300) => { await new Promise((r) => setTimeout(r, ms)); assert.strictEqual(queue.findIndex(f), -1, '不该收到的消息'); };
   let n = 0;
   w.call = async (type, args = {}) => {
     const rid = ++n;
@@ -91,7 +92,7 @@ test('会议：建房间、进出、发和订阅、密码、主持人、人数�
     const jb = await b.call('join', { room, name: ' 小乙\n', pass: 'k9' });
     assert.deepStrictEqual(jb.peers.map((x) => [x.id, x.name, x.host, x.acct, x.hand, x.producers]), [[ja.me, 'admin', true, true, false, []]]);
     assert.deepStrictEqual([jb.settings, jb.quiet, typeof jb.key], [{ lock: false, waiting: false, allowUnmute: true, muteOnJoin: false }, false, 'string']);
-    assert.deepStrictEqual((await a.ev('joined')).peer, { id: jb.me, name: '小乙', host: false, acct: false, hand: false, producers: [] });
+    assert.deepStrictEqual((await a.ev('joined')).peer, { id: jb.me, name: '小乙', host: false, cohost: false, acct: false, hand: false, ctl: '', producers: [] });
 
     // 通道：每个方向一条
     await assert.rejects(b.call('produce', { transport: 'x', kind: 'audio', source: 'mic', rtpParameters: OPUS }), /没有上行通道/);
@@ -286,6 +287,329 @@ test('会议：等候室、锁定、静音控制、举手、聊天、断线重�
     await a.call('resume', { id: ca.id });
   } finally {
     socks.forEach((x) => { try { x.terminate(); } catch {} });
+    s.stop();
+  }
+});
+
+// 原生客户端的 WebRTC 库发出来的 offer 大致长这样：一条 H.264 视频、一条 Opus 声音，各带 SSRC
+const FP = 'sha-256 ' + Array.from({ length: 32 }, (_, i) => (i + 16).toString(16).toUpperCase()).join(':');
+const OFFER = [
+  'v=0', 'o=- 123 2 IN IP4 127.0.0.1', 's=-', 't=0 0', `a=fingerprint:${FP}`, 'a=group:BUNDLE 0 1',
+  'm=video 9 UDP/TLS/RTP/SAVPF 96 102 103', 'c=IN IP4 0.0.0.0', 'a=setup:actpass', 'a=mid:0', 'a=ice-ufrag:abcd', 'a=ice-pwd:abcdefghijklmnopqrstuvwx',
+  'a=rtcp-mux', 'a=rtcp-rsize',
+  'a=rtpmap:96 H265/90000',
+  'a=rtpmap:102 H264/90000', 'a=fmtp:102 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f', 'a=rtcp-fb:102 nack', 'a=rtcp-fb:102 nack pli', 'a=rtcp-fb:102 goog-remb',
+  'a=rtpmap:103 rtx/90000', 'a=fmtp:103 apt=102',
+  'a=extmap:1 urn:ietf:params:rtp-hdrext:sdes:mid', 'a=extmap:9 urn:example:unknown',
+  'a=ssrc-group:FID 1111 2222', 'a=ssrc:1111 cname:sd', 'a=ssrc:2222 cname:sd', 'a=sendonly',
+  'm=audio 9 UDP/TLS/RTP/SAVPF 111', 'c=IN IP4 0.0.0.0', 'a=setup:actpass', 'a=mid:1', 'a=ice-ufrag:abcd', 'a=ice-pwd:abcdefghijklmnopqrstuvwx',
+  'a=rtcp-mux', 'a=rtpmap:111 opus/48000/2', 'a=fmtp:111 minptime=10;useinbandfec=1;stereo=1;sprop-stereo=1', 'a=ssrc:3333 cname:sd', 'a=sendonly',
+  'm=application 9 UDP/DTLS/SCTP webrtc-datachannel', 'c=IN IP4 0.0.0.0', 'a=mid:2',
+].join('\r\n') + '\r\n';
+
+test('会议：原生客户端凭共享码把屏幕推进来（SDP 入口）', { skip: hasMediasoup ? false : '没装 mediasoup' }, async () => {
+  const s = await startServer();
+  const socks = [];
+  const open = async () => { const p = await peer(s.ws); socks.push(p); return p; };
+  try {
+    const a = await open();
+    const { room } = await a.call('create', { token: s.token });
+    const ja = await a.call('join', { room, token: s.token });
+    const b = await open();
+    const jb = await b.call('join', { room, name: '小乙' });
+    await a.ev('joined');
+
+    // 共享码：在会议里的人才能要；乱填的进不来；一次性
+    const x = await open();
+    await assert.rejects(x.call('share-token'), /还没进会议/);
+    await assert.rejects(x.call('companion', { token: 'nope' }), /共享码不对/);
+    await assert.rejects(x.call('publish', { sdp: OFFER }), /先凭共享码连进来/);
+    const { token } = await b.call('share-token');
+    assert.deepStrictEqual(await x.call('companion', { token }), { title: 'admin 的会议', name: '小乙' });
+    const y = await open();
+    await assert.rejects(y.call('companion', { token }), /共享码不对/);
+    // 伴随连接不是参会者：订阅、聊天、再进房间都不行
+    await assert.rejects(x.call('chat', { text: '在吗' }), /还没进会议/);
+    await assert.rejects(x.call('transport', { dir: 'recv' }), /还没进会议/);
+    await assert.rejects(x.call('join', { room, name: '混进来' }), /已经在会议里|这条连接/);
+
+    // 推：offer 里没有视频不行；有的话回 answer，别人看到的是“小乙”的屏幕和屏幕声音，小乙本人收到通知
+    await assert.rejects(x.call('publish', { sdp: OFFER.replace(/m=video[\s\S]*?(?=m=audio)/, '') }), /没有视频轨/);
+    const { sdp } = await x.call('publish', { sdp: OFFER });
+    assert.match(sdp, /a=ice-lite/);
+    assert.match(sdp, /a=group:BUNDLE 0 1\r\n/);
+    assert.match(sdp, /m=video 7 UDP\/TLS\/RTP\/SAVPF 102 103\r\n/);
+    assert.match(sdp, /a=rtpmap:102 H264\/90000\r\na=fmtp:102 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f/);
+    assert.match(sdp, /a=rtcp-fb:102 nack pli/);
+    assert.match(sdp, /a=extmap:1 urn:ietf:params:rtp-hdrext:sdes:mid/);
+    assert.doesNotMatch(sdp, /H265|urn:example:unknown/);
+    assert.match(sdp, /m=audio 7 UDP\/TLS\/RTP\/SAVPF 111\r\n/);
+    assert.match(sdp, /m=application 0 /);
+    assert.match(sdp, /a=setup:passive/);
+    assert.match(sdp, /a=candidate:\S+ 1 udp \d+ 127\.0\.0\.1 \d+ typ host/);
+    assert.match(sdp, /a=fingerprint:sha-256 [0-9A-F:]{95}/);
+    const p1 = await a.ev('produce'), p2 = await a.ev('produce');
+    assert.deepStrictEqual([p1.peer, p1.producer.source, p1.producer.kind, p2.producer.source], [jb.me, 'screen', 'video', 'screen-audio']);
+    assert.deepStrictEqual(await b.ev('companion'), { ev: 'companion', on: true });
+    // 别人订阅得到；后进来的人在小乙名下看到这两路；这时别人不能再共享
+    await a.call('transport', { dir: 'recv' });
+    const c = await a.call('consume', { producer: p1.producer.id, caps: ja.caps });
+    assert.strictEqual(c.rtpParameters.codecs[0].mimeType, 'video/H264');
+    const d = await open();
+    const jd = await d.call('join', { room, name: '小丁' });
+    assert.deepStrictEqual(jd.peers.find((q) => q.id === jb.me).producers.map((q) => q.source), ['screen', 'screen-audio']);
+    await assert.rejects(a.call('share-token'), /已经有人在共享屏幕/);
+    await assert.rejects(b.call('share-token'), /已经有人在共享屏幕/);
+
+    // 本人点停止：两路都停，订阅的收到关闭，伴随连接被关掉
+    await b.call('companion-stop');
+    assert.deepStrictEqual(await b.ev('companion'), { ev: 'companion', on: false, reason: '已停止共享' });
+    assert.deepStrictEqual((await a.ev('unproduce')).id, p1.producer.id);
+    assert.deepStrictEqual(await a.ev('consumer-closed'), { ev: 'consumer-closed', id: c.id });
+    assert.match((await x.ev('closed')).reason, /已停止共享/);
+    await x.gone;
+
+    // 设备那头没允许（拒绝了或没人应答）：发起的人马上知道，不用干等
+    const t0 = (await b.call('share-token')).token;
+    const xn = await open();
+    assert.deepStrictEqual(await xn.call('companion-no', { token: t0 }), {});
+    const no = await b.ev('companion');
+    assert.deepStrictEqual([no.on, no.refused, /没有允许/.test(no.reason)], [false, true, true]);
+
+    // 再来一次：这回客户端自己断了；然后本人离开时带走伴随连接
+    const t2 = (await b.call('share-token')).token;
+    const x2 = await open();
+    await x2.call('companion', { token: t2 });
+    await x2.call('publish', { sdp: OFFER });
+    await b.ev('companion');
+    x2.terminate();
+    assert.deepStrictEqual(await b.ev('companion'), { ev: 'companion', on: false, reason: '共享的连接断了' });
+    const t3 = (await b.call('share-token')).token;
+    const x3 = await open();
+    await x3.call('companion', { token: t3 });
+    await x3.call('publish', { sdp: OFFER });
+    await b.ev('companion');
+    await b.call('leave');
+    assert.match((await x3.ev('closed')).reason, /离开了会议/);
+    await x3.gone;
+  } finally {
+    socks.forEach((q) => { try { q.terminate(); } catch {} });
+    s.stop();
+  }
+});
+
+// 信令连接（/ws）上的一头：设备或者登录了的控制端
+function sig(url) {
+  const w = new WebSocket(url), queue = [], waiters = [];
+  w.on('message', (b) => { const m = JSON.parse(b); const i = waiters.findIndex((x) => x.f(m)); if (i >= 0) waiters.splice(i, 1)[0].r(m); else queue.push(m); });
+  w.next = (f, ms = 5000) => new Promise((r, j) => {
+    const i = queue.findIndex(f);
+    if (i >= 0) return r(queue.splice(i, 1)[0]);
+    const x = { f, r };
+    waiters.push(x);
+    setTimeout(() => { const k = waiters.indexOf(x); if (k >= 0) { waiters.splice(k, 1); j(new Error('等不到消息')); } }, ms);
+  });
+  w.none = async (f, ms = 300) => { await new Promise((r) => setTimeout(r, ms)); assert.strictEqual(queue.findIndex(f), -1, '不该收到的消息'); };
+  w.put = (o) => w.send(JSON.stringify(o));
+  return new Promise((r, j) => { w.on('open', () => r(w)); w.on('error', j); });
+}
+
+test('会议：叫自己账号名下的设备共享屏幕（共享码经信令发给设备）', { skip: hasMediasoup ? false : '没装 mediasoup' }, async () => {
+  const s = await startServer();
+  const socks = [];
+  const keep = (x) => { socks.push(x); return x; };
+  const device = async (id, caps) => {
+    const h = keep(await sig(s.sig));
+    h.put({ type: 'host', key: s.hostKey, id, secret: ('s' + id).repeat(3), name: '机器' + id.slice(-1), version: '0.12.115', caps });
+    await h.next((m) => m.type === 'ok');
+    return h;
+  };
+  try {
+    // 三台设备：自己名下能共享的、自己名下版本旧的、别人的
+    const mine = await device('100000001', ['meet1']);
+    const old = await device('100000002', []);
+    const other = await device('100000003', ['meet1']);
+    const c = keep(await sig(s.sig));
+    c.put({ type: 'auth', token: s.token });
+    await c.next((m) => m.type === 'ok');
+    for (const id of ['100000001', '100000002']) { c.put({ type: 'device-bind', rid: id, device: id, secret: ('s' + id).repeat(3) }); assert.strictEqual((await c.next((m) => m.type === 'reply' && m.rid === id)).ok, true); }
+
+    const a = keep(await peer(s.ws));
+    const { room } = await a.call('create', { token: s.token, title: '周会' });
+    await assert.rejects(a.call('share-devices'), /还没进会议/);
+    await a.call('join', { room, token: s.token, name: '老张' });
+    const g = keep(await peer(s.ws));
+    await g.call('join', { room, name: '访客' });
+
+    // 只列自己名下、在线、能共享的；没登录的人一台也没有，也叫不动任何设备
+    assert.deepStrictEqual((await a.call('share-devices')).list.map((d) => [d.id, d.name]), [['100000001', '机器1']]);
+    assert.deepStrictEqual(await g.call('share-devices'), { list: [] });
+    await assert.rejects(g.call('share-via', { device: '100000001' }), /要登录账号/);
+    await assert.rejects(a.call('share-via', { device: '100000003' }), /不是你账号名下/);
+    await assert.rejects(a.call('share-via', { device: '100000002' }), /不在线，或者不是你账号名下/);
+    await assert.rejects(a.call('share-via', { device: '999999999' }), /不在线/);
+    await other.none((m) => m.type === 'meet-share');
+    await old.none((m) => m.type === 'meet-share', 50);
+
+    // 叫自己的设备：设备收到共享码（页面拿不到），凭它进来推
+    assert.deepStrictEqual(await a.call('share-via', { device: '100000001' }), { ttl: 120 });
+    const ms = await mine.next((m) => m.type === 'meet-share');
+    assert.deepStrictEqual([ms.title, ms.from, typeof ms.token], ['周会', '老张', 'string']);
+    const x = keep(await peer(s.ws));
+    assert.deepStrictEqual(await x.call('companion', { token: ms.token }), { title: '周会', name: '老张' });
+    await x.call('publish', { sdp: OFFER });
+    assert.deepStrictEqual(await a.ev('companion'), { ev: 'companion', on: true });
+    assert.strictEqual((await g.ev('produce')).producer.source, 'screen');
+
+    // 允许别人请求控制那台电脑：开了别人才看得到设备码；后进来的人也看得到；停止共享时收回
+    await assert.rejects(g.call('share-control', { on: true }), /没有在用客户端共享/);
+    await a.call('share-control', { on: true });
+    const ja2 = await a.call('share-devices');
+    assert.ok(ja2.list.length);
+    const ctl = await g.ev('screen-ctl');
+    assert.deepStrictEqual([ctl.device, typeof ctl.peer], ['100000001', 'string']);
+    const late = keep(await peer(s.ws));
+    assert.strictEqual((await late.call('join', { room, name: '后来的' })).peers.find((q) => q.id === ctl.peer).ctl, '100000001');
+    await a.call('share-control', { on: false });
+    assert.strictEqual((await g.ev('screen-ctl')).device, '');
+    await a.call('share-control', { on: true });
+    await g.ev('screen-ctl');
+    await a.call('companion-stop');
+    assert.strictEqual((await g.ev('screen-ctl')).device, '');
+  } finally {
+    socks.forEach((q) => { try { q.terminate(); } catch {} });
+    s.stop();
+  }
+});
+
+test('会议：联席主持人、转让主持人', { skip: hasMediasoup ? false : '没装 mediasoup' }, async () => {
+  const s = await startServer();
+  const socks = [];
+  const open = async () => { const p = await peer(s.ws); socks.push(p); return p; };
+  try {
+    const a = await open();
+    const { room } = await a.call('create', { token: s.token });
+    const ja = await a.call('join', { room, token: s.token });
+    const b = await open(), c = await open(), d = await open();
+    const jb = await b.call('join', { room, name: '小乙' });
+    const jc = await c.call('join', { room, name: '小丙' });
+    const jd = await d.call('join', { room, name: '小丁' });
+
+    // 只有主持人能指定；指定后所有人知道
+    await assert.rejects(b.call('cohost', { peer: jc.me }), /只有主持人能指定/);
+    await a.call('cohost', { peer: jb.me });
+    assert.deepStrictEqual(await c.ev('cohost'), { ev: 'cohost', peer: jb.me, on: true });
+    await a.call('cohost', { peer: jc.me });
+    // 联席能管会议：改设置、静音、放下别人的手、看等候名单、放行、请普通成员离开
+    await b.call('set', { waiting: true });
+    await d.call('hand', { on: true });
+    await b.call('hand', { peer: jd.me, on: false });
+    await b.call('mute', { all: true });
+    const e = await open();
+    await e.call('join', { room, name: '小戊' });
+    const w = await b.next((m) => m.ev === 'waiting' && m.list.length === 1);
+    await c.next((m) => m.ev === 'waiting' && m.list.length === 1);
+    await a.next((m) => m.ev === 'waiting' && m.list.length === 1);
+    await d.none((m) => m.ev === 'waiting');
+    await b.call('admit', { peer: w.list[0].id });
+    const je = (await e.ev('admitted')).data;
+    assert.deepStrictEqual(je.peers.filter((x) => x.cohost).map((x) => x.name).sort(), ['小丙', '小乙']);
+    // 联席做不了的：请主持人或别的联席离开、结束会议、指定联席、转让
+    await assert.rejects(b.call('kick', { peer: ja.me }), /联席主持人不能/);
+    await assert.rejects(b.call('kick', { peer: jc.me }), /联席主持人不能/);
+    await assert.rejects(b.call('end'), /只有主持人能结束/);
+    await assert.rejects(b.call('host-give', { peer: jc.me }), /只有主持人能转让/);
+    await b.call('kick', { peer: je.me });
+    await e.gone;
+    // 取消联席：马上管不了了
+    await a.call('cohost', { peer: jc.me, on: false });
+    await assert.rejects(c.call('set', { lock: true }), /只有主持人/);
+
+    // 联席断线后凭重连凭据回来还是联席
+    b.terminate();
+    await a.next((m) => m.ev === 'left' && m.peer === jb.me);
+    const b2 = await open();
+    const jb2 = await b2.call('join', { room, rejoin: jb.key });
+    assert.strictEqual((await a.next((m) => m.ev === 'joined' && m.peer.id === jb2.me)).peer.cohost, true);
+    await b2.call('set', { waiting: false });
+
+    // 转让主持人：对方成了主持人，自己变回普通成员
+    await a.call('host-give', { peer: jd.me });
+    assert.strictEqual((await c.ev('host')).peer, jd.me);
+    await assert.rejects(a.call('end'), /只有主持人能结束/);
+    // 主持人掉线：优先交给联席
+    d.terminate();
+    assert.strictEqual((await c.next((m) => m.ev === 'host' && m.peer !== jd.me)).peer, jb2.me);
+  } finally {
+    socks.forEach((q) => { try { q.terminate(); } catch {} });
+    s.stop();
+  }
+});
+
+test('会议：个人会议号、预约的会议、多个转发进程', { skip: hasMediasoup ? false : '没装 mediasoup' }, async () => {
+  const s = await startServer({ workers: 2 });
+  const socks = [];
+  const open = async () => { const p = await peer(s.ws); socks.push(p); return p; };
+  try {
+    const a = await open();
+    await assert.rejects(a.call('my-meetings', {}), /要先登录账号/);
+    // 个人会议号：9 位数字，固定
+    const m1 = await a.call('my-meetings', { token: s.token });
+    assert.match(m1.personal.id, /^[1-9]\d{8}$/);
+    assert.deepStrictEqual([m1.personal.title, m1.personal.personal, m1.personal.live, m1.list], ['admin 的个人会议室', true, 0, []]);
+    assert.strictEqual((await a.call('my-meetings', { token: s.token })).personal.id, m1.personal.id);
+
+    // 预约：时间要像样；存下来能改能删
+    const start = Date.now() + 3600e3;
+    await assert.rejects(a.call('meeting-save', { token: s.token, title: '周会' }), /开始时间不对/);
+    await assert.rejects(a.call('meeting-save', { token: s.token, title: '周会', start: Date.now() - 3 * 24 * 3600e3 }), /开始时间不对/);
+    const sv = await a.call('meeting-save', { token: s.token, title: ' 周会 ', pass: 'k9', start, minutes: 5, waiting: true });
+    assert.deepStrictEqual([sv.title, sv.pass, sv.start, sv.minutes, sv.waiting, sv.muteOnJoin, sv.personal, sv.live], ['周会', 'k9', start, 15, true, false, false, 0]);
+    assert.match(sv.id, /^[1-9]\d{8}$/);
+    assert.deepStrictEqual((await a.call('meeting-save', { token: s.token, id: sv.id, title: '周会（改）', pass: 'k9', start, minutes: 90, waiting: true })).minutes, 90);
+    await assert.rejects(a.call('meeting-save', { token: s.token, id: '123456789', title: 'x', start }), /没有这场会议/);
+    assert.deepStrictEqual((await a.call('my-meetings', { token: s.token })).list.map((x) => [x.id, x.title]), [[sv.id, '周会（改）']]);
+
+    // 还没人进：看得到名称和时间；进的时候才开房间，带着预约时定的密码和设置；会议号里的空格、横线不碍事
+    const g = await open();
+    assert.deepStrictEqual(await g.call('peek', { room: sv.id.slice(0, 3) + ' ' + sv.id.slice(3, 6) + '-' + sv.id.slice(6) }), { title: '周会（改）', pass: true, n: 0, max: 16, start });
+    await assert.rejects(g.call('join', { room: sv.id, name: '早到的' }), /要密码/);
+    const jg = await g.call('join', { room: sv.id, name: '早到的', pass: 'k9' });
+    assert.deepStrictEqual([jg.title, jg.host, jg.settings.waiting], ['周会（改）', jg.me, true]);
+    // 发起人后进来：不用密码、不用等候，接过主持人
+    const ja = await a.call('join', { room: sv.id, token: s.token });
+    assert.strictEqual(ja.host, ja.me);
+    assert.strictEqual((await g.ev('host')).peer, ja.me);
+    assert.strictEqual((await a.call('my-meetings', { token: s.token })).list[0].live, 2);
+    // 正开着时改名称、密码：马上生效
+    await a.call('meeting-save', { token: s.token, id: sv.id, title: '周会', pass: 'new', start, minutes: 90 });
+    const h = await open();
+    assert.deepStrictEqual(await h.call('peek', { room: sv.id }), { title: '周会', pass: true, n: 2, max: 16 });
+    await assert.rejects(h.call('join', { room: sv.id, name: '小辛', pass: 'k9' }), /密码不对/);
+
+    // 个人会议室和预约的会议同时开着：两个转发进程各带一个，端口不同
+    const p2 = await open();
+    const jp = await p2.call('join', { room: m1.personal.id, token: s.token });
+    const t1 = await a.call('transport', { dir: 'send' }), t2 = await p2.call('transport', { dir: 'send' });
+    const port = (t) => t.iceCandidates.find((c) => c.protocol === 'udp').port;
+    assert.strictEqual(Math.abs(port(t1) - port(t2)), 2);
+    assert.strictEqual(jp.title, 'admin 的个人会议室');
+
+    // 结束了记录还在，能再开；删掉预约的；个人会议室删不掉
+    a.send(JSON.stringify({ type: 'end' }));
+    await g.gone;
+    const g2 = await open();
+    assert.strictEqual((await g2.call('peek', { room: sv.id })).n, 0);
+    const a2 = await open();
+    await a2.call('meeting-del', { token: s.token, id: sv.id });
+    await assert.rejects(a2.call('meeting-del', { token: s.token, id: m1.personal.id }), /没有这场会议/);
+    await assert.rejects(g2.call('peek', { room: sv.id }), /没有这个会议/);
+    // 乱猜会议号：次数多了先歇着
+    let last = '';
+    for (let i = 0; i < 21; i++) last = await g2.call('peek', { room: String(200000000 + i) }).then(() => '', (e) => e.message);
+    assert.match(last, /次数太多/);
+  } finally {
+    socks.forEach((q) => { try { q.terminate(); } catch {} });
     s.stop();
   }
 });

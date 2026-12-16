@@ -86,6 +86,8 @@ fn get_state() -> Value {
         "privacyImage": crate::overlay::privacy_image().is_some(),
         "lockConnect": cfg.lock_on_connect,
         "indicator": !cfg.hide_indicator,
+        "ask": !cfg.no_ask,
+        "askOk": crate::ask::supported(),
         "wallShare": crate::wallpaper::share_mode(&cfg),
         "muteLocal": cfg.mute_local,
         // 远控用虚拟屏时摘掉物理屏：只有装得了虚拟屏驱动的 Windows（不含 Windows 7 兼容版）有这个功能
@@ -496,7 +498,7 @@ async fn net_quick() -> R<Value> {
 /// 在程序自己的窗口里远程控制一台设备：窗口直接进入会话，不经过登录页和设备列表。
 /// mode：office 办公 / game 游戏；view 只看不操作；files 连上后直接打开文件面板
 #[tauri::command]
-async fn open_remote(app: tauri::AppHandle, device: String, name: String, mode: String, view: bool, files: bool, pass: Option<String>, remember: Option<bool>) -> R<()> {
+async fn open_remote(app: tauri::AppHandle, device: String, name: String, mode: String, view: bool, files: bool, pass: Option<String>, remember: Option<bool>, ask: Option<bool>) -> R<()> {
     let cfg = config::read();
     // “设备码@站点”：连别家站点上的设备（协议 8.3 第 4 步）。读那一家的声明，走它的免登录入口；
     // 本机登录的账号、令牌都不给它。写的就是本机这一家时当普通设备码处理
@@ -561,11 +563,13 @@ async fn open_remote(app: tauri::AppHandle, device: String, name: String, mode: 
     // 别家站点上的设备，设备簿和记住的密码都按“设备码@站点”存
     let saved = crate::tunnel_client::saved_pass(&key);
     let remember = remember.unwrap_or(false) || !saved.is_empty();
-    let pass = pass.filter(|p| !p.is_empty()).unwrap_or(saved);
+    // ask：界面上点了“不知道密码？请对方同意”——不带密码（记住的也不用），窗口打开后直接向对方发请求（规范 3.5）
+    let ask = ask.unwrap_or(false);
+    let pass = if ask { String::new() } else { pass.filter(|p| !p.is_empty()).unwrap_or(saved) };
     let _ = files; // 老的“远控窗口里的文件面板”已经去掉，文件传输走独立窗口
     // tb：页面最上面那条工具栏怎么和窗口配合。macOS 上它就是窗口的标题栏（系统标题栏透明、不显示文字）；
     // 其他系统保留系统标题栏，那一条排在它下面
-    let embed = serde_json::json!({ "token": token, "device": device, "mode": mode, "view": view, "pass": pass, "remember": remember, "tb": if cfg!(target_os = "macos") { "mac" } else { "win" },
+    let embed = serde_json::json!({ "token": token, "device": device, "mode": mode, "view": view, "pass": pass, "ask": ask, "remember": remember, "tb": if cfg!(target_os = "macos") { "mac" } else { "win" },
         // server：信令和诊断上报往哪里连（本地页面没法按自己的地址推算）
         "server": server,
         // clip：本机程序可以替页面读写系统剪贴板（页面自己做不到，只能弹输入框）
@@ -998,11 +1002,12 @@ async fn set_term_policy(policy: String) -> R<()> {
     .map_err(es)?
 }
 
-/// 被控端的开关类设置：indicator（本机浮窗）/ mute（被控静音）
+/// 被控端的开关类设置：indicator（本机浮窗）/ mute（被控静音）/ ask（允许别人“请求连接”）
 #[tauri::command]
 async fn set_host_option(name: String, on: bool) -> R<()> {
     let flag = match name.as_str() {
         "indicator" => "--indicator",
+        "ask" => "--ask",
         "mute" => "--mute-local",
         "blank" => "--blank-physical",
         "net" => "--net",
@@ -1019,6 +1024,7 @@ async fn set_host_option(name: String, on: bool) -> R<()> {
         let mut cfg = config::load().map_err(es)?;
         match name.as_str() {
             "indicator" => cfg.hide_indicator = !on,
+            "ask" => cfg.no_ask = !on,
             "net" => cfg.net = on,
             "blank" => cfg.blank_physical = on,
             _ => cfg.mute_local = on,
@@ -1433,7 +1439,7 @@ pub fn run() -> anyhow::Result<()> {
             if let Some(device) = args.iter().position(|a| a == "--connect").and_then(|i| args.get(i + 1)).cloned() {
                 let (handle, view) = (app.clone(), args.iter().any(|a| a == "--view"));
                 tauri::async_runtime::spawn(async move {
-                    let _ = open_remote(handle, device.clone(), device, "office".into(), view, false, None, None).await;
+                    let _ = open_remote(handle, device.clone(), device, "office".into(), view, false, None, None, None).await;
                 });
             } else if !args.iter().any(|a| a == "--hidden") {
                 show_main(app);
@@ -1475,7 +1481,7 @@ pub fn run() -> anyhow::Result<()> {
                 let view = args.iter().any(|a| a == "--view");
                 let handle = app.handle().clone();
                 tauri::async_runtime::spawn(async move {
-                    if let Err(e) = open_remote(handle, device.clone(), device, "office".into(), view, false, None, None).await {
+                    if let Err(e) = open_remote(handle, device.clone(), device, "office".into(), view, false, None, None, None).await {
                         log::warn!("打开远控窗口失败：{e}");
                     }
                 });

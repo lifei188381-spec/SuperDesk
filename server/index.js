@@ -48,7 +48,9 @@ const defaults = {
   // 适合只给自己人用、不想让外人挂设备的私有部署。接入密钥从来不是访问设备的凭据——连设备靠的是设备自己的验证码 / 固定密码。
   // hostPerIp：没带（对）密钥的设备，同一个来源地址最多同时在线几台、每天最多新登记几个设备码；带对密钥的不受限
   // publishKey：把被控端接入密钥写进 /.well-known/superdesk（host 关着时，别人的客户端填了地址就能把设备挂到这里来）
-  open: { guest: false, host: true, hostPerIp: 30, publishKey: false },
+  // ask：免登录的控制端能不能“请对方同意”（规范 3.5）。默认不能：没有账号的人只凭设备码就能让别人的电脑弹窗，
+  // 骚扰的成本太低；登录的账号不受这一项管
+  open: { guest: false, host: true, hostPerIp: 30, publishKey: false, ask: false },
   ssh: { allowHosts: [] }, // 为空表示不限制；否则只允许连接列表内主机
   // 飞行记录仪（三端自动上报的诊断数据，落在 <数据目录>/telemetry/）：保留天数、整个目录的大小上限。enabled:false 整个关掉
   telemetry: { enabled: true, days: 14, maxMB: 512 },
@@ -59,7 +61,7 @@ const defaults = {
   proxy: [],
   // 会议（server/meet.js，docs/protocol.md 第 10 节）：要另装可选依赖 mediasoup（npm install mediasoup，Node 22 以上）。
   // port：转发端口，UDP + TCP 都要从路由器转发进来；maxPeers：一个房间最多几人；announcedIp：对外公布的地址，留空用和中继同一个
-  meet: { enabled: true, port: 8770, announcedIp: '', maxPeers: 16, maxRooms: 50, maxUpKbps: 6000 },
+  meet: { enabled: true, port: 8770, announcedIp: '', maxPeers: 16, maxRooms: 50, maxUpKbps: 6000, workers: 1 },
 };
 let config = defaults;
 if (fs.existsSync(CONFIG_FILE)) {
@@ -161,6 +163,8 @@ data.devices = data.devices || {};
 data.invites = data.invites || [];
 // 跨账号组网（协议 9.1）：{ id, a: 发邀请的账号, b: 被邀请的账号, on: 对方接受了没有, t }
 data.meshLinks = data.meshLinks || [];
+// 存下来的会议（预约的、个人会议室）：server/meet.js 管
+data.meetings = Array.isArray(data.meetings) ? data.meetings : [];
 // 档位模板（server/plans.js）：演示站用，不接支付。用量每 30 秒落一次盘
 const plans = planMod.create(data, saveData);
 setInterval(() => plans.flush(), 30e3).unref();
@@ -1405,6 +1409,17 @@ try {
 const anonConnects = new Map(); // 来源地址 -> 免登录入口最近发起连接的时间点（限速用）
 const guestTries = new Map(); // 账号 -> 最近凭密码访问别人设备的时间点（限速用）
 const pairTries = new Map(); // 设备码 -> 最近几轮短码配对的时间点（限速用）
+// 当面同意的请求（规范 3.5）：发起方、发起方 + 设备、设备 各一份最近的时间点。弹窗会打扰人，限得比猜密码紧
+const askTries = new Map();
+const ASK_LIMIT = { pair: 3, from: 10, dev: 6, win: 600e3 };
+function askAllowed(from, dev) {
+  const now = Date.now(), keys = [['p:' + from + '>' + dev, ASK_LIMIT.pair], ['f:' + from, ASK_LIMIT.from], ['d:' + dev, ASK_LIMIT.dev]];
+  const lists = keys.map(([k]) => (askTries.get(k) || []).filter((t) => now - t < ASK_LIMIT.win));
+  if (lists.some((l, i) => l.length >= keys[i][1])) return false;
+  if (askTries.size > 5000) for (const [k, l] of askTries) if (!l.some((t) => now - t < ASK_LIMIT.win)) askTries.delete(k);
+  lists.forEach((l, i) => { l.push(now); askTries.set(keys[i][0], l); });
+  return true;
+}
 
 const tx = (ws, obj) => {
   if (ws.readyState === 1) ws.send(JSON.stringify(obj));
@@ -2242,7 +2257,7 @@ wssSignal.on('connection', (ws, req) => {
         ws.peerIp = ip;
         ws.user = { id: 'anon:' + ip, name: '未登录', role: 'anon' };
         // 只给打洞用的 STUN，不给中继（中继要登录）
-        tx(ws, { type: 'ok', anon: true, ice: iceServers(ip).filter((x) => !x.username), idlePause: plans.limit(null, 'idlePauseMin') || null });
+        tx(ws, { type: 'ok', anon: true, ask: !!config.open.ask, ice: iceServers(ip).filter((x) => !x.username), idlePause: plans.limit(null, 'idlePauseMin') || null });
       } else if (m.type === 'host' && (config.open.host !== false || safeEq(m.key || '', data.hostKey)) && /^\d{9}$/.test(m.id || '')) {
         // 接入密钥只管“谁能把设备挂上来”，默认不要（config.open.host）。设备码和设备私钥绑定：
         // 首次注册时登记私钥的哈希，之后同一设备码必须带同一把私钥，防止冒充已有设备
@@ -2455,6 +2470,14 @@ wssSignal.on('connection', (ws, req) => {
           guestTries.set(ws.user.id, g); pairTries.set(dev, t);
           tele.srv('guest.try', { dev, user: ws.user.name }, 'info', { ip: fromIp, rate: 'guest', max: 60 });
         }
+        // 当面同意（规范 3.5）：不知道密码的人请设备前的人点“接受”。服务器只转交、限流，同意不同意由设备本机的人决定；
+        // 两头各显示一个核对码（由双方的公钥和随机数算出），服务器换不了人。noask：这条路走不通，控制端据此只让输密码
+        if (d.step === 'ask') {
+          if (!h.info.caps.includes('ask1')) return gfail('对方的设备不支持请求连接（版本太旧，或者是不带界面的版本），请输入验证码或固定密码', 'noask');
+          if (role === 'anon' && !config.open.ask) return gfail('没有登录不能请对方同意：请先登录，或者输入验证码 / 固定密码', 'noask');
+          if (!askAllowed(ws.user.id, dev)) return gfail('请求太频繁，请过几分钟再试，或者输入验证码 / 固定密码', 'busy');
+          tele.srv('guest.ask', { dev, user: ws.user.name }, 'info', { ip: fromIp, rate: 'guest.ask', max: 60 });
+        }
         ws.pairId = ws.pairId || rand(9);
         return tx(h.ws, { type: 'pair', from: ws.pairId, who: `${ws.user.name}（${fromIp}）`, acct: canAccess(ws.user, dev), data: d });
       }
@@ -2505,6 +2528,11 @@ wssSignal.on('connection', (ws, req) => {
       for (const c of wssSignal.clients) {
         if (!to || c.pairId !== to) continue;
         tx(c, { type: 'pair', device: deviceId, data: m.data });
+        // 设备前的人点了“接受”：记一笔，账号的操作记录里看得到是谁凭同意进去的
+        if (m.data && m.data.k === 'guest' && m.data.step === 'ask-done' && m.data.ok === true) {
+          tele.srv('guest.ask.ok', { dev: deviceId, user: c.user && c.user.name }, 'info');
+          audit(c.user, 'ask', `${(hosts.get(deviceId) || { info: {} }).info.name || deviceId}：对方在设备上同意了连接请求`, c.peerIp || '');
+        }
         if (m.data && m.data.ok && m.data.k !== 'guest') {
           tele.srv('pair.ok', { dev: deviceId, user: c.user && c.user.name, fp: String(m.data.fp || '').slice(0, 30) }, 'info');
           audit(c.user, 'pair', `${(hosts.get(deviceId) || { info: {} }).info.name || deviceId}：用配对码加入授权名单（指纹 ${String(m.data.fp || '').slice(0, 30)}）`, c.peerIp || '');
@@ -2752,6 +2780,15 @@ const meet = require('./meet').createMeet({
   allow: (ip) => !locked(ip),
   fail: (ip) => noteFail(ip),
   note: (ev, d) => tele.srv(ev, d, 'info', { rate: ev, max: 200 }),
+  store: { list: () => data.meetings, save: saveData },
+  // 用客户端共享屏幕：只能叫自己账号名下、在线、版本够新的设备；消息经信令连接转过去，推不推由设备本机的人点了才算
+  devices: (uid) => [...hosts.values()].filter((h) => ((data.devices[h.info.id] || {}).owners || []).includes(uid) && h.info.caps.includes('meet1')).map((h) => ({ id: h.info.id, name: h.info.name, platform: h.info.platform })),
+  sendDevice: (uid, id, msg) => {
+    const h = hosts.get(String(id));
+    if (!h || !((data.devices[h.info.id] || {}).owners || []).includes(uid) || !h.info.caps.includes('meet1')) return false;
+    tx(h.ws, msg);
+    return true;
+  },
 });
 
 function onUpgrade(req, socket, head) {
