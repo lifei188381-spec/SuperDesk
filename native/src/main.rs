@@ -35,6 +35,8 @@ mod keymap;
 mod claim;
 // 会议共享（把屏幕推进会议）：要有画面采集，Linux 服务器版没有
 #[cfg(any(target_os = "macos", windows))]
+// 会议共享只由客户端界面的会议窗口发起（ui.rs），不带界面的版本（Linux 服务器版、Windows 7 兼容版）不编
+#[cfg(feature = "ui")]
 mod meet;
 /// 会议共享：共享哪块屏幕 / 哪几个应用
 #[cfg(any(target_os = "macos", windows))]

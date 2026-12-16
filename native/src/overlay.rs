@@ -448,6 +448,7 @@ pub fn indicator(items: Value, head: &str, mini: &str) {
 /// 会议共享（meet.rs）时主讲人摆的图层：摄像头小窗、图片真的显示在这台电脑的屏幕上，采集到的屏幕自然带着它们。
 /// layers 是 [{id, kind: 'cam' | 'img', x, y, w, round, img}]（位置和宽度是相对主屏的比例），空数组 = 全部收掉。
 /// 返回摄像头的状态：ok / unsupported / denied / none / busy，没有摄像头图层时是空的
+#[cfg_attr(not(feature = "ui"), allow(dead_code))]
 pub fn meet_layers(layers: Value) -> String {
     #[cfg(any(windows, target_os = "macos"))]
     {
@@ -481,6 +482,7 @@ pub fn meet_layers(layers: Value) -> String {
 }
 
 /// 给图层用的一张图片（PNG / JPEG 的原始字节）。先传图片，再在 meet_layers 里用它的编号
+#[cfg_attr(not(feature = "ui"), allow(dead_code))]
 pub fn meet_image(id: &str, bytes: &[u8]) {
     #[cfg(any(windows, target_os = "macos"))]
     {

@@ -158,6 +158,7 @@ thread_local! {
 
 /// 本线程之后建立的采集不要本程序自己的窗口（会议里共享整块屏时不把会议窗口自己拍进去，见 meet.rs）。
 /// 只有 macOS 在这里排除；Windows 由会议窗口自己设“不进截屏”（ui.rs）
+#[cfg_attr(not(feature = "ui"), allow(dead_code))]
 pub fn set_capture_no_self(on: bool) {
     NO_SELF.with(|c| c.set(on));
 }
@@ -167,6 +168,7 @@ pub fn capture_no_self() -> bool {
 }
 
 /// 设定本线程之后建立的采集流水线只采哪几个应用（进程号；空 = 整块屏）。会议里“共享应用”用，见 sharepick.rs
+#[cfg_attr(not(feature = "ui"), allow(dead_code))]
 pub fn set_capture_apps(pids: &[i32]) {
     APPS.with(|t| *t.borrow_mut() = pids.to_vec());
 }

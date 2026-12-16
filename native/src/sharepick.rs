@@ -6,6 +6,8 @@
 //!   - macOS：ScreenCaptureKit 本来就能“这块屏上只要这几个应用”（video/mac_vt.rs 建过滤器时用 `capture_pids`）；
 //!   - Windows：照常采整块屏，每帧按当时的窗口叠放把其余部分涂黑（`WinMask`，video/win_mf.rs 的读回流水线里用）。
 //! - 图层（摄像头小窗、图片）是图层子进程的窗口：共享应用时它也算进去，不然叠不上。
+// 选择面板只由会议窗口用（ui.rs）；不带界面的版本里只有采集那头会用到 capture_pids / WinMask
+#![cfg_attr(not(feature = "ui"), allow(dead_code))]
 use serde_json::{json, Value};
 
 /// 共享选择面板的内容
