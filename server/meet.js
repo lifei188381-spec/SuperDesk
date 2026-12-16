@@ -499,7 +499,9 @@ function createMeet(o) {
     async consume(p, m) {
       const room = p.room; need(room, '还没进会议');
       const t = [...p.transports.values()].find((x) => x.appData.dir === 'recv'); need(t, '没有下行通道');
-      const owner = others(room, p).find((x) => x.producers.has(m.producer)); need(owner, '对方已经停了这一路');
+      // 自己的客户端推的屏幕，自己也能看（摆图层时看实际合成出来的画面）
+      const own = p.comp && p.producers.has(m.producer) && p.producers.get(m.producer).appData.source === 'screen' ? p : null;
+      const owner = others(room, p).find((x) => x.producers.has(m.producer)) || own; need(owner, '对方已经停了这一路');
       need(room.router.canConsume({ producerId: m.producer, rtpCapabilities: m.caps }), '这台设备解不了对方发的格式');
       const c = await t.consume({ producerId: m.producer, rtpCapabilities: m.caps, paused: true, appData: { want: false } });
       p.consumers.set(c.id, c);
@@ -565,7 +567,8 @@ function createMeet(o) {
       const owner = room && room.peers.get(t.peer);
       need(owner, '发起共享的人已经不在会议里');
       need(!owner.comp, '已经有一个客户端在替这个人共享');
-      p.comp = { room, owner, transport: null, prods: [], device: t.device || '', ctl: false };
+      // layers：这个客户端能把主讲人摆的图层显示在那台电脑的屏幕上（老客户端不报）
+      p.comp = { room, owner, transport: null, prods: [], device: t.device || '', ctl: false, layers: m.layers === 1 };
       owner.comp = p;
       return { title: room.title, name: owner.name };
     },
@@ -619,7 +622,7 @@ function createMeet(o) {
           owner.producers.set(pr.id, pr);
           cast(room, { ev: 'produce', peer: owner.id, producer: { id: pr.id, kind: pr.kind, source: pr.appData.source, paused: false } }, owner);
         }
-        tx(owner.ws, { ev: 'companion', on: true });
+        tx(owner.ws, { ev: 'companion', on: true, screen: c.prods[0].id, layers: c.layers });
         note('meet.share', { room: room.id, audio: c.prods.length > 1 });
         return { sdp: sdpx.buildAnswer(offer, accepted, t) };
       } catch (e) {
@@ -629,6 +632,44 @@ function createMeet(o) {
         c.transport = null;
         throw e;
       }
+    },
+    // ---------- 客户端共享时的图层 ----------
+    // 主讲人在页面上摆摄像头小窗、图片，客户端把它们真的显示在那台电脑的屏幕上，推出去的屏幕自然带着。
+    // 服务器只转交给这个人自己的客户端，不存、不给别人
+    'comp-layers'(p, m) {
+      need(p.room && p.comp, '没在用客户端共享');
+      need(p.comp.comp && p.comp.comp.layers, '那台电脑上的客户端版本太旧，不支持图层');
+      const list = Array.isArray(m.layers) ? m.layers : [];
+      need(list.length <= 8, '图层最多 8 个');
+      const num = (v, lo, hi) => (typeof v === 'number' && isFinite(v) ? Math.min(hi, Math.max(lo, v)) : lo);
+      const id = (v) => (typeof v === 'string' && /^[\w-]{1,40}$/.test(v) ? v : '');
+      const layers = list.map((l) => ({ id: id(l && l.id), kind: l && l.kind === 'cam' ? 'cam' : 'img', x: num(l.x, 0, 1), y: num(l.y, 0, 1), w: num(l.w, 0.02, 1), round: l.round === true, img: id(l.img) }))
+        .filter((l) => l.id && (l.kind === 'cam' || l.img));
+      need(layers.filter((l) => l.kind === 'cam').length <= 1, '摄像头小窗只能有一个');
+      tx(p.comp.ws, { ev: 'layers', layers });
+      return null;
+    },
+    // 图片：PNG / JPEG 原始字节（base64），一次共享最多 16 张
+    'comp-img'(p, m) {
+      const cp = p.room && p.comp; need(cp, '没在用客户端共享');
+      const c = cp.comp;
+      need(c && c.layers, '那台电脑上的客户端版本太旧，不支持图层');
+      need(typeof m.id === 'string' && /^[\w-]{1,40}$/.test(m.id), '图片编号不对');
+      need(typeof m.data === 'string' && m.data.length <= 240 * 1024, '图片太大了');
+      const head = Buffer.from(m.data.slice(0, 16), 'base64');
+      const png = head[0] === 0x89 && head[1] === 0x50 && head[2] === 0x4e && head[3] === 0x47, jpg = head[0] === 0xff && head[1] === 0xd8;
+      need(png || jpg, '只收 PNG、JPEG 图片');
+      c.imgs = (c.imgs || 0) + 1;
+      need(c.imgs <= 16, '这次共享加的图片太多了');
+      tx(cp.ws, { ev: 'img', id: m.id, data: m.data });
+      return null;
+    },
+    // 客户端报摄像头小窗的状态（ok / unsupported / denied / none / busy），转给发起的人
+    'layers-state'(p, m) {
+      const c = p.comp; need(c && !p.room, '先凭共享码连进来');
+      const cam = ['ok', 'unsupported', 'denied', 'none', 'busy', ''].includes(m.cam) ? m.cam : '';
+      tx(c.owner.ws, { ev: 'comp-cam', cam });
+      return null;
     },
     // 本人在页面上点了停止（或者主持人请他停）
     'companion-stop'(p) {

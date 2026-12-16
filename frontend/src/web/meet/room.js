@@ -29,6 +29,11 @@ export const st = reactive({
   viaClient: false, // 正在由自己账号下的一台客户端替自己共享屏幕
   shareCtl: false, // 用客户端共享时：允许别人请求控制那台电脑
   shareDevices: [], // 能替自己共享的设备：{ id, name, platform }
+  scene: [], // 自己共享屏幕时摆在画面上的图层：{ id, kind: 'cam' | 'img', x, y, w, round, img, ar }（x / y / w 是相对共享画面的比例）
+  layerOk: false, // 这次共享能不能摆图层（浏览器共享：要支持在独立线程里合成画面；客户端共享：客户端在那台电脑的屏幕上显示图层）
+  compScreen: '', // 用客户端共享时，客户端推的屏幕那一路的编号（摆图层时自己预览用）
+  compCam: '', // 客户端那边摄像头小窗的状态：ok / unsupported / denied / none / busy
+  ownScreen: null, // 用客户端共享时，自己预览的那台电脑的屏幕（MediaStream；只在摆图层时订阅）
   reconnecting: false,
   tip: '',
 });
@@ -154,7 +159,7 @@ async function subscribe(peer, source) {
     } else if (source === 'screen') peer.screen = stream;
     else peer.cam = stream;
     await call('resume', { id: c.id });
-    if (source === 'cam') { const s = visible.get(peer.id); if (s !== undefined) setLayer(c.id, item, s); }
+    if (source === 'cam') { const s = visible.get(peer.id); if (s !== undefined) setSpatial(c.id, item, s); }
   } catch (e) { log('consume-fail', { source, msg: e.message }, 'warn'); }
   finally { pending.delete(tag); if (source === 'cam') syncCams(); }
 }
@@ -174,7 +179,7 @@ function dropConsumer(id, tell) {
 // ---------- 摄像头按需订阅 ----------
 let visible = new Map(); // 界面上正显示着的人：peer id -> 要哪一层（0 最小）
 const leaving = new Map(); // 不显示了的：consumer id -> 退订的定时器（先留几秒，翻回来不用重新订阅）
-function setLayer(id, item, spatial) { if (item.spatial !== spatial) { item.spatial = spatial; call('layers', { id, spatial }).catch(() => {}); } }
+function setSpatial(id, item, spatial) { if (item.spatial !== spatial) { item.spatial = spatial; call('layers', { id, spatial }).catch(() => {}); } }
 function syncCams() {
   if (!recvT) return;
   const have = new Map();
@@ -182,7 +187,7 @@ function syncCams() {
   for (const p of st.peers) {
     const id = have.get(p.id), spatial = visible.get(p.id);
     if (spatial !== undefined && p.hasCam) {
-      if (id) { clearTimeout(leaving.get(id)); leaving.delete(id); setLayer(id, consumers.get(id), spatial); }
+      if (id) { clearTimeout(leaving.get(id)); leaving.delete(id); setSpatial(id, consumers.get(id), spatial); }
       else subscribe(p, 'cam');
     } else if (id && !leaving.has(id)) {
       leaving.set(id, setTimeout(() => { leaving.delete(id); dropConsumer(id, true); }, 4000));
@@ -201,7 +206,7 @@ function onEvent(m) {
     if (st.lastSpeaker === m.peer) st.lastSpeaker = '';
   } else if (m.ev === 'produce') { const p = peerOf(m.peer); if (p) onProduce(p, m.producer); }
   else if (m.ev === 'unproduce') { const p = peerOf(m.peer); if (p) offProduce(p, m.id); }
-  else if (m.ev === 'consumer-closed') dropConsumer(m.id);
+  else if (m.ev === 'consumer-closed') { if (ownCons && ownCons.id === m.id) { try { ownCons.close(); } catch (e) {} ownCons = null; st.ownScreen = null; } else dropConsumer(m.id); }
   else if (m.ev === 'pause') { const p = peerOf(m.peer); if (p && p.prods.mic === m.id) p.micPaused = !!m.paused; }
   else if (m.ev === 'speaker') {
     st.speaker = m.peer || '';
@@ -223,11 +228,17 @@ function onEvent(m) {
     st.chat.push({ from: m.from, name: m.name, text: m.text, t: m.t, me: m.from === st.me });
     if (st.chat.length > 300) st.chat.splice(0, st.chat.length - 300);
     if (!st.chatOpen && m.from !== st.me) st.unread++;
+  } else if (m.ev === 'comp-cam') {
+    st.compCam = m.cam || '';
   } else if (m.ev === 'force-mute') {
     if (producers.mic && st.mic) { producers.mic.pause(); st.mic = false; st.tip = '主持人把你静音了'; }
   } else if (m.ev === 'companion') {
     st.viaClient = !!m.on;
     st.shareCtl = false;
+    st.scene = []; st.compCam = '';
+    st.compScreen = m.on ? m.screen || '' : '';
+    if (!composer) st.layerOk = !!m.on && !!m.layers;
+    if (!m.on) previewOwn(false);
     if (m.on) st.tip = '';
     else if (m.refused) st.tip = m.reason || '那台电脑上没有允许共享';
     else if (m.reason && m.reason !== '已停止共享') st.tip = '客户端的共享停了：' + m.reason;
@@ -284,6 +295,7 @@ function dropRemote() {
   try { sendT && sendT.close(); } catch (e) {}
   try { recvT && recvT.close(); } catch (e) {}
   sendT = recvT = device = null;
+  ownCons = null; st.ownScreen = null;
 }
 async function reconnect() {
   if (st.reconnecting) return;
@@ -370,12 +382,13 @@ export async function toggleCam() {
   if (st.camBusy || st.reconnecting) return;
   st.camBusy = true;
   try {
-    if (producers.cam) { await unpublish('cam'); st.cam = null; return; }
+    if (producers.cam) { await unpublish('cam'); st.cam = null; syncComposer(); return; }
     const s = await navigator.mediaDevices.getUserMedia({ video: { width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } } });
     const track = s.getVideoTracks()[0];
     try { await publish('cam', track); } catch (e) { track.stop(); throw e; }
     track.addEventListener('ended', () => { if (local.cam === track) toggleCam(); });
     st.cam = markRaw(s);
+    syncComposer();
     if (/摄像头/.test(st.tip)) st.tip = '';
   } catch (e) { st.tip = e && e.name && e.name !== 'Error' ? mediaErr(e, '摄像头') : e.message; log('cam-fail', { name: e && e.name }, 'warn'); }
   finally { st.camBusy = false; }
@@ -387,23 +400,171 @@ export async function toggleScreen() {
   if (st.viaClient) { act('companion-stop'); return; }
   st.screenBusy = true;
   try {
-    if (producers.screen) { await unpublish('screen'); await unpublish('screen-audio'); st.screen = null; return; }
+    if (producers.screen) { await unpublish('screen'); await unpublish('screen-audio'); stopComposer(); st.screen = null; return; }
     if (st.peers.some((p) => p.screen)) { st.tip = '已经有人在共享屏幕，等对方停了再共享'; return; }
     const s = await navigator.mediaDevices.getDisplayMedia({ video: { frameRate: { ideal: 15, max: 30 } }, audio: true });
-    const track = s.getVideoTracks()[0];
+    const raw = s.getVideoTracks()[0];
+    // 能在本地合成图层的浏览器：发出去的是合成线程的输出（没有图层时就是原样的屏幕）
+    let track = raw;
+    if (canCompose()) { try { track = startComposer(raw); } catch (e) { stopComposer(true); track = raw; log('compose-fail', { msg: String(e && e.message) }, 'warn'); } }
     // 屏幕多是文字：宁可掉帧也要清楚
     try { track.contentHint = 'detail'; } catch (e) {}
-    try { await publish('screen', track); } catch (e) { s.getTracks().forEach((t) => t.stop()); throw e; }
+    try { await publish('screen', track); } catch (e) { stopComposer(); s.getTracks().forEach((t) => t.stop()); throw e; }
     const at = s.getAudioTracks()[0];
     if (at) await publish('screen-audio', at).catch(() => { at.stop(); });
     // 在浏览器自己的“停止共享”条上点了停
-    track.addEventListener('ended', () => { if (local.screen === track) toggleScreen(); });
-    st.screen = markRaw(s);
+    raw.addEventListener('ended', () => { if (local.screen === track) toggleScreen(); });
+    // 自己这边预览的也是合成后的画面：看到的就是别人看到的
+    st.screen = markRaw(composer ? new MediaStream([track]) : s);
+    st.layerOk = !!composer;
   } catch (e) {
     // 选屏幕的弹窗里点了取消：不算错
     if (!(e && e.name === 'NotAllowedError')) st.tip = e && e.name && e.name !== 'Error' ? mediaErr(e, '屏幕') : e.message;
     log('screen-fail', { name: e && e.name }, 'warn');
   } finally { st.screenBusy = false; }
+}
+
+// ---------- 图层 ----------
+// 共享屏幕的人把自己的摄像头、图片摆在共享画面上。合成在自己这一头做：屏幕、摄像头、图片在独立线程里画成一张图
+// （compose.worker.js），当作“屏幕”那一路发出去，别人收到的就是合好的画面。图片不出本机，服务器不知道有图层这回事。
+// 位置和宽度是相对共享画面的比例
+let composer = null; // { worker, raw, camSrc, camClone }
+const canCompose = () => typeof window.MediaStreamTrackProcessor === 'function' && typeof window.MediaStreamTrackGenerator === 'function' && typeof Worker === 'function';
+function startComposer(raw) {
+  const proc = new window.MediaStreamTrackProcessor({ track: raw });
+  const gen = new window.MediaStreamTrackGenerator({ kind: 'video' });
+  const worker = new Worker(new URL('./compose.worker.js', import.meta.url), { type: 'module' });
+  worker.onerror = (e) => log('compose-error', { msg: String(e && e.message) }, 'warn');
+  worker.postMessage({ type: 'init', screen: proc.readable, out: gen.writable }, [proc.readable, gen.writable]);
+  composer = { worker, raw, camSrc: null, camClone: null };
+  return gen;
+}
+function stopComposer(keepRaw) {
+  st.layerOk = false; st.scene = [];
+  const c = composer;
+  if (!c) return;
+  composer = null;
+  try { c.worker.terminate(); } catch (e) {}
+  try { c.camClone && c.camClone.stop(); } catch (e) {}
+  if (!keepRaw) { try { c.raw.stop(); } catch (e) {} }
+}
+// 把当前的摆法（和要不要摄像头）告诉合成线程；用客户端共享时告诉客户端
+let compTimer = null, compAt = 0;
+function sendCompLayers() {
+  compTimer = null; compAt = Date.now();
+  if (!st.viaClient) return;
+  call('comp-layers', { layers: st.scene.map(({ id, kind, x, y, w, round, img }) => ({ id, kind, x, y, w, round: !!round, img })) }).catch((e) => { st.tip = e.message; });
+}
+function syncComposer() {
+  // 拖动时摆法连着变：最多每 50 毫秒发一次，最后一次一定发出去
+  if (st.viaClient) { if (!compTimer) compTimer = setTimeout(sendCompLayers, Math.max(0, 50 - (Date.now() - compAt))); return; }
+  const c = composer;
+  if (!c) return;
+  const want = st.scene.some((l) => l.kind === 'cam') && local.cam && local.cam.readyState === 'live' ? local.cam : null;
+  if (want !== c.camSrc) {
+    try { c.camClone && c.camClone.stop(); } catch (e) {}
+    c.camSrc = want; c.camClone = null;
+    if (want) {
+      // 用一份复制的轨道喂合成线程：发给别人的摄像头那一路不受影响
+      c.camClone = want.clone();
+      const p = new window.MediaStreamTrackProcessor({ track: c.camClone });
+      c.worker.postMessage({ type: 'cam', readable: p.readable }, [p.readable]);
+    } else c.worker.postMessage({ type: 'cam', readable: null });
+  }
+  c.worker.postMessage({ type: 'scene', layers: st.scene.map(({ id, kind, x, y, w, round, img }) => ({ id, kind, x, y, w, round: !!round, img })) });
+}
+const lid = () => Math.random().toString(36).slice(2, 10);
+/** 把自己的摄像头挂在共享画面上（只能一层；摄像头没开时画面上先不出现） */
+export function addCamLayer() {
+  if (!(composer || st.viaClient) || st.scene.some((l) => l.kind === 'cam') || st.scene.length >= 8) return;
+  st.scene.push({ id: lid(), kind: 'cam', x: 0.78, y: 0.7, w: 0.2, round: false });
+  syncComposer();
+}
+/** 放一张图片到共享画面上（图片只在本机，画进发出去的画面里） */
+export async function addImgLayer(file) {
+  if (!file || !(composer || st.viaClient)) return;
+  if (st.scene.length >= 8) { st.tip = '图层最多 8 个，先去掉几个'; return; }
+  if (st.viaClient) return addClientImg(file);
+  try {
+    let bmp = await createImageBitmap(file);
+    // 太大的先缩一下：画面最多也就几千像素宽
+    const side = Math.max(bmp.width, bmp.height);
+    if (side > 2560) { const k = 2560 / side; const b = await createImageBitmap(bmp, { resizeWidth: Math.round(bmp.width * k), resizeHeight: Math.round(bmp.height * k), resizeQuality: 'high' }); bmp.close(); bmp = b; }
+    if (!composer) { bmp.close(); return; }
+    const img = lid(), ar = bmp.width / bmp.height;
+    composer.worker.postMessage({ type: 'img', id: img, bitmap: bmp }, [bmp]);
+    st.scene.push({ id: lid(), kind: 'img', img, ar, x: 0.04, y: 0.06, w: 0.22 });
+    syncComposer();
+  } catch (e) { st.tip = '这个文件不是能显示的图片'; }
+}
+// 用客户端共享时图片要交给那台电脑：压成 PNG（有透明的）或 JPEG，经服务器转过去（一条消息最多两百来 KB）
+const IMG_MAX = 170 * 1024;
+async function encodeForClient(bmp) {
+  let side = Math.min(1600, Math.max(bmp.width, bmp.height));
+  const cv = document.createElement('canvas');
+  const x = cv.getContext('2d', { willReadFrequently: true });
+  let alpha = null;
+  for (let i = 0; i < 8; i++) {
+    const k = side / Math.max(bmp.width, bmp.height);
+    cv.width = Math.max(1, Math.round(bmp.width * k)); cv.height = Math.max(1, Math.round(bmp.height * k));
+    x.clearRect(0, 0, cv.width, cv.height);
+    x.drawImage(bmp, 0, 0, cv.width, cv.height);
+    if (alpha === null) { const d = x.getImageData(0, 0, cv.width, cv.height).data; alpha = false; for (let j = 3; j < d.length; j += 4) if (d[j] < 255) { alpha = true; break; } }
+    const blob = await new Promise((r) => cv.toBlob(r, alpha ? 'image/png' : 'image/jpeg', 0.9));
+    if (blob && blob.size <= IMG_MAX) {
+      const b = new Uint8Array(await blob.arrayBuffer());
+      let bin = '';
+      for (let j = 0; j < b.length; j += 0x8000) bin += String.fromCharCode.apply(null, b.subarray(j, j + 0x8000));
+      return { data: btoa(bin), ar: cv.width / cv.height };
+    }
+    side = Math.round(side * 0.75);
+  }
+  throw new Error('图片压不到能传的大小');
+}
+async function addClientImg(file) {
+  let bmp = null;
+  try { bmp = await createImageBitmap(file); } catch (e) { st.tip = '这个文件不是能显示的图片'; return; }
+  try {
+    const { data, ar } = await encodeForClient(bmp);
+    if (!st.viaClient) return;
+    const img = lid();
+    await call('comp-img', { id: img, data });
+    st.scene.push({ id: lid(), kind: 'img', img, ar, x: 0.04, y: 0.06, w: 0.22 });
+    syncComposer();
+  } catch (e) { st.tip = e.message || '图片传不过去'; } finally { bmp.close(); }
+}
+// 用客户端共享时，摆图层期间自己也看那台电脑推出来的屏幕：看到的就是别人看到的（图层是那台电脑上真的显示着的）
+let ownCons = null;
+export async function previewOwn(on) {
+  if (!on || !st.viaClient || !st.compScreen || !recvT) {
+    const c = ownCons; ownCons = null; st.ownScreen = null;
+    if (c) { try { c.close(); } catch (e) {} call('unconsume', { id: c.id }).catch(() => {}); }
+    return;
+  }
+  if (ownCons) return;
+  try {
+    const r = await call('consume', { producer: st.compScreen, caps: device.rtpCapabilities });
+    const c = await recvT.consume({ id: r.id, producerId: r.producer, kind: r.kind, rtpParameters: r.rtpParameters });
+    if (!st.viaClient) { try { c.close(); } catch (e) {} call('unconsume', { id: c.id }).catch(() => {}); return; }
+    ownCons = c;
+    st.ownScreen = markRaw(new MediaStream([c.track]));
+    await call('resume', { id: c.id });
+  } catch (e) { log('own-preview-fail', { msg: e.message }, 'warn'); }
+}
+/** 拖动、缩放、换形状 */
+export function setLayer(id, patch) {
+  const l = st.scene.find((x) => x.id === id);
+  if (!l) return;
+  Object.assign(l, patch);
+  syncComposer();
+}
+export function delLayer(id) { st.scene = st.scene.filter((x) => x.id !== id); syncComposer(); }
+/** 点到的那一层放到最上面 */
+export function topLayer(id) {
+  const i = st.scene.findIndex((x) => x.id === id);
+  if (i < 0 || i === st.scene.length - 1) return;
+  st.scene.push(st.scene.splice(i, 1)[0]);
+  syncComposer();
 }
 
 // ---------- 用客户端共享屏幕 ----------
@@ -476,7 +637,8 @@ function finish(reason) {
   quitting = true;
   dropRemote();
   for (const k of Object.keys(local)) { try { local[k].stop(); } catch (e) {} delete local[k]; }
-  Object.assign(st, { peers: [], waiting: [], chat: [], unread: 0, chatOpen: false, hand: false, mic: false, cam: null, screen: null, viaClient: false, shareCtl: false, shareDevices: [], cohost: false, speaker: '', lastSpeaker: '', tip: '', reconnecting: false });
+  stopComposer();
+  Object.assign(st, { peers: [], waiting: [], chat: [], unread: 0, chatOpen: false, hand: false, mic: false, cam: null, screen: null, viaClient: false, shareCtl: false, shareDevices: [], compScreen: '', compCam: '', ownScreen: null, scene: [], layerOk: false, cohost: false, speaker: '', lastSpeaker: '', tip: '', reconnecting: false });
   st.phase = 'ended'; st.ended = reason;
   log('end', { reason });
   if (ws) { try { ws.close(); } catch (e) {} }

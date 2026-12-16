@@ -142,7 +142,8 @@ async fn decline(url: &str, token: &str, why: &str) {
 
 async fn run(url: &str, token: &str, title: &str) -> Result<String> {
     let (mut ws, _) = tokio::time::timeout(Duration::from_secs(10), tokio_tungstenite::connect_async(url)).await.map_err(|_| anyhow!("连接会议服务器超时"))?.context("连接会议服务器")?;
-    ask(&mut ws, 1, json!({ "type": "companion", "token": token })).await.context("凭共享码进会议")?;
+    // layers：能把主讲人在页面上摆的图层（摄像头小窗、图片）显示在本机屏幕上（overlay.rs 的 meet_layers）
+    ask(&mut ws, 1, json!({ "type": "companion", "token": token, "layers": 1 })).await.context("凭共享码进会议")?;
 
     // 连接：只发不收。转发端有公网地址，这边主动连过去，不用中继、不用 mDNS
     let mut media = MediaEngine::default();
@@ -195,6 +196,7 @@ async fn run(url: &str, token: &str, title: &str) -> Result<String> {
     let deadline = tokio::time::sleep(Duration::from_secs(20));
     tokio::pin!(deadline);
     let mut started = false;
+    let mut cam_state = String::new();
     let why = loop {
         tokio::select! {
             _ = &mut deadline, if !started => break Err(anyhow!("20 秒内没连上会议的转发端口（服务器的会议端口可能没放行）")),
@@ -233,6 +235,22 @@ async fn run(url: &str, token: &str, title: &str) -> Result<String> {
                     if m["ev"] == "closed" {
                         break Ok(m["reason"].as_str().unwrap_or("共享结束了").to_string());
                     }
+                    // 主讲人在页面上摆的图层：真的显示在这台电脑的屏幕上，采集到的屏幕自然带着
+                    if m["ev"] == "layers" {
+                        let layers = m["layers"].clone();
+                        let cam = tokio::task::spawn_blocking(move || crate::overlay::meet_layers(layers)).await.unwrap_or_default();
+                        if cam != cam_state {
+                            log::info!("会议图层：摄像头小窗 {}", if cam.is_empty() { "已去掉" } else { cam.as_str() });
+                            cam_state = cam;
+                            let _ = ws.send(Message::Text(json!({ "type": "layers-state", "cam": cam_state }).to_string().into())).await;
+                        }
+                    } else if m["ev"] == "img" {
+                        use base64::Engine;
+                        if let (Some(id), Ok(bytes)) = (m["id"].as_str(), base64::engine::general_purpose::STANDARD.decode(m["data"].as_str().unwrap_or_default())) {
+                            let id = id.to_string();
+                            let _ = tokio::task::spawn_blocking(move || crate::overlay::meet_image(&id, &bytes)).await;
+                        }
+                    }
                 }
                 Some(Ok(Message::Ping(p))) => { let _ = ws.send(Message::Pong(p)).await; }
                 Some(Ok(_)) => {}
@@ -241,6 +259,8 @@ async fn run(url: &str, token: &str, title: &str) -> Result<String> {
         }
     };
     stop.store(true, Ordering::Relaxed);
+    // 图层随共享一起收掉（没摆过时这里什么都不做）
+    let _ = tokio::task::spawn_blocking(|| crate::overlay::meet_layers(json!([]))).await;
     drop(viewer);
     let _ = ws.close(None).await;
     let _ = pc.close().await;

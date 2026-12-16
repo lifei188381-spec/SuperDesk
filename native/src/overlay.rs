@@ -124,6 +124,8 @@ struct State {
     notify: HashMap<String, UnboundedSender<String>>,
     /// 本机浮窗（谁在观看 / 控制）开着
     indicator: bool,
+    /// 会议共享的图层（摄像头小窗、图片）摆在屏幕上
+    meet: bool,
 }
 
 #[cfg(any(windows, target_os = "macos"))]
@@ -201,6 +203,7 @@ fn ensure_proc(st: &mut State) -> Result<(), String> {
                     }
                 }
                 st.drawers.clear();
+                st.meet = false;
             }
         })
         .map_err(|e| e.to_string())?;
@@ -240,7 +243,7 @@ fn request(mut v: Value, timeout: std::time::Duration) -> Result<Value, String> 
 /// 没人用了就让子进程退出（关掉输入管道它就自己退出）
 #[cfg(any(windows, target_os = "macos"))]
 fn maybe_stop(st: &mut State) {
-    if st.privacy.is_none() && st.drawers.is_empty() && !st.indicator {
+    if st.privacy.is_none() && st.drawers.is_empty() && !st.indicator && !st.meet {
         if let Some(mut p) = st.proc.take() {
             drop(p.stdin);
             std::thread::spawn(move || {
@@ -427,6 +430,56 @@ pub fn indicator(items: Value, head: &str, mini: &str) {
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     let _ = (items, head, mini);
+}
+
+/// 会议共享（meet.rs）时主讲人摆的图层：摄像头小窗、图片真的显示在这台电脑的屏幕上，采集到的屏幕自然带着它们。
+/// layers 是 [{id, kind: 'cam' | 'img', x, y, w, round, img}]（位置和宽度是相对主屏的比例），空数组 = 全部收掉。
+/// 返回摄像头的状态：ok / unsupported / denied / none / busy，没有摄像头图层时是空的
+pub fn meet_layers(layers: Value) -> String {
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        let on = layers.as_array().is_some_and(|a| !a.is_empty());
+        {
+            let mut st = ST.lock().unwrap();
+            if !on && (!st.meet || st.proc.is_none()) {
+                st.meet = false;
+                return String::new();
+            }
+            st.meet = on;
+        }
+        // 第一次打开摄像头要一两秒（Windows 上在遮罩进程的界面线程里开）
+        let r = request(json!({ "cmd": "meet-layers", "layers": layers }), std::time::Duration::from_secs(8));
+        if !on {
+            maybe_stop(&mut ST.lock().unwrap());
+        }
+        return match r {
+            Ok(v) => v["cam"].as_str().unwrap_or_default().to_string(),
+            Err(e) => {
+                log::warn!("会议图层：{e}");
+                String::new()
+            }
+        };
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = layers;
+        String::new()
+    }
+}
+
+/// 给图层用的一张图片（PNG / JPEG 的原始字节）。先传图片，再在 meet_layers 里用它的编号
+pub fn meet_image(id: &str, bytes: &[u8]) {
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        use base64::Engine;
+        let mut st = ST.lock().unwrap();
+        st.meet = true;
+        if let Err(e) = write_cmd(&mut st, &json!({ "cmd": "meet-img", "id": id, "data": base64::engine::general_purpose::STANDARD.encode(bytes) })) {
+            log::warn!("会议图层：{e}");
+        }
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let _ = (id, bytes);
 }
 
 /// 关隐私屏。`only` 给了会话号时，只有它是开隐私屏的那个会话才关

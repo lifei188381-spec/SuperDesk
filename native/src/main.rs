@@ -56,6 +56,8 @@ mod scene;
 mod overlay_mac;
 #[cfg(windows)]
 mod overlay_win;
+#[cfg(windows)]
+mod cam_win;
 mod netq;
 mod screenlock;
 mod localask;

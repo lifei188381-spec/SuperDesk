@@ -23,6 +23,8 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 const WM_CMD: u32 = WM_APP + 1;
 const WM_HOTKEY_HIT: u32 = WM_APP + 2;
+/// 摄像头来了新的一帧（会议图层）
+const WM_CAMFRAME: u32 = WM_APP + 3;
 const TIMER_TICK: usize = 1;
 /// 动态场景的刷新（每 33 毫秒看一眼，到点的场景才真的画）
 const TIMER_SCENE: usize = 2;
@@ -70,7 +72,29 @@ struct Ui {
     ind_scale: f64,
     /// 动态场景：每个遮罩窗口（按窗口句柄）一份场景、画布、下一帧的时刻
     scenes: HashMap<isize, (crate::scene::Scene, crate::scene::Canvas, Instant)>,
+    /// 会议图层：当前的摆法、每层一个窗口、图片（预乘透明度的 BGRA）、摄像头
+    meet_spec: Vec<Value>,
+    meet_wins: HashMap<String, MeetWin>,
+    meet_imgs: HashMap<String, std::rc::Rc<(Vec<u8>, i32, i32)>>,
+    meet_cam: Option<std::sync::Arc<AtomicBool>>,
+    meet_cam_frame: Option<std::rc::Rc<crate::cam_win::Frame>>,
+    /// ok / unsupported / denied / none / busy；没有摄像头图层时是空的
+    meet_cam_state: &'static str,
 }
+
+/// 一个会议图层的窗口，以及它现在画的是什么（大小、形状、内容没变就只挪位置）
+struct MeetWin {
+    hwnd: HWND,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    round: bool,
+    src: String,
+}
+
+/// 摄像头线程交过来的最新一帧
+static CAM_FRAME: std::sync::Mutex<Option<crate::cam_win::Frame>> = std::sync::Mutex::new(None);
 
 thread_local! {
     static UI: RefCell<Ui> = RefCell::new(Ui::default());
@@ -100,8 +124,13 @@ pub fn run() -> anyhow::Result<()> {
     let inst = hinst();
     unsafe {
         let cursor = LoadCursorW(None, IDC_ARROW).unwrap_or_default();
-        let procs: [(PCWSTR, WNDPROC); 4] =
-            [(w!("SDOverlayCtl"), Some(ctl_proc)), (w!("SDPrivacy"), Some(privacy_proc)), (w!("SDDraw"), Some(draw_proc)), (w!("SDIndicator"), Some(ind_proc))];
+        let procs: [(PCWSTR, WNDPROC); 5] = [
+            (w!("SDOverlayCtl"), Some(ctl_proc)),
+            (w!("SDPrivacy"), Some(privacy_proc)),
+            (w!("SDDraw"), Some(draw_proc)),
+            (w!("SDIndicator"), Some(ind_proc)),
+            (w!("SDMeetLayer"), Some(meet_proc)),
+        ];
         for (name, proc_) in procs {
             let wc = WNDCLASSW { lpfnWndProc: proc_, hInstance: inst, lpszClassName: name, hCursor: cursor, ..Default::default() };
             RegisterClassW(&wc);
@@ -159,6 +188,10 @@ unsafe extern "system" fn ctl_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             crate::overlay::emit(json!({ "ev": "hotkey" }));
             LRESULT(0)
         }
+        WM_CAMFRAME => {
+            meet_cam_frame();
+            LRESULT(0)
+        }
         WM_TIMER => {
             if wp.0 == TIMER_SCENE {
                 scene_tick();
@@ -184,6 +217,12 @@ fn handle(v: Value) {
         "show" => reply(&v, json!({ "ok": true })),
         "draw" => draw(&v),
         "indicator" => indicator(&v),
+        "meet-layers" => {
+            UI.with(|u| u.borrow_mut().meet_spec = v["layers"].as_array().cloned().unwrap_or_default());
+            meet_apply();
+            reply(&v, json!({ "ok": true, "cam": UI.with(|u| u.borrow().meet_cam_state) }));
+        }
+        "meet-img" => meet_img(&v),
         _ => reply(&v, json!({ "ok": false, "error": "未知命令" })),
     }
 }
@@ -359,6 +398,16 @@ fn privacy_off() {
 
 /// 每 250 毫秒：保持置顶、显示器变了就重新铺、到时间的笔迹淡出
 fn tick() {
+    // 会议图层先排好（按摆法从下到上），隐私屏、浮窗、画笔再压在它们上面
+    let layers: Vec<HWND> = UI.with(|u| {
+        let u = u.borrow();
+        u.meet_spec.iter().filter_map(|l| l["id"].as_str().and_then(|id| u.meet_wins.get(id)).map(|m| m.hwnd)).collect()
+    });
+    for h in layers {
+        unsafe {
+            let _ = SetWindowPos(h, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+    }
     let (wins, mons_old, draw) = UI.with(|u| {
         let u = u.borrow();
         (u.privacy.clone(), u.monitors.clone(), u.draw)
@@ -490,6 +539,392 @@ unsafe extern "system" fn privacy_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
         }
         _ => DefWindowProcW(hwnd, msg, wp, lp),
     }
+}
+
+// ---------------- 会议图层 ----------------
+// 把屏幕共享进会议时，主讲人摆的摄像头小窗、图片真的显示在这台电脑的主显示器上（见 overlay.rs 的 meet_layers）：
+// 每层一个分层窗口（逐像素透明度，图片的透明部分、圆形小窗的边缘都是真透明），鼠标穿透、置顶、不进 Alt+Tab。
+// 它们会进入采集画面，推进会议的屏幕自然带着它们。
+
+unsafe extern "system" fn meet_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
+        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+fn meet_close() {
+    let (wins, cam) = UI.with(|u| {
+        let mut u = u.borrow_mut();
+        u.meet_spec.clear();
+        u.meet_imgs.clear();
+        u.meet_cam_frame = None;
+        u.meet_cam_state = "";
+        (u.meet_wins.drain().map(|(_, m)| m.hwnd).collect::<Vec<_>>(), u.meet_cam.take())
+    });
+    if let Some(stop) = cam {
+        stop.store(true, Ordering::Relaxed);
+    }
+    *CAM_FRAME.lock().unwrap() = None;
+    for h in wins {
+        unsafe {
+            let _ = DestroyWindow(h);
+        }
+    }
+}
+
+fn cam_open() {
+    if UI.with(|u| {
+        let u = u.borrow();
+        u.meet_cam.is_some() || !u.meet_cam_state.is_empty()
+    }) {
+        return;
+    }
+    let stop = std::sync::Arc::new(AtomicBool::new(false));
+    let ctl = CTL.load(Ordering::SeqCst);
+    let r = crate::cam_win::start(stop.clone(), move |f| {
+        *CAM_FRAME.lock().unwrap() = Some(f);
+        unsafe {
+            let _ = PostMessageW(Some(HWND(ctl as *mut _)), WM_CAMFRAME, WPARAM(0), LPARAM(0));
+        }
+    });
+    UI.with(|u| {
+        let mut u = u.borrow_mut();
+        match r {
+            Ok(()) => {
+                u.meet_cam = Some(stop);
+                u.meet_cam_state = "ok";
+            }
+            Err(e) => {
+                crate::overlay::emit(json!({ "ev": "log", "s": format!("会议图层：摄像头打不开（{e}）") }));
+                u.meet_cam_state = e;
+            }
+        }
+    });
+}
+
+fn cam_close() {
+    let cam = UI.with(|u| {
+        let mut u = u.borrow_mut();
+        u.meet_cam_state = "";
+        u.meet_cam_frame = None;
+        u.meet_cam.take()
+    });
+    if let Some(stop) = cam {
+        stop.store(true, Ordering::Relaxed);
+    }
+    *CAM_FRAME.lock().unwrap() = None;
+}
+
+/// 摄像头来了新的一帧：只重画摄像头那一层
+fn meet_cam_frame() {
+    let Some(f) = CAM_FRAME.lock().unwrap().take() else { return };
+    let target = UI.with(|u| {
+        let mut u = u.borrow_mut();
+        if u.meet_cam.is_none() {
+            return None;
+        }
+        u.meet_cam_frame = Some(std::rc::Rc::new(f));
+        let id = u.meet_spec.iter().find(|l| l["kind"] == "cam").and_then(|l| l["id"].as_str().map(String::from))?;
+        u.meet_wins.get(&id).map(|m| (m.hwnd, m.x, m.y, m.w, m.h, m.round))
+    });
+    if let Some((h, x, y, w, hh, round)) = target {
+        let px = cam_pixels(w, hh, round);
+        unsafe { push_layered(h, x, y, w, hh, &px) };
+    }
+}
+
+/// 摄像头那一层的像素：画面裁成小窗的比例铺满；还没有画面时是一块深灰
+fn cam_pixels(w: i32, h: i32, round: bool) -> Vec<u8> {
+    let radius = if round { w as f64 / 2.0 } else { (w as f64 * 0.035).max(4.0) };
+    let frame = UI.with(|u| u.borrow().meet_cam_frame.clone());
+    match frame {
+        Some(f) => render_layer(&f.px, f.w as usize, f.h as usize, w as usize, h as usize, true, radius),
+        None => render_layer(&[0x30, 0x30, 0x30, 0xFF], 1, 1, w as usize, h as usize, true, radius),
+    }
+}
+
+/// 按 meet_spec 摆好（新建、挪位置、改大小、去掉不要的）
+fn meet_apply() {
+    let spec = UI.with(|u| u.borrow().meet_spec.clone());
+    if spec.is_empty() {
+        meet_close();
+        return;
+    }
+    let mons = monitors();
+    let Some(r) = mons.iter().find(|m| m.1).or(mons.first()).map(|m| m.0) else { return };
+    let (mw, mh) = ((r.right - r.left) as f64, (r.bottom - r.top) as f64);
+    if spec.iter().any(|l| l["kind"] == "cam") {
+        cam_open();
+    } else {
+        cam_close();
+    }
+    let keep: Vec<&str> = spec.iter().filter_map(|l| l["id"].as_str()).collect();
+    let gone: Vec<HWND> = UI.with(|u| {
+        let mut u = u.borrow_mut();
+        let ks: Vec<String> = u.meet_wins.keys().filter(|k| !keep.contains(&k.as_str())).cloned().collect();
+        ks.iter().filter_map(|k| u.meet_wins.remove(k).map(|m| m.hwnd)).collect()
+    });
+    for h in gone {
+        unsafe {
+            let _ = DestroyWindow(h);
+        }
+    }
+    let mut order = Vec::new();
+    for l in &spec {
+        let Some(id) = l["id"].as_str() else { continue };
+        let frac = |k: &str, lo: f64, hi: f64| l[k].as_f64().unwrap_or(0.0).clamp(lo, hi);
+        let lw = frac("w", 0.02, 1.0) * mw;
+        let round = l["round"] == true;
+        let cam = l["kind"] == "cam";
+        let (lh, src, img) = if cam {
+            (if round { lw } else { lw * 9.0 / 16.0 }, "cam".to_string(), None)
+        } else {
+            let key = l["img"].as_str().unwrap_or_default().to_string();
+            match UI.with(|u| u.borrow().meet_imgs.get(&key).cloned()) {
+                Some(im) => (lw * im.2 as f64 / im.1.max(1) as f64, key, Some(im)),
+                None => {
+                    // 图片还没传到：先不显示，到了再摆
+                    if let Some(m) = UI.with(|u| u.borrow_mut().meet_wins.remove(id)) {
+                        unsafe {
+                            let _ = DestroyWindow(m.hwnd);
+                        }
+                    }
+                    continue;
+                }
+            }
+        };
+        let (w, h) = ((lw.round() as i32).max(2), (lh.round() as i32).max(2));
+        let x = r.left + (frac("x", 0.0, 1.0) * mw).round() as i32;
+        let y = r.top + (frac("y", 0.0, 1.0) * mh).round() as i32;
+        let old = UI.with(|u| u.borrow().meet_wins.get(id).map(|m| (m.hwnd, m.w == w && m.h == h && m.round == round && m.src == src)));
+        let hwnd = match old {
+            Some((hwnd, true)) => {
+                unsafe {
+                    let _ = SetWindowPos(hwnd, None, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                }
+                hwnd
+            }
+            other => {
+                let hwnd = match other {
+                    Some((h, _)) => h,
+                    None => match unsafe {
+                        CreateWindowExW(
+                            WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                            w!("SDMeetLayer"),
+                            w!("SuperDesk"),
+                            WS_POPUP,
+                            x,
+                            y,
+                            w,
+                            h,
+                            None,
+                            None,
+                            Some(hinst()),
+                            None,
+                        )
+                    } {
+                        Ok(h) => h,
+                        Err(_) => continue,
+                    },
+                };
+                let px = match &img {
+                    Some(im) => render_layer(&im.0, im.1 as usize, im.2 as usize, w as usize, h as usize, false, 0.0),
+                    None => cam_pixels(w, h, round),
+                };
+                unsafe {
+                    push_layered(hwnd, x, y, w, h, &px);
+                    let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                }
+                hwnd
+            }
+        };
+        UI.with(|u| u.borrow_mut().meet_wins.insert(id.to_string(), MeetWin { hwnd, x, y, w, h, round, src }));
+        order.push(hwnd);
+    }
+    // 叠放次序按摆法从下到上；画笔、隐私屏、浮窗再压上来
+    for h in order {
+        unsafe {
+            let _ = SetWindowPos(h, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+    }
+    let above: Vec<HWND> = UI.with(|u| {
+        let u = u.borrow();
+        u.draw.into_iter().chain(u.privacy.iter().copied()).chain(u.ind).collect()
+    });
+    for h in above {
+        unsafe {
+            let _ = SetWindowPos(h, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+    }
+}
+
+/// 收一张图片（PNG / JPEG 原始字节，base64）
+fn meet_img(v: &Value) {
+    use base64::Engine;
+    let id = v["id"].as_str().unwrap_or_default().to_string();
+    let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(v["data"].as_str().unwrap_or_default()) else { return };
+    let Some(img) = decode_rgba(&bytes) else {
+        crate::overlay::emit(json!({ "ev": "log", "s": "会议图层：图片解不开" }));
+        return;
+    };
+    let again = UI.with(|u| {
+        let mut u = u.borrow_mut();
+        if u.meet_imgs.len() >= 16 {
+            let used: Vec<String> = u.meet_spec.iter().filter_map(|l| l["img"].as_str().map(String::from)).collect();
+            u.meet_imgs.retain(|k, _| used.contains(k));
+        }
+        u.meet_imgs.insert(id, std::rc::Rc::new(img));
+        !u.meet_spec.is_empty()
+    });
+    if again {
+        meet_apply();
+    }
+}
+
+/// 解 PNG / JPEG 成自上而下、预乘透明度的 BGRA（分层窗口要的格式）
+fn decode_rgba(bytes: &[u8]) -> Option<(Vec<u8>, i32, i32)> {
+    if bytes.starts_with(&[0x89, 0x50]) {
+        let mut dec = png::Decoder::new(std::io::Cursor::new(bytes));
+        dec.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+        let mut r = dec.read_info().ok()?;
+        let mut buf = vec![0; r.output_buffer_size()?];
+        let info = r.next_frame(&mut buf).ok()?;
+        let (w, h) = (info.width as usize, info.height as usize);
+        if w == 0 || h == 0 || w * h > 4096 * 4096 {
+            return None;
+        }
+        let ch = match info.color_type {
+            png::ColorType::Rgba => 4,
+            png::ColorType::Rgb => 3,
+            png::ColorType::GrayscaleAlpha => 2,
+            _ => 1,
+        };
+        let mut out = Vec::with_capacity(w * h * 4);
+        for px in buf[..w * h * ch].chunks(ch) {
+            let (r, g, b) = if ch >= 3 { (px[0], px[1], px[2]) } else { (px[0], px[0], px[0]) };
+            let a = match ch {
+                4 => px[3],
+                2 => px[1],
+                _ => 255,
+            };
+            let pm = |c: u8| ((c as u32 * a as u32 + 127) / 255) as u8;
+            out.extend_from_slice(&[pm(b), pm(g), pm(r), a]);
+        }
+        return Some((out, w as i32, h as i32));
+    }
+    use zune_jpeg::zune_core::colorspace::ColorSpace;
+    use zune_jpeg::zune_core::options::DecoderOptions;
+    let opts = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::BGRA);
+    let mut dec = zune_jpeg::JpegDecoder::new_with_options(std::io::Cursor::new(bytes), opts);
+    let mut px = dec.decode().ok()?;
+    let (w, h) = dec.dimensions()?;
+    for a in px.iter_mut().skip(3).step_by(4) {
+        *a = 255;
+    }
+    Some((px, w as i32, h as i32))
+}
+
+/// 把预乘透明度的 BGRA 缩放到 tw × th：cover = 按比例裁掉多出来的部分铺满（摄像头），否则整张拉到目标大小（图片的比例已经按目标算好）。
+/// 缩小时按覆盖的源像素求平均，放大时双线性；radius > 0 时切圆角（等于宽度一半就是圆）
+fn render_layer(src: &[u8], sw: usize, sh: usize, tw: usize, th: usize, cover: bool, radius: f64) -> Vec<u8> {
+    let mut out = vec![0u8; tw * th * 4];
+    if sw == 0 || sh == 0 || src.len() < sw * sh * 4 {
+        return out;
+    }
+    let (mut cx, mut cy, mut cw, mut ch) = (0.0, 0.0, sw as f64, sh as f64);
+    if cover {
+        let (ta, sa) = (tw as f64 / th as f64, sw as f64 / sh as f64);
+        if sa > ta {
+            cw = sh as f64 * ta;
+            cx = (sw as f64 - cw) / 2.0;
+        } else {
+            ch = sw as f64 / ta;
+            cy = (sh as f64 - ch) / 2.0;
+        }
+    }
+    let (fx, fy) = (cw / tw as f64, ch / th as f64);
+    let at = |x: usize, y: usize| -> [f64; 4] {
+        let i = (y.min(sh - 1) * sw + x.min(sw - 1)) * 4;
+        [src[i] as f64, src[i + 1] as f64, src[i + 2] as f64, src[i + 3] as f64]
+    };
+    for ty in 0..th {
+        let sy0 = cy + ty as f64 * fy;
+        for tx in 0..tw {
+            let sx0 = cx + tx as f64 * fx;
+            let mut acc = [0.0f64; 4];
+            if fx > 1.0 || fy > 1.0 {
+                let (x0, x1) = (sx0.floor() as usize, ((sx0 + fx).ceil() as usize).max(sx0.floor() as usize + 1).min(sw));
+                let (y0, y1) = (sy0.floor() as usize, ((sy0 + fy).ceil() as usize).max(sy0.floor() as usize + 1).min(sh));
+                let mut n = 0.0;
+                for y in y0..y1 {
+                    for x in x0..x1 {
+                        let p = at(x, y);
+                        for k in 0..4 {
+                            acc[k] += p[k];
+                        }
+                        n += 1.0;
+                    }
+                }
+                if n > 0.0 {
+                    for a in acc.iter_mut() {
+                        *a /= n;
+                    }
+                }
+            } else {
+                let (sx, sy) = ((sx0 + fx / 2.0 - 0.5).max(0.0), (sy0 + fy / 2.0 - 0.5).max(0.0));
+                let (x0, y0) = (sx.floor() as usize, sy.floor() as usize);
+                let (ax, ay) = (sx - x0 as f64, sy - y0 as f64);
+                let (p00, p10, p01, p11) = (at(x0, y0), at(x0 + 1, y0), at(x0, y0 + 1), at(x0 + 1, y0 + 1));
+                for k in 0..4 {
+                    acc[k] = (p00[k] * (1.0 - ax) + p10[k] * ax) * (1.0 - ay) + (p01[k] * (1.0 - ax) + p11[k] * ax) * ay;
+                }
+            }
+            // 圆角：角上按到圆心的距离算覆盖率，边缘抗锯齿
+            let mut cov = 1.0;
+            if radius > 0.0 {
+                let (px, py) = (tx as f64 + 0.5, ty as f64 + 0.5);
+                let dx = (radius - px).max(px - (tw as f64 - radius)).max(0.0);
+                let dy = (radius - py).max(py - (th as f64 - radius)).max(0.0);
+                if dx > 0.0 && dy > 0.0 {
+                    cov = (radius - (dx * dx + dy * dy).sqrt() + 0.5).clamp(0.0, 1.0);
+                }
+            }
+            let o = (ty * tw + tx) * 4;
+            for k in 0..4 {
+                out[o + k] = (acc[k] * cov).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+    out
+}
+
+/// 把一张预乘透明度的 BGRA 放进分层窗口，同时定好位置和大小
+unsafe fn push_layered(hwnd: HWND, x: i32, y: i32, w: i32, h: i32, px: &[u8]) {
+    if px.len() < (w * h * 4) as usize {
+        return;
+    }
+    let screen = GetDC(None);
+    let mem = CreateCompatibleDC(Some(screen));
+    let bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER { biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB.0, ..Default::default() },
+        ..Default::default()
+    };
+    let mut bits = std::ptr::null_mut();
+    if let Ok(bmp) = CreateDIBSection(Some(mem), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) {
+        if !bits.is_null() {
+            std::ptr::copy_nonoverlapping(px.as_ptr(), bits as *mut u8, (w * h * 4) as usize);
+            let old = SelectObject(mem, bmp.into());
+            let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
+            let (pt, size, origin) = (POINT { x, y }, windows::Win32::Foundation::SIZE { cx: w, cy: h }, POINT::default());
+            let _ = UpdateLayeredWindow(hwnd, Some(screen), Some(&pt), Some(&size), Some(mem), Some(&origin), COLORREF(0), Some(&blend), ULW_ALPHA);
+            SelectObject(mem, old);
+        }
+        let _ = DeleteObject(bmp.into());
+    }
+    let _ = DeleteDC(mem);
+    ReleaseDC(None, screen);
 }
 
 // ---------------- 画笔 ----------------

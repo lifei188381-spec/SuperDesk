@@ -115,6 +115,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>NSHighResolutionCapable</key><true/>
   <key>NSAppTransportSecurity</key><dict><key>NSAllowsArbitraryLoads</key><true/></dict>
   <key>NSMicrophoneUsageDescription</key><string>远程控制时把你的声音传给对方电脑</string>
+  <key>NSCameraUsageDescription</key><string>把屏幕共享进会议时，在画面上显示你的摄像头小窗</string>
 </dict></plist>
 PLIST
 install -m 0755 "$BIN_DIR/superdesk-mac-arm64" "$APP/Contents/MacOS/SuperDesk"
@@ -137,6 +138,7 @@ cat > "$HELPER/Contents/Info.plist" <<PLIST
   <key>CFBundleVersion</key><string>$VER</string>
   <key>LSUIElement</key><true/>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
+  <key>NSCameraUsageDescription</key><string>把屏幕共享进会议时，在画面上显示你的摄像头小窗</string>
 </dict></plist>
 PLIST
 install -m 0755 "$BIN_DIR/superdesk-mac-arm64" "$HELPER/Contents/MacOS/superdesk-agent"

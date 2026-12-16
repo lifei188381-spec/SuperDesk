@@ -231,6 +231,11 @@ fn handle(v: Value) {
         "cursor" => hide_cursor(v["hide"] == true && privacy_showing()),
         "draw" => draw(&v),
         "indicator" => indicator(&v),
+        "meet-layers" => {
+            let r = meet_layers(&v);
+            reply(&v, r);
+        }
+        "meet-img" => meet_img(&v),
         _ => reply(&v, json!({ "ok": false, "error": "未知命令" })),
     }
 }
@@ -753,6 +758,253 @@ fn privacy_off() {
 }
 
 // ---------------- 画笔 ----------------
+
+// ---------- 会议图层（meet.rs）----------
+// 把屏幕共享进会议时，主讲人摆的摄像头小窗、图片真的显示在这台电脑的屏幕上：一个透明、鼠标穿透、置顶的窗口，
+// 每个图层是它里面的一个 CALayer。采集到的屏幕自然带着它们，坐在电脑前的人看到的就是会议里看到的。
+// 摄像头用系统的预览图层直接显示，帧不经过我们的代码。
+#[link(name = "AVFoundation", kind = "framework")]
+extern "C" {
+    static AVMediaTypeVideo: *const AnyObject;
+    static AVLayerVideoGravityResizeAspectFill: *const AnyObject;
+}
+
+#[derive(Default)]
+struct MeetUi {
+    win: Option<Retained<AnyObject>>,
+    /// 窗口盖住的屏幕大小（点）
+    size: (f64, f64),
+    /// 当前的摆法：{id, kind, x, y, w, round, img}，位置和宽度是相对屏幕的比例
+    spec: Vec<Value>,
+    layers: HashMap<String, Retained<AnyObject>>,
+    /// 图片编号 -> (NSImage, 宽高比)
+    imgs: HashMap<String, (Retained<AnyObject>, f64)>,
+    /// (采集会话, 预览图层)
+    cam: Option<(Retained<AnyObject>, Retained<AnyObject>)>,
+    /// 摄像头的状态：ok / unsupported（程序包没声明用摄像头）/ denied（系统里没授权）/ none（没有摄像头）/ busy（打不开）
+    cam_state: &'static str,
+}
+
+thread_local! {
+    static MEET: RefCell<MeetUi> = RefCell::new(MeetUi::default());
+}
+
+/// 程序包里声明了要用摄像头才能碰摄像头：没声明就去访问，系统会直接把进程杀掉
+fn cam_declared() -> bool {
+    unsafe {
+        let b: *mut AnyObject = msg_send![class!(NSBundle), mainBundle];
+        if b.is_null() {
+            return false;
+        }
+        let v: *mut AnyObject = msg_send![b, objectForInfoDictionaryKey: &*nsstring("NSCameraUsageDescription")];
+        !v.is_null()
+    }
+}
+
+fn cam_open(m: &mut MeetUi) {
+    // 已经开着，或者已经试过打不开（拖动小窗时摆法会连着发很多次，不要每次都重试）
+    if m.cam.is_some() || !m.cam_state.is_empty() {
+        return;
+    }
+    if !cam_declared() {
+        m.cam_state = "unsupported";
+        return;
+    }
+    unsafe {
+        // 0 还没问过（第一次打开时系统自己会弹窗问）、1 受限、2 拒绝、3 允许
+        let status: isize = msg_send![class!(AVCaptureDevice), authorizationStatusForMediaType: AVMediaTypeVideo];
+        if status == 1 || status == 2 {
+            m.cam_state = "denied";
+            return;
+        }
+        let dev: *mut AnyObject = msg_send![class!(AVCaptureDevice), defaultDeviceWithMediaType: AVMediaTypeVideo];
+        if dev.is_null() {
+            m.cam_state = "none";
+            return;
+        }
+        let mut err: *mut AnyObject = std::ptr::null_mut();
+        let input: *mut AnyObject = msg_send![class!(AVCaptureDeviceInput), deviceInputWithDevice: dev, error: &mut err as *mut *mut AnyObject];
+        if input.is_null() {
+            m.cam_state = "busy";
+            return;
+        }
+        let session: Retained<AnyObject> = msg_send![class!(AVCaptureSession), new];
+        let can: Bool = msg_send![&session, canAddInput: input];
+        if !can.as_bool() {
+            m.cam_state = "busy";
+            return;
+        }
+        let _: () = msg_send![&session, addInput: input];
+        let preview: Retained<AnyObject> = msg_send![class!(AVCaptureVideoPreviewLayer), layerWithSession: &*session];
+        let _: () = msg_send![&preview, setVideoGravity: AVLayerVideoGravityResizeAspectFill];
+        let _: () = msg_send![&preview, setMasksToBounds: true];
+        // 启动要卡一会儿，不占主线程
+        let p = Retained::into_raw(session.clone()) as usize;
+        std::thread::spawn(move || {
+            if let Some(s) = Retained::from_raw(p as *mut AnyObject) {
+                let _: () = msg_send![&s, startRunning];
+            }
+        });
+        m.cam = Some((session, preview));
+        m.cam_state = "ok";
+    }
+}
+
+fn cam_close(m: &mut MeetUi) {
+    if let Some((session, preview)) = m.cam.take() {
+        unsafe {
+            let _: () = msg_send![&preview, removeFromSuperlayer];
+            let p = Retained::into_raw(session) as usize;
+            std::thread::spawn(move || {
+                if let Some(s) = Retained::from_raw(p as *mut AnyObject) {
+                    let _: () = msg_send![&s, stopRunning];
+                }
+            });
+        }
+    }
+}
+
+fn meet_close(m: &mut MeetUi) {
+    for (_, l) in m.layers.drain() {
+        unsafe {
+            let _: () = msg_send![&l, removeFromSuperlayer];
+        }
+    }
+    cam_close(m);
+    m.cam_state = "";
+    m.imgs.clear();
+    m.spec.clear();
+    if let Some(w) = m.win.take() {
+        unsafe {
+            let _: () = msg_send![&w, orderOut: std::ptr::null::<AnyObject>()];
+            let _: () = msg_send![&w, close];
+        }
+    }
+}
+
+/// 按 m.spec 把图层摆好（新建、挪位置、改大小、去掉不要的）
+fn meet_apply(m: &mut MeetUi) {
+    if m.spec.is_empty() {
+        meet_close(m);
+        return;
+    }
+    if m.win.is_none() {
+        let Some(f) = screens().first().copied() else { return };
+        // 比普通窗口、菜单栏、程序坞都高，比画笔（1000）和隐私屏低
+        let w = new_window(f, 999);
+        unsafe {
+            let _: () = msg_send![&w, setOpaque: false];
+            let _: () = msg_send![&w, setBackgroundColor: &*color("clear")];
+            let content: Retained<AnyObject> = msg_send![&w, contentView];
+            let _: () = msg_send![&content, setWantsLayer: true];
+            let _: () = msg_send![&w, orderFrontRegardless];
+        }
+        m.size = (f.size.width, f.size.height);
+        m.win = Some(w);
+    }
+    let root: Retained<AnyObject> = unsafe {
+        let content: Retained<AnyObject> = msg_send![m.win.as_ref().unwrap(), contentView];
+        msg_send![&content, layer]
+    };
+    if m.spec.iter().any(|l| l["kind"] == "cam") {
+        cam_open(m);
+    } else {
+        cam_close(m);
+        m.cam_state = "";
+    }
+    let keep: Vec<String> = m.spec.iter().filter_map(|l| l["id"].as_str().map(String::from)).collect();
+    let gone: Vec<String> = m.layers.keys().filter(|k| !keep.contains(k)).cloned().collect();
+    for k in gone {
+        if let Some(l) = m.layers.remove(&k) {
+            unsafe {
+                let _: () = msg_send![&l, removeFromSuperlayer];
+            }
+        }
+    }
+    let (sw, sh) = m.size;
+    let spec = m.spec.clone();
+    no_anim(|| {
+        for (i, l) in spec.iter().enumerate() {
+            let Some(id) = l["id"].as_str() else { continue };
+            let frac = |k: &str, lo: f64, hi: f64| l[k].as_f64().unwrap_or(0.0).clamp(lo, hi);
+            let (x, y, lw) = (frac("x", 0.0, 1.0) * sw, frac("y", 0.0, 1.0) * sh, frac("w", 0.02, 1.0) * sw);
+            let round = l["round"] == true;
+            let (layer, lh, radius) = if l["kind"] == "cam" {
+                let Some((_, preview)) = m.cam.as_ref() else {
+                    continue;
+                };
+                (preview.clone(), if round { lw } else { lw * 9.0 / 16.0 }, if round { lw / 2.0 } else { (lw * 0.035).max(4.0) })
+            } else {
+                let Some((img, ar)) = m.imgs.get(l["img"].as_str().unwrap_or_default()) else {
+                    // 图片还没传到：先不显示，到了再摆
+                    if let Some(old) = m.layers.remove(id) {
+                        unsafe {
+                            let _: () = msg_send![&old, removeFromSuperlayer];
+                        }
+                    }
+                    continue;
+                };
+                let layer = m.layers.get(id).cloned().unwrap_or_else(|| unsafe { msg_send![class!(CALayer), layer] });
+                unsafe {
+                    let _: () = msg_send![&layer, setContents: &**img];
+                }
+                (layer, lw / ar.max(0.01), 0.0)
+            };
+            unsafe {
+                // Cocoa 的图层坐标原点在左下角
+                let _: () = msg_send![&layer, setFrame: rect(x, sh - y - lh, lw, lh)];
+                let _: () = msg_send![&layer, setCornerRadius: radius];
+                let _: () = msg_send![&layer, setZPosition: i as f64];
+                let sup: *mut AnyObject = msg_send![&layer, superlayer];
+                if sup.is_null() {
+                    let _: () = msg_send![&root, addSublayer: &*layer];
+                }
+            }
+            m.layers.insert(id.to_string(), layer);
+        }
+    });
+}
+
+fn meet_layers(v: &Value) -> Value {
+    MEET.with(|c| {
+        let m = &mut *c.borrow_mut();
+        m.spec = v["layers"].as_array().cloned().unwrap_or_default();
+        meet_apply(m);
+        json!({ "ok": true, "cam": m.cam_state })
+    })
+}
+
+/// 收一张图片（PNG / JPEG 的原始字节，base64）
+fn meet_img(v: &Value) {
+    use base64::Engine;
+    let id = v["id"].as_str().unwrap_or_default().to_string();
+    let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(v["data"].as_str().unwrap_or_default()) else { return };
+    if id.is_empty() || bytes.is_empty() {
+        return;
+    }
+    MEET.with(|c| {
+        let m = &mut *c.borrow_mut();
+        unsafe {
+            let data: Retained<AnyObject> = msg_send![class!(NSData), dataWithBytes: bytes.as_ptr() as *const c_void, length: bytes.len()];
+            let img: objc2::rc::Allocated<AnyObject> = msg_send![class!(NSImage), alloc];
+            let img: Option<Retained<AnyObject>> = msg_send![img, initWithData: &*data];
+            let Some(img) = img else { return };
+            let size: CGSize = msg_send![&img, size];
+            if size.width < 1.0 || size.height < 1.0 {
+                return;
+            }
+            // 用不上的旧图片丢掉
+            let used: Vec<String> = m.spec.iter().filter_map(|l| l["img"].as_str().map(String::from)).collect();
+            if m.imgs.len() >= 8 {
+                m.imgs.retain(|k, _| used.contains(k));
+            }
+            m.imgs.insert(id, (img, size.width / size.height));
+        }
+        if !m.spec.is_empty() {
+            meet_apply(m);
+        }
+    });
+}
 
 fn ensure_canvas(u: &mut Ui) {
     if u.draw_win.is_some() {

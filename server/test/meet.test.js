@@ -325,7 +325,7 @@ test('会议：原生客户端凭共享码把屏幕推进来（SDP 入口）', {
     await assert.rejects(x.call('companion', { token: 'nope' }), /共享码不对/);
     await assert.rejects(x.call('publish', { sdp: OFFER }), /先凭共享码连进来/);
     const { token } = await b.call('share-token');
-    assert.deepStrictEqual(await x.call('companion', { token }), { title: 'admin 的会议', name: '小乙' });
+    assert.deepStrictEqual(await x.call('companion', { token, layers: 1 }), { title: 'admin 的会议', name: '小乙' });
     const y = await open();
     await assert.rejects(y.call('companion', { token }), /共享码不对/);
     // 伴随连接不是参会者：订阅、聊天、再进房间都不行
@@ -350,7 +350,33 @@ test('会议：原生客户端凭共享码把屏幕推进来（SDP 入口）', {
     assert.match(sdp, /a=fingerprint:sha-256 [0-9A-F:]{95}/);
     const p1 = await a.ev('produce'), p2 = await a.ev('produce');
     assert.deepStrictEqual([p1.peer, p1.producer.source, p1.producer.kind, p2.producer.source], [jb.me, 'screen', 'video', 'screen-audio']);
-    assert.deepStrictEqual(await b.ev('companion'), { ev: 'companion', on: true });
+    assert.deepStrictEqual(await b.ev('companion'), { ev: 'companion', on: true, screen: p1.producer.id, layers: true });
+    // 图层：小乙在页面上摆，摆法和图片只转给他自己的客户端；格式不对的不转
+    await assert.rejects(a.call('comp-layers', { layers: [] }), /没在用客户端共享/);
+    await b.call('comp-layers', { layers: [{ id: 'c1', kind: 'cam', x: 0.8, y: 2, w: 0.2, round: true, evil: 1 }, { id: 'i1', kind: 'img', img: 'p1', x: -1, y: 0.1, w: 0.3 }, { id: 'bad id', kind: 'img', img: 'p1' }] });
+    assert.deepStrictEqual((await x.ev('layers')).layers, [
+      { id: 'c1', kind: 'cam', x: 0.8, y: 1, w: 0.2, round: true, img: '' },
+      { id: 'i1', kind: 'img', x: 0, y: 0.1, w: 0.3, round: false, img: 'p1' },
+    ]);
+    await assert.rejects(b.call('comp-layers', { layers: [{ id: 'c1', kind: 'cam' }, { id: 'c2', kind: 'cam' }] }), /只能有一个/);
+    await assert.rejects(b.call('comp-layers', { layers: Array.from({ length: 9 }, (_, i) => ({ id: 'l' + i, kind: 'cam' })) }), /最多 8 个/);
+    await assert.rejects(b.call('comp-img', { id: 'p1', data: Buffer.from('GIF89a......').toString('base64') }), /只收 PNG、JPEG/);
+    await assert.rejects(b.call('comp-img', { id: 'p1', data: 'A'.repeat(250 * 1024) }), /太大/);
+    const png = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(32)]).toString('base64');
+    await b.call('comp-img', { id: 'p1', data: png });
+    assert.deepStrictEqual(await x.ev('img'), { ev: 'img', id: 'p1', data: png });
+    // 客户端报摄像头状态，转给小乙；乱写的状态不转原文
+    await x.call('layers-state', { cam: 'denied' });
+    assert.deepStrictEqual(await b.ev('comp-cam'), { ev: 'comp-cam', cam: 'denied' });
+    await x.call('layers-state', { cam: '<b>x</b>' });
+    assert.deepStrictEqual(await b.ev('comp-cam'), { ev: 'comp-cam', cam: '' });
+    await assert.rejects(b.call('layers-state', { cam: 'ok' }), /先凭共享码连进来/);
+    // 小乙能看自己客户端推的屏幕（摆图层时预览），但不能订阅自己的屏幕声音
+    await b.call('transport', { dir: 'recv' });
+    const own = await b.call('consume', { producer: p1.producer.id, caps: jb.caps });
+    assert.strictEqual(own.kind, 'video');
+    await assert.rejects(b.call('consume', { producer: p2.producer.id, caps: jb.caps }), /对方已经停了这一路/);
+    await b.call('unconsume', { id: own.id });
     // 别人订阅得到；后进来的人在小乙名下看到这两路；这时别人不能再共享
     await a.call('transport', { dir: 'recv' });
     const c = await a.call('consume', { producer: p1.producer.id, caps: ja.caps });
@@ -381,7 +407,9 @@ test('会议：原生客户端凭共享码把屏幕推进来（SDP 入口）', {
     const x2 = await open();
     await x2.call('companion', { token: t2 });
     await x2.call('publish', { sdp: OFFER });
-    await b.ev('companion');
+    assert.strictEqual((await b.ev('companion')).layers, false);
+    // 老客户端（没报 layers）：页面不给摆图层，硬发也不转
+    await assert.rejects(b.call('comp-layers', { layers: [] }), /版本太旧/);
     x2.terminate();
     assert.deepStrictEqual(await b.ev('companion'), { ev: 'companion', on: false, reason: '共享的连接断了' });
     const t3 = (await b.call('share-token')).token;
@@ -458,7 +486,7 @@ test('会议：叫自己账号名下的设备共享屏幕（共享码经信令�
     const x = keep(await peer(s.ws));
     assert.deepStrictEqual(await x.call('companion', { token: ms.token }), { title: '周会', name: '老张' });
     await x.call('publish', { sdp: OFFER });
-    assert.deepStrictEqual(await a.ev('companion'), { ev: 'companion', on: true });
+    assert.strictEqual((await a.ev('companion')).on, true);
     assert.strictEqual((await g.ev('produce')).producer.source, 'screen');
 
     // 允许别人请求控制那台电脑：开了别人才看得到设备码；后进来的人也看得到；停止共享时收回

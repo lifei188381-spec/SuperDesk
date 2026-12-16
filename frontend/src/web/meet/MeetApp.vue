@@ -8,6 +8,7 @@ import {
   st, peek, create, join, leave, endAll, kick, toggleMic, toggleCam, toggleScreen, canShare, setVisible,
   toggleHand, lowerHand, sendChat, openChat, mutePeer, muteAll, setSetting, admit, deny, loadShareDevices, shareVia,
   setCohost, giveHost, setShareControl, requestControl, loadMine, saveMeeting, delMeeting,
+  addCamLayer, addImgLayer, setLayer, delLayer, topLayer, previewOwn,
 } from './room';
 
 const IC = {
@@ -129,6 +130,90 @@ const cols = computed(() => {
 const gridStyle = computed(() => ({ gridTemplateColumns: `repeat(${cols.value}, minmax(0, 1fr))`, gridTemplateRows: `repeat(${Math.ceil(gallery.value.length / cols.value)}, minmax(0, 1fr))` }));
 const hidden = computed(() => (staged.value ? all.value.length - strip.value.length - (mainTile.value ? 1 : 0) : 0));
 
+// ---------- 图层：共享屏幕的人摆在共享画面上的摄像头小窗、图片 ----------
+// 画面在共享的人这一头合成好再发出去，别人收到的就是合好的那一路：
+//   浏览器共享：在独立线程里把屏幕、摄像头、图片画成一张（room.js / compose.worker.js）；
+//   客户端共享：客户端把图层真的显示在那台电脑的屏幕上，采集到的屏幕自然带着（native overlay）。
+// 这里只管主讲人自己摆：预览里看到的已经是合成后的画面，上面再盖一层透明的框用来拖动、改大小
+const board = ref(false); // 用客户端共享时：摆图层期间订阅自己客户端推出去的屏幕当预览
+watch(() => st.viaClient, (v) => { if (!v) board.value = false; });
+const showBoard = computed(() => st.viaClient && st.layerOk && board.value && !sharer.value);
+watch(showBoard, (v) => { previewOwn(v); });
+const mainStream = computed(() => screenStream.value || (showBoard.value ? st.ownScreen : null));
+// 操作框里的占位字：客户端共享还没收到预览画面时标出是什么；浏览器共享时摄像头没开
+const phText = (l) => (st.viaClient ? (st.ownScreen ? '' : l.kind === 'cam' ? '摄像头' : '图片') : l.kind === 'cam' && !st.cam ? '打开摄像头后显示' : '');
+const CAM_WHY = {
+  unsupported: '那台电脑上的客户端用不了摄像头（程序没有申请摄像头权限，请用正式安装包）',
+  denied: '那台电脑没有允许 SuperDesk 使用摄像头：在那台电脑的系统设置 → 隐私里打开',
+  none: '那台电脑上没有摄像头',
+  busy: '那台电脑的摄像头打不开（可能正被别的程序占用）',
+};
+watch(() => st.compCam, (v) => { if (CAM_WHY[v]) st.tip = CAM_WHY[v]; });
+const canEdit = computed(() => !sharer.value && st.layerOk);
+const layers = computed(() => (canEdit.value ? st.scene : []));
+const hasCamLayer = computed(() => st.scene.some((l) => l.kind === 'cam'));
+const mainEl = ref(null), imgPick = ref(null), selLayer = ref('');
+const ar = ref(16 / 9), box = ref({ l: 0, t: 0, w: 0, h: 0 });
+function fitBox() {
+  const el = mainEl.value;
+  if (!el) return;
+  const W = el.clientWidth, H = el.clientHeight;
+  let w = W, h = W / ar.value;
+  if (h > H) { h = H; w = H * ar.value; }
+  box.value = { l: (W - w) / 2, t: (H - h) / 2, w, h };
+}
+function onVidSize(e) { const v = e.target; if (v.videoWidth && v.videoHeight) { ar.value = v.videoWidth / v.videoHeight; fitBox(); } }
+let boxWatch = null;
+watch(mainEl, (el) => {
+  if (boxWatch) { boxWatch.disconnect(); boxWatch = null; }
+  if (el) { boxWatch = new ResizeObserver(fitBox); boxWatch.observe(el); fitBox(); }
+});
+watch(screenStream, (s) => { if (!s) { ar.value = 16 / 9; fitBox(); } });
+const boxStyle = computed(() => ({ left: box.value.l + 'px', top: box.value.t + 'px', width: box.value.w + 'px', height: box.value.h + 'px' }));
+const layerStyle = (l) => ({ left: l.x * 100 + '%', top: l.y * 100 + '%', width: l.w * 100 + '%', aspectRatio: String(l.kind === 'cam' ? (l.round ? 1 : 16 / 9) : l.ar || 1) });
+const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+let drag = null;
+function startDrag(e, l, mode) {
+  if (!canEdit.value) return;
+  e.preventDefault();
+  selLayer.value = l.id;
+  topLayer(l.id);
+  drag = { id: l.id, mode, px: e.clientX, py: e.clientY, x: l.x, y: l.y, w: l.w };
+  window.addEventListener('pointermove', onDrag);
+  window.addEventListener('pointerup', endDrag, { once: true });
+  window.addEventListener('pointercancel', endDrag, { once: true });
+}
+function onDrag(e) {
+  if (!drag || !box.value.w) return;
+  const dx = (e.clientX - drag.px) / box.value.w, dy = (e.clientY - drag.py) / box.value.h;
+  if (drag.mode === 'move') setLayer(drag.id, { x: clamp(drag.x + dx, 0, Math.max(0, 1 - drag.w)), y: clamp(drag.y + dy, 0, 0.92) });
+  else setLayer(drag.id, { w: clamp(drag.w + dx, 0.05, Math.max(0.05, 1 - drag.x)) });
+}
+function endDrag() { drag = null; window.removeEventListener('pointermove', onDrag); }
+// 键盘也能摆：选中后方向键移动，加减号改大小，Delete 去掉
+function onLayerKey(e, l) {
+  const step = e.shiftKey ? 0.05 : 0.01;
+  const d = { ArrowLeft: [-step, 0], ArrowRight: [step, 0], ArrowUp: [0, -step], ArrowDown: [0, step] }[e.key];
+  if (d) setLayer(l.id, { x: clamp(l.x + d[0], 0, Math.max(0, 1 - l.w)), y: clamp(l.y + d[1], 0, 0.92) });
+  else if (e.key === '+' || e.key === '=') setLayer(l.id, { w: clamp(l.w + step, 0.05, Math.max(0.05, 1 - l.x)) });
+  else if (e.key === '-') setLayer(l.id, { w: clamp(l.w - step, 0.05, 1) });
+  else if (e.key === 'Delete' || e.key === 'Backspace') delLayer(l.id);
+  else return;
+  e.preventDefault();
+}
+function toggleCamLayer() {
+  const l = st.scene.find((x) => x.kind === 'cam');
+  if (l) delLayer(l.id);
+  else { addCamLayer(); if (st.viaClient) board.value = true; if (!st.cam && !st.viaClient) st.tip = '摄像头小窗的位置摆好了：打开摄像头后它才出现在画面上'; }
+}
+function onImgPick(e) {
+  const f = e.target.files && e.target.files[0];
+  e.target.value = '';
+  if (!f) return;
+  if (st.viaClient) board.value = true;
+  addImgLayer(f);
+}
+
 // 告诉连接层现在显示着谁、各要多大的画面（0 最小）
 watch([gallery, strip, mainTile], () => {
   const m = new Map();
@@ -187,6 +272,8 @@ onBeforeUnmount(() => {
   window.removeEventListener('hashchange', onHash);
   window.removeEventListener('resize', onResize);
   window.removeEventListener('beforeunload', warnLeave);
+  endDrag();
+  if (boxWatch) boxWatch.disconnect();
 });
 </script>
 
@@ -307,14 +394,35 @@ onBeforeUnmount(() => {
       <button class="btn sm" @click="togglePanel('people')">查看</button>
     </p>
 
-    <p v-if="st.viaClient" class="tip info" role="status">你的客户端正在把屏幕共享到会议里（你自己这边不显示）<span class="grow"></span><label class="chk"><input type="checkbox" :checked="st.shareCtl" @change="setShareControl($event.target.checked)"> 允许别人请求控制这台电脑</label><button class="btn sm" @click="toggleScreen">停止共享</button></p>
+    <p v-if="st.viaClient" class="tip info" role="status">你的客户端正在把屏幕共享到会议里<span class="grow"></span><label class="chk"><input type="checkbox" :checked="st.shareCtl" @change="setShareControl($event.target.checked)"> 允许别人请求控制这台电脑</label><button v-if="canEdit" class="btn sm" :aria-pressed="board" @click="board = !board">{{ board ? '收起图层' : '摆图层' }}</button><button class="btn sm" @click="toggleScreen">停止共享</button></p>
 
     <div class="body">
       <section class="stage" :class="{ staged }">
         <!-- 主区域：共享的屏幕，或者演讲者视图里放大的那个人 -->
-        <div v-if="screenStream" class="main">
-          <video v-stream="screenStream" class="fit" autoplay playsinline muted></video>
-          <span class="tag">{{ screenName }} 的屏幕</span>
+        <div v-if="screenStream || showBoard" ref="mainEl" class="main" @pointerdown="selLayer = ''">
+          <video v-if="mainStream" v-stream="mainStream" class="fit" autoplay playsinline muted @loadedmetadata="onVidSize" @resize="onVidSize"></video>
+          <div v-else class="board" :style="boxStyle"><span>正在取那台电脑的画面…图层按这里的位置显示在那台电脑的屏幕上</span></div>
+          <!-- 图层的操作框：画面本身已经合成在上面那一路里，这里只是透明的框，用来拖动、改大小、去掉 -->
+          <div v-if="layers.length" class="layers" :style="boxStyle">
+            <div
+              v-for="l in layers" :key="l.id" class="layer" :class="[l.kind, { round: l.round, edit: canEdit, sel: selLayer === l.id }]" :style="layerStyle(l)"
+              :tabindex="canEdit ? 0 : undefined" :role="canEdit ? 'group' : undefined" :aria-label="canEdit ? (l.kind === 'cam' ? '摄像头小窗' : '图片') + '图层：拖动或用方向键移动，加减号改大小，Delete 去掉' : undefined"
+              @pointerdown.stop="startDrag($event, l, 'move')" @focus="canEdit && (selLayer = l.id)" @keydown="canEdit && onLayerKey($event, l)"
+            >
+              <div v-if="phText(l)" class="ph">{{ phText(l) }}</div>
+              <template v-if="canEdit">
+                <button class="lbtn lx" title="去掉这个图层" aria-label="去掉这个图层" @pointerdown.stop @click.stop="delLayer(l.id)"><svg class="ic" viewBox="0 0 24 24" v-html="IC.close"></svg></button>
+                <button v-if="l.kind === 'cam'" class="lbtn lr" :title="l.round ? '改成方形' : '改成圆形'" :aria-label="l.round ? '改成方形' : '改成圆形'" @pointerdown.stop @click.stop="setLayer(l.id, { round: !l.round })"><svg class="ic" viewBox="0 0 24 24"><rect v-if="l.round" x="5" y="5" width="14" height="14" rx="2" /><circle v-else cx="12" cy="12" r="7" /></svg></button>
+                <span class="lh" title="拖动改大小" @pointerdown.stop="startDrag($event, l, 'size')"></span>
+              </template>
+            </div>
+          </div>
+          <div v-if="canEdit" class="ltools" @pointerdown.stop>
+            <button class="btn sm" :aria-pressed="hasCamLayer" @click="toggleCamLayer"><svg class="ic" viewBox="0 0 24 24" v-html="IC.cam"></svg><span>{{ hasCamLayer ? '去掉摄像头小窗' : '摄像头小窗' }}</span></button>
+            <button class="btn sm" @click="imgPick && imgPick.click()"><span>加图片</span></button>
+            <input ref="imgPick" type="file" accept="image/png,image/jpeg,image/webp,image/gif" hidden @change="onImgPick">
+          </div>
+          <span class="tag">{{ screenStream ? screenName + ' 的屏幕' : '你的客户端推出去的画面' }}</span>
           <button v-if="sharer && sharer.ctl" class="btn sm unpin" title="对方在电脑上点了接受后，你就能操作那台电脑" @click="requestControl(sharer)">请求控制</button>
         </div>
         <div v-else-if="mainTile" class="main tile" :class="{ speaking: st.speaker === mainTile.id && !mainTile.muted }">
@@ -537,6 +645,24 @@ video.mirror{transform:scaleX(-1)}
 .ic.off{color:#f0525a}
 .ic.hand{color:#f5c46a}
 .unpin{position:absolute;right:8px;top:8px}
+/* 图层：叠在共享画面上的摄像头小窗、图片 */
+.layers{position:absolute;pointer-events:none}
+.board{position:absolute;display:flex;align-items:center;justify-content:center;padding:16px;border:1px dashed #3a4558;border-radius:10px;color:#8b97a8;font-size:13px;text-align:center;box-sizing:border-box}
+.layer{position:absolute;border-radius:8px;line-height:0;pointer-events:none}
+.layer.round{border-radius:50%}
+.layer>.ph{width:100%;height:100%;border-radius:inherit;display:flex;align-items:center;justify-content:center;background:rgba(29,35,44,.85);color:#aab4c2;font-size:12px;line-height:1.3;text-align:center}
+.layer.edit{pointer-events:auto;cursor:move;touch-action:none;user-select:none}
+.layer.edit{outline:1px dashed rgba(255,255,255,.35);outline-offset:1px}
+.layer.edit:hover,.layer.sel,.layer.edit:focus-visible{outline:2px solid var(--brand);outline-offset:2px}
+.lbtn{position:absolute;top:-12px;width:26px;height:26px;border:0;border-radius:50%;background:#10151c;color:#fff;display:none;align-items:center;justify-content:center;cursor:pointer;box-shadow:0 1px 4px rgba(0,0,0,.5)}
+.lbtn .ic{width:14px;height:14px}
+.lbtn.lx{right:-12px}
+.lbtn.lr{left:-12px}
+.lh{position:absolute;right:-8px;bottom:-8px;width:16px;height:16px;border-radius:4px;background:var(--brand);cursor:nwse-resize;display:none;touch-action:none}
+.layer.edit:hover .lbtn,.layer.sel .lbtn,.layer.edit:focus-within .lbtn{display:flex}
+.layer.edit:hover .lh,.layer.sel .lh,.layer.edit:focus-within .lh{display:block}
+.ltools{position:absolute;left:8px;top:8px;display:flex;gap:6px;z-index:2}
+.ltools .btn{background:rgba(16,21,28,.82)}
 .pager{display:flex;align-items:center;justify-content:center;gap:8px;font-size:12.5px;color:#8d96a3}
 
 .side{flex:none;width:312px;background:#171b22;border:1px solid #2a313b;border-radius:12px;display:flex;flex-direction:column;min-height:0}
