@@ -1,6 +1,6 @@
 # 会议录制（第一步：录制 + 会后合成 + 我的录像）
 
-协议和配置见 [protocol.md](protocol.md) 10.9，代码在 `server/record.js`，会议那头的接线在 `server/meet.js`，页面在 `frontend/src/web/meet/`。这份讲为什么这么做、几个容易出错的地方、还没做的。逐字稿、纪要是后面两步，这里不涉及，但留了接口：每个人的声音分轨一直保留到录像删掉为止。
+协议和配置见 [protocol.md](protocol.md) 10.9，代码在 `server/record.js`，会议那头的接线在 `server/meet.js`，页面在 `frontend/src/web/meet/`。这份讲为什么这么做、几个容易出错的地方、还没做的。逐字稿、纪要是后面两步，方案见 [meeting-minutes.md](meeting-minutes.md)，这里不涉及，但留了接口：每个人的声音分轨一直保留到录像删掉为止。
 
 ## 规矩（录制是“服务器不落盘音视频”的明确例外）
 
