@@ -13,7 +13,14 @@ import OsCover from '@/common/OsCover.vue';
 import StateTag from '@/common/StateTag.vue';
 
 const props = defineProps({ d: { type: Object, required: true }, waking: Boolean, tick: { type: Number, default: 0 } });
-const emit = defineEmits(['connect', 'wake', 'fav', 'copy', 'pass']);
+const emit = defineEmits(['connect', 'wake', 'fav', 'copy', 'pass', 'room']);
+// 会议大屏（docs/meeting-room.md）：这台设备开着会议室模式时显示会议室名和它在干什么；主人和管理员能改设置
+const room = computed(() => {
+  const r = props.d.room;
+  if (!r) return null;
+  const what = !r.online ? '大屏离线' : r.busy === 'cast' ? '投屏中' : r.busy === 'meeting' ? '开会中' : '空闲';
+  return { text: `会议室：${r.name} · ${what}`, busy: !!r.busy, edit: props.d.mine || props.d.admin, title: r.bookable === 'all' ? '所有账号都能预约' : '只有设备的主人能预约' };
+});
 
 const os = computed(() => osKind(props.d.platform));
 const wall = computed(() => wallOf(props.d));
@@ -70,6 +77,10 @@ watch(seen, (v) => { if (!v) return; wantWall(props.d); wallT = setInterval(() =
         <span class="mono sel-text" :title="d.fp ? '身份指纹 ' + d.fp : ''">{{ fmtCode(d.id) }}</span>
         <button type="button" class="cp" title="复制设备码" aria-label="复制设备码" @click="emit('copy')"><svg-icon name="copy" :size="13" /></button>
       </div>
+      <div v-if="room" class="room" :title="room.title">
+        <span class="chip" :class="{ busy: room.busy }">{{ room.text }}</span>
+        <button v-if="room.edit" type="button" class="room-set" @click="emit('room')">设置</button>
+      </div>
       <div class="meta" :title="[net, when].filter(Boolean).join(' · ')">
         <span v-if="net" class="mi"><svg-icon name="globe" :size="13" /><span class="ell">{{ net }}</span></span>
         <span v-if="when" class="mi"><svg-icon name="clock" :size="13" /><span class="ell">{{ when }}</span></span>
@@ -93,6 +104,9 @@ watch(seen, (v) => { if (!v) return; wantWall(props.d); wallT = setInterval(() =
 </template>
 
 <style scoped>
+.room{display:flex;align-items:center;gap:8px;min-width:0}
+.room .chip.busy{color:var(--warn,#d99a2b)}
+.room-set{border:0;background:none;padding:0;color:var(--brand);cursor:pointer;font:inherit;font-size:12.5px}
 .dc{display:flex;flex-direction:column;min-width:0;background:var(--card);border:1px solid var(--line);border-radius:var(--r);overflow:hidden;transition:transform .18s,border-color .18s,box-shadow .18s}
 .dc:hover{transform:translateY(-2px);border-color:var(--brand-line);box-shadow:var(--shadow)}
 .cover{position:relative;aspect-ratio:16/9;overflow:hidden;display:flex;align-items:center;justify-content:center;color:rgba(255,255,255,.34);background:#151a22}

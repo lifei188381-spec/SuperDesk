@@ -553,6 +553,25 @@ async function handle(req, res) {
     return send(200, JSON.stringify({ code, ttl: CLAIM_TTL / 1000, owners: ownerNames(id) }));
   }
 
+  // 会议室票据（会议大屏，docs/meeting-room.md）：客户端的会议室模式凭设备私钥换一个 12 小时有效的票据，
+  // 全屏的会议室页面拿它在 /meet 上报到（room-hello）。私钥不出客户端进程，页面只拿得到票据
+  if (url.pathname === '/api/room-ticket' && req.method === 'POST') {
+    const ip = ipOf(req);
+    if (locked(ip)) return send(429, JSON.stringify({ error: '尝试次数过多，请 15 分钟后再试' }));
+    let body = {};
+    try { body = JSON.parse(await readBody(req)); } catch { return send(400, JSON.stringify({ error: '请求格式错误' })); }
+    const id = String(body.device || ''), d = /^\d{9}$/.test(id) ? data.devices[id] : null;
+    if (!d || !safeEq(sha256(String(body.secret || '')), d.secret)) {
+      noteFail(ip);
+      return send(403, JSON.stringify({ error: '设备验证失败（设备要先连上过这台服务器）' }));
+    }
+    const now = Date.now();
+    for (const [t, x] of roomTickets) if (x.until < now || x.device === id) roomTickets.delete(t);
+    const ticket = crypto.randomBytes(24).toString('base64url');
+    roomTickets.set(ticket, { device: id, until: now + ROOM_TICKET_TTL });
+    return send(200, JSON.stringify({ ticket, ttl: ROOM_TICKET_TTL / 1000, claimed: (d.owners || []).length > 0 }));
+  }
+
   // 凭邀请码注册普通账号
   if (url.pathname === '/api/register' && req.method === 'POST') {
     const ip = ipOf(req);
@@ -1527,6 +1546,8 @@ const deviceList = (u) => {
       // 离线、报过网卡、绑定了代发设备、自己能控制：可以远程开机
       wol: !h && !!(d && (d.nics || []).length && d.wolRelay) && canAccess(u, id),
       wolRelay: (d && d.wolRelay && canAccess(u, id) && devName(d.wolRelay)) || '',
+      // 会议大屏（开过会议室模式的设备）：会议室名、谁能预约、大屏在不在线、在开会 / 在投屏
+      room: d && d.room ? { name: d.room.name || '', bookable: d.room.bookable || 'owners', ...((meet.roomStatus(id)) || { online: false, busy: '' }) } : null,
     });
   };
   for (const [id, d] of Object.entries(data.devices)) if ((d.owners || []).includes(u.id)) add(id, true);
@@ -1581,6 +1602,15 @@ function netAssign(id) {
 }
 // 认领码（/api/claim-code、device-claim）：只在内存里，10 分钟有效、用一次；一台设备同时只有一个。字符去掉了容易看混的
 const claims = new Map(), CLAIM_TTL = 600e3, CLAIM_CHARS = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
+// 会议室票据（/api/room-ticket）：只在内存里，一台设备同时只有一张
+const roomTickets = new Map(), ROOM_TICKET_TTL = 12 * 3600e3;
+// 会议室（会议大屏）的登记信息：devices[id].room = { name, bookable: 'owners' | 'all' }。谁能预约：设备的所有者、管理员；
+// bookable 为 all 时这台服务器上的所有账号都能约（设备得先有所有者）
+const canBookRoom = (u, id) => {
+  const d = data.devices[id];
+  if (!u || !d || !d.room || !(d.owners || []).length) return false;
+  return u.role === 'admin' || d.owners.includes(u.id) || d.room.bookable === 'all';
+};
 // 两个账号是不是互相接进了对方的组网（一方邀请、另一方接受）。只看这两个账号，不传递：甲和乙通、乙和丙通，甲和丙不通
 const meshPartners = (x, y) => data.meshLinks.some((l) => l.on && ((l.a === x && l.b === y) || (l.a === y && l.b === x)));
 // 两台设备能不能互通：都得有归属账号（登录过）；有共同的归属账号，或者各自的归属账号之间有接受了的邀请。
@@ -1879,6 +1909,7 @@ function api(u, m, ip) {
         saveData();
         audit(u, 'device-bind', d.name || m.device, ip);
         broadcastDevices();
+        meet.roomRefresh(m.device);
       }
       return null;
     }
@@ -1900,7 +1931,31 @@ function api(u, m, ip) {
       }
       claims.delete(code);
       broadcastDevices();
+      meet.roomRefresh(c.device);
       return { device: c.device, name: d.name || '' };
+    }
+    case 'room-set': {
+      // 会议室名、谁能预约：设备的所有者或管理员改
+      const d = data.devices[m.device];
+      if (!d || !d.room) throw new Error('这台设备不是会议室');
+      if (!isOwner(u, m.device) && u.role !== 'admin') throw new Error('只有设备的主人能改');
+      if (m.name !== undefined) d.room.name = str(m.name, 40).trim() || d.name || m.device;
+      if (m.bookable === 'all' || m.bookable === 'owners') d.room.bookable = m.bookable;
+      saveData();
+      audit(u, 'room-set', `${d.room.name}（${d.room.bookable === 'all' ? '所有账号可约' : '仅主人可约'}）`, ip);
+      broadcastDevices();
+      meet.roomRefresh(m.device);
+      return { name: d.room.name, bookable: d.room.bookable };
+    }
+    case 'room-off': {
+      // 不再当会议室用：去掉会议室登记（预约里还留着的会议室会显示成空）
+      const d = data.devices[m.device];
+      if (!d || !d.room) return null;
+      if (!isOwner(u, m.device) && u.role !== 'admin') throw new Error('只有设备的主人能改');
+      delete d.room;
+      saveData();
+      broadcastDevices();
+      return null;
     }
     case 'device-unbind': {
       const d = data.devices[m.device];
@@ -2843,7 +2898,20 @@ const meet = require('./meet').createMeet({
   store: { list: () => data.meetings, save: saveData },
   // 客户端共享时报的设备码：只认本人账号名下、在线的设备（用于“允许别人请求控制这台电脑”）
   devices: (uid) => [...hosts.values()].filter((h) => ((data.devices[h.info.id] || {}).owners || []).includes(uid)).map((h) => ({ id: h.info.id, name: h.info.name, platform: h.info.platform })),
+  // 会议室（会议大屏，docs/meeting-room.md）
+  rooms: {
+    ticket: (t) => { const x = roomTickets.get(t); return x && x.until > Date.now() ? x.device : null; },
+    get: (id) => { const d = data.devices[id]; return d ? { name: (d.room && d.room.name) || d.name || id, owners: d.owners || [] } : null; },
+    // 大屏第一次报到：登记成会议室（名字默认设备名）
+    touch: (id) => { const d = data.devices[id]; if (d && !d.room) { d.room = { name: d.name || id, bookable: 'owners' }; saveData(); } },
+    canBook: canBookRoom,
+    list: (u) => Object.keys(data.devices).filter((id) => canBookRoom(u, id)).map((id) => ({ id, name: data.devices[id].room.name || data.devices[id].name || id })),
+    userName: (uid) => (data.users.find((x) => x.id === uid) || {}).name || '',
+    // 在线、开会、投屏有变化：设备列表推一遍（合并成一秒一次）
+    changed: () => { if (!roomsDirty) roomsDirty = setTimeout(() => { roomsDirty = null; broadcastDevices(); }, 1000); },
+  },
 });
+let roomsDirty = null;
 
 function onUpgrade(req, socket, head) {
   if (proxy.handleUpgrade(req, socket, head)) return;

@@ -8,7 +8,7 @@ import { ref, computed, watch, nextTick, onMounted, onBeforeUnmount } from 'vue'
 import {
   st, EMB, inClient, canShare, peek, create, join, leave, endAll, kick, toggleMic, toggleCam, setVisible,
   toggleHand, lowerHand, sendChat, sendSticker, setDanmaku, openChat, mutePeer, muteAll, setSetting, admit, deny,
-  setCohost, giveHost, setShareControl, requestControl, loadMine, saveMeeting, delMeeting,
+  setCohost, giveHost, setShareControl, requestControl, loadMine, saveMeeting, delMeeting, loadMyRooms, inviteRoom,
   loadTargets, startShare, stopShare,
   toggleRecord, loadRecordings, setRecordingKeep, delRecording, retryRecording, shareRecording, recordingUrl, shareLink, meetLink,
   addCamLayer, addImgLayer, setLayer, delLayer, topLayer, previewOwn,
@@ -22,6 +22,7 @@ const IC = {
   micOff: '<path d="M9 9v2a3 3 0 0 0 4.6 2.5M15 10.5V6a3 3 0 0 0-5.7-1.3M5 11a7 7 0 0 0 11 5.7M19 11a7 7 0 0 1-.5 2.6M12 18v3M4 4l16 16"/>',
   cam: '<rect x="3" y="6" width="12" height="12" rx="2"/><path d="M15 10.5l6-3.5v10l-6-3.5"/>',
   camOff: '<path d="M10 6h3a2 2 0 0 1 2 2v3l6-4v10l-3.5-2.3M15 15v1a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2M4 4l16 16"/>',
+  room: '<rect x="2" y="3" width="20" height="13" rx="2"/><path d="M7 21h10M12 16v5"/>',
   screen: '<rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4M12 13V8M9.5 10.5L12 8l2.5 2.5"/>',
   monitor: '<rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/>',
   apps: '<rect x="3.5" y="3.5" width="7" height="7" rx="2"/><rect x="13.5" y="3.5" width="7" height="7" rx="2"/><rect x="3.5" y="13.5" width="7" height="7" rx="2"/><rect x="13.5" y="13.5" width="7" height="7" rx="2"/>',
@@ -76,12 +77,19 @@ async function copyOf(id) { try { await navigator.clipboard.writeText(meetLink(i
 const enterRoom = (id) => { location.hash = id; };
 const schedOpen = ref(false);
 const localInput = (t) => { const d = new Date(t - new Date(t).getTimezoneOffset() * 60000); return d.toISOString().slice(0, 16); };
-const sched = ref({ title: '', when: localInput(Math.ceil((Date.now() + 30 * 60000) / 1800000) * 1800000), minutes: 60, pass: '', waiting: false });
+const sched = ref({ title: '', when: localInput(Math.ceil((Date.now() + 30 * 60000) / 1800000) * 1800000), minutes: 60, pass: '', waiting: false, room: '' });
+// 能预约的会议室（会议大屏）：打开预约表单时取一次，没有就不显示这一栏
+const myRooms = ref([]);
+watch(schedOpen, async (on) => { if (on) myRooms.value = await loadMyRooms(); });
 async function doSched() {
   const start = new Date(sched.value.when).getTime();
   if (!Number.isFinite(start)) { st.err = '先选开始时间'; return; }
-  if (await saveMeeting({ title: sched.value.title, pass: sched.value.pass, start, minutes: sched.value.minutes, waiting: sched.value.waiting })) { schedOpen.value = false; sched.value.title = ''; sched.value.pass = ''; }
+  if (await saveMeeting({ title: sched.value.title, pass: sched.value.pass, start, minutes: sched.value.minutes, waiting: sched.value.waiting, ...(sched.value.room ? { room: sched.value.room } : {}) })) { schedOpen.value = false; sched.value.title = ''; sched.value.pass = ''; sched.value.room = ''; }
 }
+// 会议里：输会议室大屏上的投屏码，把大屏拉进来
+const roomInviteOpen = ref(false);
+const roomCode = ref('');
+async function doInviteRoom() { if (await inviteRoom(roomCode.value)) { roomInviteOpen.value = false; roomCode.value = ''; } }
 function onDelMeeting(m) { if (confirm(`删除预约的会议“${m.title}”？`)) delMeeting(m.id); }
 // 我的录像：只有发起会议的账号看得到；合成好了能播放、生成分享链接、改保留天数、删除
 const REC_STATUS = { recording: '录制中', queued: '排队合成', composing: '合成中', failed: '没成功' };
@@ -438,6 +446,10 @@ onBeforeUnmount(() => {
               </select>
             </div>
             <input v-model="sched.pass" placeholder="会议密码（可不设）" maxlength="40" autocomplete="off" aria-label="会议密码">
+            <select v-if="myRooms.length" v-model="sched.room" aria-label="会议室">
+              <option value="">不用会议室</option>
+              <option v-for="r in myRooms" :key="r.id" :value="r.id">会议室：{{ r.name }}{{ r.online ? '' : '（大屏离线）' }}</option>
+            </select>
             <label class="chk"><input v-model="sched.waiting" type="checkbox"> 开等候室（放行后才能进）</label>
             <div class="line"><button class="btn pri">保存</button><button type="button" class="btn" @click="schedOpen = false">取消</button></div>
           </form>
@@ -447,7 +459,7 @@ onBeforeUnmount(() => {
             <button class="btn sm pri" @click="enterRoom(st.mine.personal.id)">进入</button>
           </div>
           <div v-for="m in st.mine.list" :key="m.id" class="row-item">
-            <div class="ri-main"><b>{{ m.title }}</b><span>{{ fmtWhen(m.start) }} · {{ m.minutes }} 分钟 · <span class="mono">{{ fmtNo(m.id) }}</span>{{ m.pass ? ' · 有密码' : '' }}</span><span v-if="m.live" class="live">{{ m.live }} 人在开</span></div>
+            <div class="ri-main"><b>{{ m.title }}</b><span>{{ fmtWhen(m.start) }} · {{ m.minutes }} 分钟 · <span class="mono">{{ fmtNo(m.id) }}</span>{{ m.pass ? ' · 有密码' : '' }}{{ m.roomName ? ' · 会议室：' + m.roomName : '' }}</span><span v-if="m.live" class="live">{{ m.live }} 人在开</span></div>
             <button class="btn sm" @click="copyOf(m.id)">{{ copiedId === m.id ? '已复制' : '复制链接' }}</button>
             <button class="btn sm" @click="onDelMeeting(m)">删除</button>
             <button class="btn sm pri" @click="enterRoom(m.id)">进入</button>
@@ -743,6 +755,17 @@ onBeforeUnmount(() => {
         </div>
       </div>
 
+      <!-- 邀请会议室：输大屏上的 6 位投屏码（协议 10.10） -->
+      <div v-if="roomInviteOpen" class="modal-wrap" @click.self="roomInviteOpen = false">
+        <form class="modal qr-box" role="dialog" aria-label="邀请会议室" @click.stop @submit.prevent="doInviteRoom">
+          <button type="button" class="x m-x" aria-label="关闭" @click="roomInviteOpen = false"><svg class="ic" viewBox="0 0 24 24" v-html="IC.close"></svg></button>
+          <h3>邀请会议室</h3>
+          <p class="muted">输入会议室大屏上显示的 6 位投屏码，大屏会自动进入这场会议，会议室里的人就能一起参加。</p>
+          <input v-model="roomCode" inputmode="numeric" maxlength="7" placeholder="投屏码" autocomplete="off" aria-label="投屏码">
+          <button class="btn pri" :disabled="roomCode.replace(/\D/g, '').length !== 6">邀请</button>
+        </form>
+      </div>
+
       <!-- 选择要共享的内容（只在客户端里） -->
       <div v-if="picker" class="modal-wrap" @click.self="picker = false">
         <div class="modal pick" role="dialog" aria-label="选择要共享的内容" @click.stop>
@@ -813,6 +836,9 @@ onBeforeUnmount(() => {
               <button role="menuitem" @click="closeMenus(); showPhoneQr()"><b>换一部手机</b><span>显示新的二维码，新扫的顶替现在这部</span></button>
             </div>
           </div>
+          <button class="ctl" title="输会议室大屏上的投屏码，把会议室拉进这场会" @click.stop="roomInviteOpen = true">
+            <svg class="ic" viewBox="0 0 24 24" v-html="IC.room"></svg><span>会议室</span>
+          </button>
           <button class="ctl" :class="{ on: st.hand }" :aria-pressed="st.hand" @click.stop="toggleHand">
             <svg class="ic" viewBox="0 0 24 24" v-html="IC.hand"></svg><span>{{ st.hand ? '放下手' : '举手' }}</span>
           </button>

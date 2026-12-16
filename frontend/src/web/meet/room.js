@@ -247,7 +247,7 @@ function onEvent(m) {
     if (st.lastSpeaker === m.peer) st.lastSpeaker = '';
   } else if (m.ev === 'produce') { const p = peerOf(m.peer); if (p) onProduce(p, m.producer); }
   else if (m.ev === 'unproduce') { const p = peerOf(m.peer); if (p) offProduce(p, m.id); }
-  else if (m.ev === 'consumer-closed') { if (ownCons && ownCons.id === m.id) { try { ownCons.close(); } catch (e) {} ownCons = null; st.ownScreen = null; } else dropConsumer(m.id); }
+  else if (m.ev === 'consumer-closed') { if (ownCons && ownCons.id === m.id) { try { ownCons.close(); } catch (e) {} ownCons = null; st.ownScreen = null; } else if (ownAudio && ownAudio.c.id === m.id) roomCastOff(); else dropConsumer(m.id); }
   else if (m.ev === 'pause') { const p = peerOf(m.peer); if (p && p.prods.mic === m.id) p.micPaused = !!m.paused; else if (p && p.prods.cam === m.id) p.camPaused = !!m.paused; }
   else if (m.ev === 'speaker') {
     st.speaker = m.peer || '';
@@ -282,7 +282,8 @@ function onEvent(m) {
     st.compScreen = m.on ? m.screen || '' : '';
     st.layerOk = !!m.on && !!m.layers;
     st.screenBusy = false;
-    if (!m.on) { previewOwn(false); st.shareSel = null; }
+    if (!m.on) { previewOwn(false); roomCastOff(); st.shareSel = null; }
+    else if (EMB && EMB.room) roomCastOn(m.audio);
     if (m.on) st.tip = '';
     else if (m.reason && m.reason !== '已停止共享') st.tip = '共享停了：' + m.reason;
   } else if (m.ev === 'phone') onPhone(m);
@@ -331,7 +332,8 @@ export async function join(name, pass, opts) {
     name = String(name || '').trim();
     if (name) { st.name = name; lsPut('sd_meet_name', name); }
     want = opts || null;
-    const r = await call('join', { room: st.room, name, pass, token: token() });
+    // 会议大屏凭一次性邀请进（opts.invite，协议 10.10），名字由服务器按会议室名填
+    const r = await call('join', { room: st.room, name, pass, token: token(), ...(opts && opts.invite ? { invite: opts.invite } : {}) });
     if (r.waiting) { st.phase = 'waiting'; st.title = r.title; return; }
     await enter(r);
   } catch (e) {
@@ -353,6 +355,7 @@ function dropRemote() {
   try { recvT && recvT.close(); } catch (e) {}
   sendT = recvT = device = null;
   ownCons = null; st.ownScreen = null;
+  roomCastOff();
 }
 async function reconnect() {
   if (st.reconnecting) return;
@@ -578,6 +581,29 @@ export async function previewOwn(on) {
     await call('resume', { id: c.id });
   } catch (e) { log('own-preview-fail', { msg: e.message }, 'warn'); }
 }
+// 会议大屏（会议室模式，协议 10.10）：笔记本投上来的屏幕挂在大屏自己名下，大屏要自己显示画面（st.ownScreen）、放出电脑声音
+let ownAudio = null;
+async function roomCastOn(audioId) {
+  await previewOwn(true);
+  if (!audioId || ownAudio || !recvT) return;
+  try {
+    const r = await call('consume', { producer: audioId, caps: device.rtpCapabilities });
+    const c = await recvT.consume({ id: r.id, producerId: r.producer, kind: r.kind, rtpParameters: r.rtpParameters });
+    if (!st.viaClient) { try { c.close(); } catch (e) {} call('unconsume', { id: c.id }).catch(() => {}); return; }
+    const a = document.createElement('audio');
+    a.autoplay = true; a.srcObject = markRaw(new MediaStream([c.track]));
+    audioBox().appendChild(a);
+    a.play().catch(() => {});
+    ownAudio = { c, a };
+    await call('resume', { id: c.id });
+  } catch (e) { log('room-cast-audio-fail', { msg: e.message }, 'warn'); }
+}
+function roomCastOff() {
+  if (!ownAudio) return;
+  const x = ownAudio; ownAudio = null;
+  try { x.c.close(); } catch (e) {}
+  x.a.remove();
+}
 /** 拖动、缩放、换形状 */
 export function setLayer(id, patch) {
   const l = st.scene.find((x) => x.id === id);
@@ -684,6 +710,15 @@ export async function loadMine() {
 export async function saveMeeting(m) {
   st.err = '';
   try { await call('meeting-save', { token: token(), ...m }); await loadMine(); return true; } catch (e) { st.err = e.message; return false; }
+}
+// 预约时能选的会议室（我名下的、管理员放开给所有人约的；协议 10.10）
+export async function loadMyRooms() {
+  if (!st.logged) return [];
+  try { return (await call('my-rooms', { token: token() })).list || []; } catch (e) { return []; }
+}
+// 会议里输大屏上的 6 位投屏码，把会议室大屏拉进这场会
+export async function inviteRoom(code) {
+  try { const r = await call('room-invite', { code: String(code || '').replace(/\D/g, '') }); st.tip = `已经邀请“${r.name}”，大屏马上进来`; return true; } catch (e) { st.tip = e.message; return false; }
 }
 export async function delMeeting(id) {
   try { await call('meeting-del', { token: token(), id }); } catch (e) { st.err = e.message; }

@@ -818,3 +818,39 @@ HTTP：
 
 配置（`config.json` 的 `meet.record`）：`enabled`（默认 `true`）、`ffmpeg`（可执行文件，默认从 PATH 找）、`ffprobe`、`dir`（录像目录，默认 `<数据目录>/recordings`）、`keepDays`（默认 30）、`maxKeepDays`（365）、`maxActive`（同时最多几场在录，4）、`minFreeGB`（2）、`height` / `fps` / `preset` / `crf` / `threads`（合成参数，默认 1080 / 10 / `veryfast` / 30 / 2）、`keepVideoTracks`（合成后留不留屏幕分轨，默认不留；声音分轨一直留着）、`portMin` / `portMax`（FFmpeg 收流的本机 UDP 端口，默认 42000–43999，只在 127.0.0.1 上，不用对外开放）。
 
+
+### 10.10 会议室（会议大屏；服务端已实现并有测试，大屏页面和客户端在 Mac 上待实测，Windows 只写了代码）
+
+设计和取舍见 [meeting-room.md](meeting-room.md)，实测步骤见 [meeting-room-checklist.md](meeting-room-checklist.md)。客户端开了“会议室模式”的设备就是一间会议室：开机全屏显示空闲屏（时钟、日程、投屏码、手机遥控二维码），一键入会，笔记本输投屏码投屏。
+
+**票据**（HTTP）：`POST /api/room-ticket {device, secret}`，凭设备私钥换一张会议室票据，回 `{ticket, ttl, claimed}`（12 小时有效，一台设备同时只有一张，换新的旧的作废）。私钥不对按来源地址记失败，和认领码共用限流。会议室页面只拿得到票据，拿不到私钥。
+
+大屏开两条 `/meet` 连接：**设备通道**（下面的 `room-*`）和**参会连接**（进会时才开，是普通参会者，`joined` 里带 `room: true`）。
+
+| 请求 | 谁发 | 参数 | 说明 |
+|---|---|---|---|
+| `room-hello` | 大屏设备通道 | `ticket` | 报到，回会议室状态（见下）。同一台设备新报到的顶掉旧的（旧连接收 `closed`），投屏码、控制码、在会议里的身份接着用。第一次报到时服务器给这台设备记上 `room`（会议室名默认是设备名，只有主人能约） |
+| `room-state` | 大屏设备通道 | | 再要一次状态（页面一分钟一次；没认领时 15 秒一次） |
+| `room-join` | 大屏设备通道 | `id` | 进预约在这间会议室的会：回 `{room, title, invite}`，页面用参会连接 `join {room, invite}` |
+| `room-adhoc` | 大屏设备通道 | `title?` | 临时开会：会议记在设备第一个主人名下，回 `{room, title, invite}`；大屏进去就是主持人 |
+| `room-cast-stop` | 大屏设备通道 | | 停掉正在投的屏 |
+| `room-report` | 大屏设备通道 | `state: {mic, cam, layout, host, mod, tip, people[]}` | 页面报自己的状态，服务器转给连着的手机 |
+| `cast` | 笔记本客户端 | `code, name` | 凭大屏上的 6 位投屏码投屏（不用登录；输错按来源地址记失败，和会议号共用限流）。大屏在会里：回的共享码就是给大屏那个参会者的，投上来的是会议里的共享屏幕；大屏空闲：服务器先开一个锁定、带随机密码的投屏房间（`<会议室名> 投屏`），给大屏发 `go`，等大屏进来（15 秒）再回。回 `{token, room, title, ttl}`，`token` 交给本机 `meet_share`（和 10.5 同一条路）。已经有人在投、会议里已经有人在共享屏幕时拒绝 |
+| `room-invite` | 会议里的人 | `code` | 输大屏上的投屏码，把大屏拉进自己这场会：大屏收到 `go`，回 `{name}` |
+| `room-ctl` | 手机遥控页 | `token` | 凭大屏二维码里的控制码连上，回会议室状态 + `page`（大屏报的状态）。一间会议室最多 8 部手机 |
+| `room-cmd` | 手机遥控页 | `cmd, peer?, id?, layout?, on?` | `cmd`：`mic` / `cam`（`on`）、`layout`（`auto` / `people` / `share`）、`stop-cast`（服务器直接停）、`leave`、`end`、`mute` / `kick`（`peer`）、`mute-all`、`join`（`id`）、`adhoc`。除 `stop-cast` 外都转给大屏页面，由大屏以自己的身份执行，权限照参会者的规矩来 |
+| `my-rooms` | 已登录的人 | `token` | 预约时能选的会议室：回 `{list: [{id, name, online}]}` |
+
+笔记本投上来的屏幕挂在大屏的参会身份名下（会议里别人看到的是“会议室在共享”）。大屏自己要显示、要放声音：大屏这个参会者收到的 `companion {on: true}` 多一个 `audio`（电脑声音那一路的编号，有声音时才有），并且可以订自己名下的 `screen` 和 `screen-audio`（普通参会者只能订自己的 `screen`）。
+
+`join` 多一个可选参数 `invite`：一次性、30 秒有效，只认发给它的那个房间；带邀请进来的不用密码、不用等候，名字用会议室名。
+
+**会议室状态**：`{device, name, claimed, code, codeUntil, ctl, schedule, meeting, cast}`。`schedule` 是预约在这间会议室、开始时间在前 12 小时到后 36 小时之间的会，每项 `{id, title, start, minutes, by, live}`；`meeting` 是 `{room, title, cast, n}` 或 `null`（`cast: true` 是空闲投屏开的房间）；`cast` 是 `{name}` 或 `null`。没认领（设备没有主人）时 `code`、`ctl`、`schedule` 都是空的，大屏显示认领码。
+
+**事件**：设备通道收 `room-state`（状态变了就推）、`go {room, title, invite, cast?, by?}`（叫大屏进会）、`ctl {cmd, peer, id, layout, on}`（手机指令）、`closed {reason}`；手机收 `state`（状态 + `page`）、`closed {reason}`。
+
+**投屏码和控制码**：投屏码 6 位数字，默认 10 分钟换一次（`config.json` 的 `meet.room.codeMinutes`），正在投屏时不换；大屏离开一场会时也换。控制码在大屏离开一场会时换，连着的手机全部断开（上一场会的人遥控不了下一场）。
+
+**预约**：`meeting-save` 多一个可选参数 `room`（设备码，`''` 去掉）。只能约到设备主人、管理员，或者主人放开给所有人约（`bookable: all`）的会议室；同一间会议室时间重叠的预约拒绝。`my-meetings` 的每项多 `room`、`roomName`。
+
+**控制台**（`/ws`）：设备列表每项多 `room: {name, bookable, online, busy}`（`busy`：`meeting` / `cast` / `''`）或 `null`；`room-set {device, name?, bookable?}` 改会议室名、谁能约（主人或管理员）；`room-off {device}` 不再当会议室。

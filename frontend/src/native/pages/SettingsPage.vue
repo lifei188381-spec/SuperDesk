@@ -114,6 +114,14 @@ async function plAct(p, cmd, doing) {
 }
 onMounted(loadPlugins);
 
+// 会议室模式（会议大屏，docs/meeting-room.md）：这台电脑当会议室的大屏用，开机直接进全屏的会议室页面
+const roomMac = /Mac|Win/.test(navigator.platform || navigator.userAgent);
+const roomAsk = ref(false);
+async function enterRoom() {
+  roomAsk.value = false;
+  try { await invoke('room_enter'); } catch (e) { toast(e); }
+}
+
 const copyLan = () => s.value.lanGet && navigator.clipboard.writeText(s.value.lanGet).then(() => toast('地址已复制'), () => toast('复制失败'));
 </script>
 
@@ -183,6 +191,11 @@ const copyLan = () => s.value.lanGet && navigator.clipboard.writeText(s.value.la
       <div class="sw"><span class="grow"><b>远控时静音</b><small>本机不出声，声音照传对方</small></span><n-switch :value="!!(s && s.muteLocal)" @update:value="(v) => setOpt('mute', v)" /></div>
       <div v-if="s && s.blankOk" class="sw"><span class="grow"><b>远控时熄掉本机屏幕</b><small>对方用虚拟屏时摘掉本机显示器，不露画面；本机动键鼠、远控结束时自动接回</small></span><n-switch :value="!!s.blankPhysical" @update:value="(v) => setOpt('blank', v)" /></div>
       <p class="err" :class="{ 'ok-msg': lkMsg.ok }">{{ lkMsg.text }}</p>
+    </n-card>
+
+    <n-card v-if="roomMac" title="会议室模式">
+      <div class="sw"><span class="grow"><b>把这台电脑当会议室大屏</b><small>开机直接全屏显示会议室：日程、投屏码、手机遥控二维码，一键入会，笔记本输投屏码就能投屏。第一次进入后要在网页控制台把它登记到账号下</small></span><n-button v-if="!roomAsk" @click="roomAsk = true">进入</n-button></div>
+      <div v-if="roomAsk" class="sw"><span class="grow"><small>马上进入全屏的会议室页面，以后开机也直接进，屏幕保持常亮。要退出时在大屏右下角长按 3 秒。</small></span><n-button @click="roomAsk = false">取消</n-button><n-button type="primary" @click="enterRoom">确认进入</n-button></div>
     </n-card>
 
     <n-card title="外观">

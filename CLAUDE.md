@@ -4,7 +4,7 @@
 
 ## 目录
 
-- `server/index.js` 服务端（HTTP、信令 `/ws`、TURN、SSH 网关）；`server/proxy.js` 反向代理（`config.json` 的 `proxy`，把别的网页服务挂到同一个端口）；`server/meet.js` 会议（房间 + mediasoup 转发，信令 `/meet`，可选依赖；参会页在 `frontend/src/web/meet/`，同一份页面也构建进客户端当会议窗口（`frontend/native/meet.html`，发起会议和共享屏幕只在客户端，选屏幕 / 应用在 `native/src/sharepick.rs`），协议说明第 10 节；`server/meetsdp.js` 是给原生客户端推屏幕用的 SDP 换算，客户端那头在 `native/src/meet.rs`；`server/record.js` 会议录制，要装 FFmpeg，设计见 `docs/recording.md`）；`server/telemetry.js` 诊断数据库；`server/sdlog.js` 查询命令行；`server/test/` 测试与假被控端。
+- `server/index.js` 服务端（HTTP、信令 `/ws`、TURN、SSH 网关）；`server/proxy.js` 反向代理（`config.json` 的 `proxy`，把别的网页服务挂到同一个端口）；`server/meet.js` 会议（房间 + mediasoup 转发，信令 `/meet`，可选依赖；参会页在 `frontend/src/web/meet/`，同一份页面也构建进客户端当会议窗口（`frontend/native/meet.html`，发起会议和共享屏幕只在客户端，选屏幕 / 应用在 `native/src/sharepick.rs`），协议说明第 10 节；`server/meetsdp.js` 是给原生客户端推屏幕用的 SDP 换算，客户端那头在 `native/src/meet.rs`；`server/record.js` 会议录制，要装 FFmpeg，设计见 `docs/recording.md`；会议大屏（会议室模式、投屏码、手机遥控）的服务端在 `server/meet.js` 的“会议室”一节，大屏页面 `frontend/native/room.html` + `frontend/src/native/room/`，手机遥控页 `frontend/web/roomctl.html`，客户端开关和常亮在 `native/src/roommode.rs`，设计见 `docs/meeting-room.md`）；`server/telemetry.js` 诊断数据库；`server/sdlog.js` 查询命令行；`server/test/` 测试与假被控端。
 - `web/` 静态托管，无构建：`index.html` 品牌主页（头部有内嵌窗口引导，别删）、`download.html`、`remote.html` + `app.js` + `mobile.js` 等远控舞台、`telemetry.js` 网页端飞行记录仪（`window.SDT`）。`get.html` / `install.ps1` 要兼容 IE 和 PowerShell 2，不要动。
 - `frontend/` Vue + naive-ui：`src/web` → `web/console/`（控制台），`src/native` → `native/ui/v/`（客户端界面）。`src/common` 两边共用，只增不改。
 - `native/` Rust 被控端 + Tauri 界面；`native/src/flight.rs` 被控端飞行记录仪。
