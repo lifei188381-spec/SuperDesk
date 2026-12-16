@@ -10,10 +10,34 @@ const WebSocket = require('ws');
 let hasMediasoup = true;
 try { require.resolve('mediasoup'); } catch { hasMediasoup = false; }
 
+// 转发端口要连着几个都空着（第 i 个进程用 port + 2i，内网候选 + 1）：TCP、UDP 都先占一下试试。
+// 只在 10000–19999 里挑：避开系统给出站连接临时分配的端口段（macOS 49152 起、Linux 32768 起），
+// 以前取 40000–59999，偶尔撞上测试自己的出站连接，报 address already in use；也避开别的测试文件的网页端口（20000 起）
+async function freeMeetPort(n = 4) {
+  const net = require('net');
+  const dgram = require('dgram');
+  const tryPort = (p) => new Promise((resolve) => {
+    const t = net.createServer();
+    t.once('error', () => resolve(false));
+    t.listen(p, '0.0.0.0', () => {
+      const u = dgram.createSocket('udp4');
+      u.once('error', () => { t.close(); resolve(false); });
+      u.bind(p, '0.0.0.0', () => { u.close(); t.close(() => resolve(true)); });
+    });
+  });
+  for (;;) {
+    const base = 10000 + Math.floor(Math.random() * (10000 - n));
+    let ok = true;
+    for (let i = 0; i < n && ok; i++) ok = await tryPort(base + i);
+    if (ok) return base;
+  }
+}
+
 async function startServer(meet = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sd-meet-'));
   const port = 20000 + Math.floor(Math.random() * 20000);
-  fs.writeFileSync(path.join(dir, 'config.json'), JSON.stringify({ turn: { enabled: false }, telemetry: { enabled: false }, meet: { port: port + 20000, announcedIp: '127.0.0.1', ...meet } }));
+  const meetPort = await freeMeetPort(2 * Math.max(1, meet.workers | 0 || 1));
+  fs.writeFileSync(path.join(dir, 'config.json'), JSON.stringify({ turn: { enabled: false }, telemetry: { enabled: false }, meet: { port: meetPort, announcedIp: '127.0.0.1', ...meet } }));
   const proc = spawn(process.execPath, [path.join(__dirname, '../index.js')], { env: { ...process.env, SUPERDESK_DATA_DIR: dir, SUPERDESK_PORT: String(port) }, stdio: ['ignore', 'pipe', 'pipe'] });
   let out = '';
   await new Promise((resolve, reject) => {
