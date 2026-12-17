@@ -338,19 +338,24 @@ html.extend #bar, html.extend #bar-handle { display: none !important; }
 
 /* 屏幕标签页：标题栏左边，像 Chrome 的标签页——标签贴着标题栏底边，选中的那页和底下的横线连成一片（底角有向外的弧），
    没选中的是淡底色的一页页，悬停时亮一点；标题是屏幕名称 + 分辨率，虚拟屏的标签有 ×，末尾的圆形 ＋ 新建虚拟屏 */
-.bar #r-scr { position: relative; display: flex; align-items: center; align-self: stretch; flex: 0 1 auto; min-width: 0; }
+.bar #r-scr { position: relative; display: flex; align-items: flex-end; align-self: stretch; flex: 0 1 auto; min-width: 0; }
 :root { --tab: #2e3542; }
-#r-tabs { display: flex; align-items: center; align-self: stretch; min-width: 0; padding: 0 4px; }
+html:not(.mobile) .bar:has(#r-tabs:not([hidden])) { border-bottom: 2px solid var(--tab); }
+#r-tabs { display: flex; align-items: flex-end; align-self: stretch; min-width: 0; margin-bottom: -2px; padding: 0 8px; }
 #r-tabs[hidden] { display: none; }
+/* Chrome 风格页签：页签本体贴底（高 33px，距顶 5px），通过 padding-bottom: 5px 让页签内文字相对整个 38px 顶栏垂直居中（中线 19px） */
 #r-tabs button {
-  position: relative; display: flex; align-items: center; gap: 6px; flex: 0 1 auto; min-width: 64px; max-width: 240px;
-  height: 28px; padding: 0 10px; margin: 0; border: 0; border-radius: 7px; background: transparent;
+  position: relative; box-sizing: border-box; display: flex; align-items: center; gap: 6px; flex: 0 1 auto; min-width: 64px; max-width: 240px;
+  height: 33px; padding: 0 12px 5px; margin: 0; border: 0; border-radius: 9px 9px 0 0; background: transparent;
   color: var(--muted); font-size: 12.5px; line-height: 1; cursor: pointer; transition: background-color .12s, color .12s;
 }
 #r-tabs button:not(.add):not(.on) { background: rgba(255,255,255,.045); }
-#r-tabs button:not(.add) + button:not(.add) { margin-left: 4px; }
+#r-tabs button:not(.add) + button:not(.add) { margin-left: 3px; }
 #r-tabs button:not(.on):not(.add):hover { background: rgba(255,255,255,.09); color: var(--text); }
 #r-tabs button.on { z-index: 1; background: var(--tab); color: #fff; box-shadow: inset 0 1px 0 rgba(255,255,255,.08); }
+#r-tabs button.on::before, #r-tabs button.on::after { content: ''; position: absolute; bottom: 0; width: 9px; height: 9px; pointer-events: none; }
+#r-tabs button.on::before { left: -9px; background: radial-gradient(circle at 0 0, transparent 8.5px, var(--tab) 9px); }
+#r-tabs button.on::after { right: -9px; background: radial-gradient(circle at 100% 0, transparent 8.5px, var(--tab) 9px); }
 #r-tabs .in { display: flex; align-items: center; gap: 7px; min-width: 0; overflow: hidden; }
 #r-tabs .ic { flex: none; width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; opacity: .8; }
 #r-tabs button.on .ic { color: #e8c98e; opacity: 1; }
