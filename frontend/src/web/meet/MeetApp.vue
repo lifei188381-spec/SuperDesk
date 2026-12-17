@@ -1745,7 +1745,7 @@ onBeforeUnmount(() => {
 .x.pri:disabled{opacity:.4}
 
 .top{display:flex;align-items:center;gap:10px;height:48px;padding:0 12px 0 16px;flex:none;border-bottom:1px solid rgba(255,255,255,.04)}
-.mac .top{padding-left:84px}
+.mac .top{height:36px;padding-left:78px}
 .t-l{flex:1;min-width:0;display:flex;align-items:center;gap:10px}
 .t-r{display:flex;align-items:center;gap:8px}
 .ttl{font-size:14.5px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
