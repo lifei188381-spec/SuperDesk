@@ -1359,6 +1359,80 @@ pub fn state() -> Value {
     v
 }
 
+#[derive(Default)]
+struct ActiveMeshNets {
+    virt: Option<Net>,
+    routed: Vec<Net>,
+}
+
+static ACTIVE_NETS: std::sync::OnceLock<std::sync::RwLock<ActiveMeshNets>> = std::sync::OnceLock::new();
+
+fn active_nets_lock() -> &'static std::sync::RwLock<ActiveMeshNets> {
+    ACTIVE_NETS.get_or_init(|| std::sync::RwLock::new(ActiveMeshNets::default()))
+}
+
+fn parse_cidr_simple(s: &str) -> Option<Net> {
+    let (a, b) = s.trim().split_once('/')?;
+    let ip: Ipv4Addr = a.parse().ok()?;
+    let bits: u8 = b.parse().ok()?;
+    if bits == 0 || bits > 32 {
+        return None;
+    }
+    Some(Net::of(ip, bits))
+}
+
+fn extract_active_nets(v: &Value) -> ActiveMeshNets {
+    if v["on"] != true || v["stale"] == true {
+        return ActiveMeshNets::default();
+    }
+    let virt = v["ip"]
+        .as_str()
+        .and_then(|s| s.parse::<Ipv4Addr>().ok())
+        .zip(v["bits"].as_u64().filter(|&b| (1..=32).contains(&b)).map(|b| b as u8))
+        .map(|(ip, bits)| Net::of(ip, bits));
+    let mut routed = Vec::new();
+    if let Some(m) = virt {
+        routed.push(m);
+    }
+    if let Some(arr) = v["routes"].as_array() {
+        for r in arr {
+            if r["state"].as_str() == Some("on") {
+                if let Some(n) = r["net"].as_str().and_then(parse_cidr_simple) {
+                    if !routed.contains(&n) {
+                        routed.push(n);
+                    }
+                }
+            }
+        }
+    }
+    ActiveMeshNets { virt, routed }
+}
+
+fn update_active_nets(v: &Value) {
+    let parsed = extract_active_nets(v);
+    if let Ok(mut g) = active_nets_lock().write() {
+        *g = parsed;
+    }
+}
+
+/// 本机当前正经由组网虚拟网卡路由出去的网段（组网虚拟网段 + 已生效的远端路由）。
+/// 用于远控控制端过滤对端候选，避免 WebRTC 套娃走组网虚拟网卡（不会包含本机真实物理局域网）。
+pub fn active_cidrs() -> Vec<String> {
+    extract_active_nets(&state()).routed.into_iter().map(|n| n.to_string()).collect()
+}
+
+/// 该 IP 是否属于本机当前已启用的组网虚拟网卡网段（如 10.126.0.0/16）。
+/// 用于过滤本端上报的虚拟网卡 host 候选，绝不涉及物理局域网。
+pub fn is_mesh_virtual_ip(ip: Ipv4Addr) -> bool {
+    active_nets_lock().read().ok().and_then(|g| g.virt).is_some_and(|n| n.contains(ip))
+}
+
+/// 该 IP 是否落在当前本机经由组网虚拟网卡路由出去的网段内（虚拟网段 + 已接管的远端路由）。
+/// 用于过滤对端发来的非中继候选，防止远控 / 隧道套娃走组网。
+pub fn is_mesh_routed_ip(ip: Ipv4Addr) -> bool {
+    active_nets_lock().read().ok().is_some_and(|g| g.routed.iter().any(|n| n.contains(ip)))
+}
+
 /// 本机已经能到的网段：各网卡（本程序的虚拟网卡除外）所在的网段，加上系统路由表里的路由（含 VPN 的策略路由表）
 fn local_nets() -> Vec<Net> {
     // macOS 的网卡名是系统分配的（utunN）
@@ -1438,6 +1512,7 @@ fn real_env(cfg: &crate::config::Config) -> Env {
             Ok(())
         }),
         publish: Box::new(|v| {
+            update_active_nets(v);
             let _ = std::fs::write(state_path(), v.to_string());
         }),
     }
@@ -1737,5 +1812,33 @@ mod tests {
         assert!(sb["routes"][1]["why"].as_str().unwrap().contains("没有签名声明"), "{sb}");
         assert_eq!(a.state.lock().unwrap()["subnets"], json!(["192.168.77.0/24"]));
         assert_eq!(a.state.lock().unwrap()["fwd"], "kernel");
+    }
+
+    #[test]
+    fn active_nets_only_includes_virtual_and_on_routes() {
+        let off = extract_active_nets(&json!({ "on": false, "ip": "10.126.0.2", "bits": 16, "routes": [{ "net": "192.168.0.0/24", "state": "on" }] }));
+        assert!(off.virt.is_none() && off.routed.is_empty());
+
+        let stale = extract_active_nets(&json!({ "on": true, "stale": true, "ip": "10.126.0.2", "bits": 16 }));
+        assert!(stale.virt.is_none() && stale.routed.is_empty());
+
+        let active = extract_active_nets(&json!({
+            "on": true,
+            "ip": "10.126.0.2",
+            "bits": 16,
+            "routes": [
+                { "net": "192.168.0.0/24", "state": "on" },
+                { "net": "192.168.3.0/24", "state": "conflict" },
+                { "net": "192.168.9.0/24", "state": "available" },
+                { "net": "192.168.10.0/24", "state": "standby" }
+            ]
+        }));
+        assert_eq!(active.virt, Some(Net::of(Ipv4Addr::new(10, 126, 0, 0), 16)));
+        assert!(active.routed.iter().any(|n| n.contains(Ipv4Addr::new(10, 126, 5, 6))));
+        assert!(active.routed.iter().any(|n| n.contains(Ipv4Addr::new(192, 168, 0, 125))));
+        // 本机真实局域网（conflict）、未启用（available/standby）绝不进入过滤名单
+        assert!(!active.routed.iter().any(|n| n.contains(Ipv4Addr::new(192, 168, 3, 105))));
+        assert!(!active.routed.iter().any(|n| n.contains(Ipv4Addr::new(192, 168, 9, 1))));
+        assert!(!active.routed.iter().any(|n| n.contains(Ipv4Addr::new(192, 168, 10, 1))));
     }
 }

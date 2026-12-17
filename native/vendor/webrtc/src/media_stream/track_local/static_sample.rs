@@ -86,7 +86,9 @@ use rtc::{rtcp, rtp};
 use std::collections::HashMap;
 use std::time::Instant;
 
-const RTP_OUTBOUND_MTU: usize = 1200;
+// SuperDesk 本地补丁：从 1200 下调到 1120，留出 RTP 扩展、SRTP、IP/UDP 头后整包 ≤ 1178 字节，
+// 兼容 MTU 1200 的 VPN / 隧道链路，避免 Windows 下触发 WSAEMSGSIZE (10040) 导致关键帧发不出去黑屏
+const RTP_OUTBOUND_MTU: usize = 1120;
 
 /// TrackLocalStaticRTP  is a TrackLocal that has a pre-set codec and accepts RTP Packets.
 /// If you wish to send a media.Sample use TrackLocalStaticSample

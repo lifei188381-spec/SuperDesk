@@ -27,6 +27,9 @@ pub struct Handler {
 impl PeerConnectionEventHandler for Handler {
     async fn on_ice_candidate(&self, event: RTCPeerConnectionIceEvent) {
         if let Ok(init) = event.candidate.to_json() {
+            if is_local_mesh_candidate(&init.candidate) {
+                return;
+            }
             let _ = self.out.send(json!({ "type": "signal", "sid": self.sid, "data": { "candidate": init } }).to_string());
         }
     }
@@ -144,10 +147,28 @@ async fn build_pc(ice: Vec<RTCIceServer>, handler: Handler, relay_only: bool) ->
     }
 }
 
-/// 对端报来的候选地址是不是代理软件虚拟网卡上的假地址（198.18.0.0/15）。
-/// 这种地址只在对方本机有意义，往它发包会发到公网上去，白白引来错误回报，直接忽略
+/// 解析 ICE 候选里的 IPv4 地址，以及是否为 relay 候选
+fn candidate_ipv4(cand: &str) -> Option<(std::net::Ipv4Addr, bool)> {
+    let ip: std::net::Ipv4Addr = cand.split_whitespace().nth(4)?.parse().ok()?;
+    let is_relay = cand.contains(" typ relay");
+    Some((ip, is_relay))
+}
+
+/// 本端收集到的候选是不是组网虚拟网卡地址（如 10.126.x.x）：
+/// 不上报给对端，避免两边都开组网时 WebRTC 套娃走组网虚拟网卡；物理局域网地址不受影响
+pub fn is_local_mesh_candidate(cand: &str) -> bool {
+    candidate_ipv4(cand).is_some_and(|(ip, is_relay)| !is_relay && crate::mesh::is_mesh_virtual_ip(ip))
+}
+
+/// 对端报来的候选地址是不是代理软件虚拟网卡上的假地址（198.18.0.0/15），
+/// 或者落在当前本机经由组网虚拟网卡转发出去的网段内（防止 WebRTC 套娃走组网隧道触发小 MTU 黑屏）
 pub fn is_fake_candidate(c: &Value) -> bool {
-    c["candidate"].as_str().is_some_and(|s| s.split_whitespace().nth(4).is_some_and(|ip| ip.starts_with("198.18.") || ip.starts_with("198.19.")))
+    c["candidate"].as_str().is_some_and(|s| {
+        if s.split_whitespace().nth(4).is_some_and(|ip| ip.starts_with("198.18.") || ip.starts_with("198.19.")) {
+            return true;
+        }
+        candidate_ipv4(s).is_some_and(|(ip, is_relay)| !is_relay && crate::mesh::is_mesh_routed_ip(ip))
+    })
 }
 
 /// 对端的候选地址先攒着，等本端打洞真正开始（连接状态变成 Connecting）再交给底层。

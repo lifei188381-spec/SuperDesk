@@ -242,6 +242,10 @@ struct Handler {
 impl PeerConnectionEventHandler for Handler {
     async fn on_ice_candidate(&self, event: RTCPeerConnectionIceEvent) {
         if let Ok(init) = event.candidate.to_json() {
+            if crate::tunnel::is_local_mesh_candidate(&init.candidate) {
+                self.diag.say("lcand-skip", json!(init.candidate));
+                return;
+            }
             self.diag.say("lcand", json!(init.candidate));
             let _ = self.out.send(json!({ "type": "signal", "sid": self.sid, "data": { "candidate": init } }).to_string());
         }

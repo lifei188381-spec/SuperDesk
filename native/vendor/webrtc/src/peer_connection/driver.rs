@@ -2098,6 +2098,18 @@ where
                         tp.local_addr,
                         err
                     );
+                    // SuperDesk 本地补丁：部分虚拟网卡或 VPN 隧道不支持 UDP GSO（直接返回 WSAEMSGSIZE 10040），
+                    // 失败时退回逐包发送，避免一整批视频分片全部丢弃
+                    for w in &writes[i..end] {
+                        if let Err(err) =
+                            send_datagrams(&*socket, &w.message, 0, tp.peer_addr, None).await
+                        {
+                            error!(
+                                "Failed to write packet to {:?} from {:?}: {}",
+                                tp.peer_addr, tp.local_addr, err
+                            );
+                        }
+                    }
                 }
             } else {
                 // Small run (or singleton): individual send_to is cheaper than the GSO

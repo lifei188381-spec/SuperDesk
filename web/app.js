@@ -671,23 +671,34 @@ askPass.css = () => {
     const css = document.createElement('style');
     css.id = 'pass-ask-css';
     css.textContent = `
-#pass-ask { position: fixed; inset: 0; z-index: 9000; display: flex; align-items: center; justify-content: center; background: rgba(0,0,0,.55); padding: 16px; }
-#pass-ask form { width: min(400px, 100%); background: #1b2028; color: #e6e9ee; border: 1px solid #2a313b; border-radius: 12px; padding: 18px 18px 14px; box-shadow: 0 12px 40px rgba(0,0,0,.5); font-size: 13.5px; }
-#pass-ask h3 { margin: 0 0 8px; font-size: 16px; }
-#pass-ask .why { margin: 0 0 10px; color: #ff8a8a; line-height: 1.5; }
+#pass-ask { position: fixed; inset: 0; z-index: 9000; display: flex; align-items: center; justify-content: center; background: rgba(0,0,0,.5); padding: 16px; }
+#pass-ask form { width: min(380px, 100%); background: var(--panel, #171b22); color: var(--text, #e6e9ee); border: 1px solid var(--line, #262c36); border-radius: 12px; padding: 20px 20px 16px; box-shadow: 0 12px 40px rgba(0,0,0,.45); font-size: 13.5px; }
+#pass-ask h3 { margin: 0 0 10px; font-size: 16px; color: var(--text, #e6e9ee); }
+#pass-ask .why { margin: 0 0 10px; color: var(--danger, #e5484d); font-size: 13px; line-height: 1.5; }
 #pass-ask .why:empty { display: none; }
-#pass-ask input[type=password] { width: 100%; box-sizing: border-box; height: 40px; font-size: 16px; padding: 0 12px; background: #0f1318; color: #fff; border: 1px solid #39414d; border-radius: 8px; }
-#pass-ask label { display: flex; align-items: center; gap: 6px; margin-top: 10px; color: #c9cfd6; font-size: 13px; cursor: pointer; }
-#pass-ask .hint { margin: 10px 0 14px; color: #8b929c; font-size: 12px; line-height: 1.5; }
-#pass-ask .row { display: flex; gap: 8px; justify-content: flex-end; }
-#pass-ask button { height: 32px; padding: 0 14px; border-radius: 8px; border: 1px solid #39414d; background: transparent; color: #e6e9ee; cursor: pointer; width: auto; margin: 0; }
-#pass-ask button[type=submit] { background: #c8102e; border-color: #c8102e; color: #fff; }
+#pass-ask input[type=password] { width: 100%; box-sizing: border-box; height: 38px; font-size: 15px; padding: 0 12px; background: #0f1319; color: var(--text, #e6e9ee); border: 1px solid var(--line, #262c36); border-radius: 8px; outline: none; }
+#pass-ask input[type=password]:focus { border-color: var(--accent, #A32931); }
+#pass-ask label { display: inline-flex; flex-direction: row; align-items: center; gap: 7px; margin: 12px 0 0; color: var(--muted, #8b94a3); font-size: 13px; cursor: pointer; user-select: none; }
+#pass-ask input[type=checkbox] { width: 15px; height: 15px; margin: 0; padding: 0; flex: 0 0 auto; accent-color: var(--accent, #A32931); cursor: pointer; }
+#pass-ask .hint { margin: 10px 0 0; color: var(--muted, #8b94a3); font-size: 12px; line-height: 1.5; }
+#pass-ask .hint:empty { display: none; }
+#pass-ask .row { display: flex; align-items: center; gap: 8px; justify-content: flex-end; margin-top: 16px; }
+#pass-ask button { height: 32px; padding: 0 14px; border-radius: 8px; border: 1px solid var(--line, #262c36); background: transparent; color: var(--text, #e6e9ee); cursor: pointer; width: auto; margin: 0; font-size: 13px; }
+#pass-ask button:hover { background: rgba(255,255,255,.06); }
+#pass-ask button[type=submit] { background: var(--accent, #A32931); border-color: var(--accent, #A32931); color: #fff; font-weight: 500; }
+#pass-ask button[type=submit]:hover { background: var(--accent-2, #8A2229); border-color: var(--accent-2, #8A2229); }
 #pass-ask .row .grow { flex: 1; }
 #pass-ask button.link { border: 0; padding: 0; height: auto; color: #7cb8ff; background: none; font-size: 13px; text-align: left; }
-#pass-ask button.link:hover { text-decoration: underline; }
-#pass-ask .code { margin: 14px 0 6px; font-size: 34px; letter-spacing: 10px; font-weight: 700; text-align: center; font-variant-numeric: tabular-nums; color: #fff; }
+#pass-ask button.link:hover { background: none; text-decoration: underline; }
+#pass-ask .code { margin: 14px 0 6px; font-size: 34px; letter-spacing: 10px; font-weight: 700; text-align: center; font-variant-numeric: tabular-nums; color: var(--text, #e6e9ee); }
 #pass-ask .code:empty { display: none; }
-#pass-ask .wait { margin: 0 0 6px; color: #c9cfd6; line-height: 1.6; }`;
+#pass-ask .wait { margin: 0 0 6px; color: var(--muted, #8b94a3); line-height: 1.6; }
+:root[data-theme="light"] #pass-ask { background: rgba(15, 23, 42, .35); }
+:root[data-theme="light"] #pass-ask form { box-shadow: 0 12px 32px rgba(15, 23, 42, .16); }
+:root[data-theme="light"] #pass-ask input[type=password] { background: #ffffff; }
+:root[data-theme="light"] #pass-ask button:hover { background: rgba(15, 23, 42, .05); }
+:root[data-theme="light"] #pass-ask button.link { color: #1d4ed8; }
+:root[data-theme="light"] #pass-ask button.link:hover { background: none; }`;
     document.head.append(css);
   }
 };
@@ -696,9 +707,7 @@ askPass.open = (name, why, noAsk) => {
     const box = document.createElement('div');
     box.id = 'pass-ask';
     box.innerHTML = '<form><h3></h3><p class="why"></p><input type="password" autocomplete="off" placeholder="验证码或固定密码" aria-label="验证码或固定密码">'
-      + (canKeep() ? '<label><input type="checkbox"> 记住密码</label>' : '')
-      + '<p class="hint">验证码在那台设备的 SuperDesk 首页上；人不在跟前时用它的固定密码。同账号的设备也要输。密码只在这里和那台设备之间核对，不经过服务器'
-      + (canKeep() ? '' : '，网页端也不记') + '。</p>'
+      + (canKeep() ? '<label><input type="checkbox"><span>记住密码</span></label>' : '')
       + '<div class="row">' + (canAskPeer() && !noAsk ? '<button type="button" class="link" id="pass-ask-peer">不知道密码？请对方同意</button>' : '') + '<span class="grow"></span><button type="button" id="pass-ask-cancel">取消</button><button type="submit">连接</button></div></form>';
     box.querySelector('h3').textContent = '连接“' + (name || '这台设备') + '”';
     box.querySelector('.why').textContent = why || '';
@@ -959,7 +968,26 @@ const remote = (() => {
   let hostInfo = null;
   // 通路选择：点对点直连丢包严重时，改成只走服务器中继（那条路往往是好的）。按设备记住，下次直接走中继
   let lastDecoded = null, statTick = 0, hudNote = '', lastExit = '', lastRemote = '', decSeen = '';
-  let lastDev = null, forceRelay = false, curRelay = false, lossStreak = 0, lossSum = 0, pendingReconnect = null;
+  let lastDev = null, forceRelay = false, curRelay = false, lossStreak = 0, lossSum = 0, noFrameStreak = 0, pendingReconnect = null;
+  // 本机当前经由组网虚拟网卡路由出去的网段（虚拟网段 + 已生效的远端路由，不含真实物理局域网）：
+  // 跳过落在这些网段里的非中继 ICE 候选，避免远控 WebRTC 套娃走组网隧道（MTU 1200 会触发 WSAEMSGSIZE 黑屏）
+  const MESH_NETS = ((EMBED && Array.isArray(EMBED.meshNets)) ? EMBED.meshNets : []).map((s) => {
+    const m = /^(\d+)\.(\d+)\.(\d+)\.(\d+)\/(\d+)$/.exec(String(s).trim());
+    if (!m) return null;
+    const bits = Number(m[5]);
+    if (bits < 1 || bits > 32) return null;
+    const ip = (((+m[1] << 24) | (+m[2] << 16) | (+m[3] << 8) | +m[4]) >>> 0);
+    const mask = bits === 32 ? 0xffffffff : ((0xffffffff << (32 - bits)) >>> 0);
+    return { net: (ip & mask) >>> 0, mask };
+  }).filter(Boolean);
+  const inMeshNet = (cand) => {
+    if (!MESH_NETS.length || !cand || / typ relay/.test(cand)) return false;
+    const ipStr = String(cand).split(/\s+/)[4] || '';
+    const m = /^(\d+)\.(\d+)\.(\d+)\.(\d+)$/.exec(ipStr);
+    if (!m) return false;
+    const ip = (((+m[1] << 24) | (+m[2] << 16) | (+m[3] << 8) | +m[4]) >>> 0);
+    return MESH_NETS.some((n) => ((ip & n.mask) >>> 0) === n.net);
+  };
   // 自动改走中继之后回头比一比：{ n, sum, why }。中继并不比直连好（比如丢包出在对方本地网络，或中继那一段更差），
   // 就改回直连，并在 24 小时内不再自动改走中继——以前切过去就一直走中继，哪怕中继更糟
   let relayEval = null;
@@ -1340,6 +1368,7 @@ const remote = (() => {
     forceRelay = !LAN_ONLY && relayPinned(device.id);
     lossStreak = 0;
     lossSum = 0;
+    noFrameStreak = 0;
     {
       // 只评估自动改走中继、还没评估过的（这条记录只有自动切换会写，手动开关会把它删掉；以前写下的也算）
       let why = null;
@@ -1510,10 +1539,13 @@ const remote = (() => {
         }
       }, 12000);
     }
-    // 代理软件虚拟网卡上的假地址（198.18.x / 198.19.x）不发给对方：它只在本机有意义
+    // 代理软件虚拟网卡上的假地址（198.18.x / 198.19.x）及组网虚拟网卡地址不发给对方
     pc.onicecandidate = (e) => {
-      if (e.candidate) diag('lcand', candBrief(e.candidate) + (/ 198\.1[89]\./.test(e.candidate.candidate) ? '  [代理假地址，不发给对方]' : ''));
-      if (!e.candidate || / 198\.1[89]\./.test(e.candidate.candidate)) return;
+      const candStr = e.candidate ? e.candidate.candidate : '';
+      const isFake = / 198\.1[89]\./.test(candStr);
+      const isMesh = !isFake && inMeshNet(candStr);
+      if (e.candidate) diag('lcand', candBrief(e.candidate) + (isFake ? '  [代理假地址，不发给对方]' : isMesh ? '  [组网网段，防套娃]' : ''));
+      if (!e.candidate || isFake || isMesh) return;
       if (LAN_ONLY && !lanCand(e.candidate.candidate)) return;
       const mine = pc, mySid = sid;
       const go = () => pc === mine && sigSend({ type: 'signal', sid: mySid, data: { candidate: e.candidate } });
@@ -1612,9 +1644,13 @@ const remote = (() => {
     SD.emit('begin', device);
   }
 
-  // 加一个对方的候选。对方的中继地址晚 2 秒再用（理由同本端的中继候选）
+  // 加一个对方的候选。落在组网路由里的非中继候选跳过（防套娃）；对方的中继地址晚 2 秒再用
   function addCand(c) {
     const mine = pc;
+    if (inMeshNet(c.candidate || '')) {
+      diag('rcand-skip', (c.candidate || '') + '  [组网网段，防套娃]');
+      return Promise.resolve();
+    }
     if (!forceRelay && / typ relay/.test(c.candidate || '')) { setTimeout(() => pc === mine && pc.addIceCandidate(c).catch(() => {}), RELAY_DELAY); return Promise.resolve(); }
     return pc.addIceCandidate(c).catch((e) => { diag('rcand-error', String(e)); });
   }
@@ -2086,6 +2122,21 @@ const remote = (() => {
       try { sessionStorage.setItem('sd_noav1_' + lastDev.id, '1'); } catch {}
       diag('av1-fallback', { bytes });
       return reconnect('AV1 画面解不出来，改用其他编码重新连接…', undefined, 'av1');
+    }
+    // 直连已连通但持续收不到任何解码帧（典型原因：经第三方 VPN / 小 MTU 隧道触发大包被丢弃或 WSAEMSGSIZE）：
+    // 避开被控端采集报错与 H.265/AV1 硬解卡死场景，连通后持续 8 秒 0 帧则自动切中继重试
+    const codecDecodeStuck = (extra.codec === 'H265' || extra.codec === 'AV1') && bytes > 1000000;
+    if (decoded > 0 || curRelay || forceRelay || LAN_ONLY || PREVIEW) {
+      noFrameStreak = 0;
+    } else if (pc.connectionState === 'connected' && connectedAt && Date.now() - connectedAt >= 3000 && !(hstat && hstat.err) && !codecDecodeStuck && lastDev && !relayUseless(lastDev.id)) {
+      if (++noFrameStreak >= 6) {
+        noFrameStreak = 0;
+        localStorage.setItem(relayKey(lastDev.id), String(Date.now()));
+        localStorage.setItem('sd_relaywhy_' + lastDev.id, JSON.stringify({ at: Date.now(), auto: true, avg: 100, loss: 100, rtt: rtt == null ? 0 : Math.round(rtt * 1000), kbps: 0, fps: 0, exit: lastExit, remote: lastRemote }));
+        diag('auto-relay-noframe', { bytes, lost: extra.lost, pli: extra.pli, rtt: rtt == null ? null : Math.round(rtt * 1000), exit: lastExit, remote: lastRemote });
+        toast('直连无法收到画面，已自动改走服务器中继', 5000);
+        return reconnect('直连无法收到画面，正在改走服务器中继…', undefined, 'relay');
+      }
     }
     // 实际解出来的帧率按“解码帧数的增量”算：有的内核不提供现成的每秒帧数
     if (decoded != null) {

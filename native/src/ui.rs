@@ -597,6 +597,15 @@ async fn open_remote(app: tauri::AppHandle, device: String, name: String, mode: 
     // Windows：游戏模式接管系统按键（见 gamekeys.rs），页面看到 gk 才发 keys-*
     #[cfg(windows)]
     init.push_str("window.__SD_EMBED.gk = true;");
+    // 当前本机经由组网虚拟网卡转发出去的网段（虚拟网段 + 已生效的远端路由，不含真实局域网）：
+    // 远控页面跳过落在这些网段里的非中继 ICE 候选，避免 WebRTC 套娃走组网（MTU 1200 触发 WSAEMSGSIZE 黑屏）
+    let mesh_nets = crate::mesh::active_cidrs();
+    if !mesh_nets.is_empty() {
+        init.push_str(&format!(
+            "window.__SD_EMBED.meshNets = {};",
+            serde_json::to_string(&mesh_nets).unwrap_or_else(|_| "[]".into())
+        ));
+    }
     // 自测：页面加载几秒后自己触发一次“读本机剪贴板发给远端”，再把标题栏上的几样状态报回来
     if std::env::var_os("SUPERDESK_TB_TEST").is_some() {
         init.push_str("setTimeout(()=>{location.href='sdapp://clip-get'},5000);setTimeout(()=>{document.title='TBTEST 名字='+document.getElementById('r-name').textContent+' 剪贴板列表条数='+document.querySelectorAll('#r-clip-list .clip-it').length+' 文件按钮可见='+!document.getElementById('r-ft').hidden},7500);");
