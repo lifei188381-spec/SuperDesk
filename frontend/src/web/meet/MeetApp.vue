@@ -15,7 +15,7 @@ import {
   setLayer, delLayer, topLayer, moveLayer, toggleLayerVis, previewOwn,
   showPhoneQr, hidePhoneQr, phoneOff,
   refreshDevices, selectMic, selectCam, selectSpk, selectExtCam, selectExtMic, requestScreenKeyframe,
-  setWbMode, wbAdd, wbUndo, wbClear, wbLaser,
+  setWbMode, wbAdd, wbUndo, wbClear, wbLaser, syncAnnotateBake,
 } from './room';
 import { STICKERS, sticker, EMOJI } from './stickers';
 import qrcode from 'qrcode-generator';
@@ -54,6 +54,7 @@ const IC = {
   unfull: '<path d="M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5"/>',
   panel: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M15 4v16"/>',
   pen: '<path d="M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"/>',
+  board: '<rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20l2-4M16 20l-2-4M7.5 11.5l2.5-2.5 2.5 2 3.5-3.5"/>',
 };
 const isMac = !!(EMB && EMB.tb === 'mac');
 const closeWin = () => { try { window.__TAURI__.window.getCurrentWindow().close(); } catch (e) { window.close(); } };
@@ -62,6 +63,17 @@ const closeWin = () => { try { window.__TAURI__.window.getCurrentWindow().close(
 const roomOfHash = () => (/^#([a-z0-9]{6,20})$/.exec(location.hash) || [])[1] || '';
 const code = ref(''), title = ref(''), newPass = ref('');
 const name = ref(st.name), pass = ref(EMB ? EMB.pass || '' : ''), wantMic = ref(true), wantCam = ref(false);
+const confirmDlg = ref(null); // { title, message, okText, danger, onOk }
+function askConfirm(title, message, onOk, okText = '确定', danger = false) {
+  confirmDlg.value = { title, message, okText, danger, onOk };
+}
+async function runConfirm() {
+  const fn = confirmDlg.value?.onOk;
+  confirmDlg.value = null;
+  if (fn) await fn();
+}
+
+let autoJoinOnce = !!(inClient && EMB && EMB.room);
 async function onHash() {
   const r = roomOfHash();
   if (st.phase === 'room' || st.phase === 'waiting') return;
@@ -69,6 +81,13 @@ async function onHash() {
   await peek(r);
   // 人已经不少了：默认不开麦进去
   wantMic.value = st.count < 6;
+  // 从客户端主窗口直接点“加入/进入”打开的会议：无需额外确认页，直接进会（缺密码时才停在输入页）
+  if (autoJoinOnce) {
+    autoJoinOnce = false;
+    if (st.phase === 'lobby' && (!st.needPass || pass.value)) {
+      doJoin();
+    }
+  }
 }
 function goCode() {
   // 粘贴整条会议链接、带空格的会议号也认
@@ -98,7 +117,7 @@ async function doSched() {
 const roomInviteOpen = ref(false);
 const roomCode = ref('');
 async function doInviteRoom() { if (await inviteRoom(roomCode.value)) { roomInviteOpen.value = false; roomCode.value = ''; } }
-function onDelMeeting(m) { if (confirm(`删除预约的会议“${m.title}”？`)) delMeeting(m.id); }
+function onDelMeeting(m) { askConfirm('删除预约', `删除预约的会议“${m.title}”？`, () => delMeeting(m.id), '删除', true); }
 // 我的录像：只有发起会议的账号看得到；合成好了能播放、生成分享链接、改保留天数、删除
 const REC_STATUS = { recording: '录制中', queued: '排队合成', composing: '合成中', failed: '没成功' };
 const fmtDur = (sec) => { sec = Math.max(0, Math.round(sec || 0)); const h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60), x = sec % 60, p = (n) => String(n).padStart(2, '0'); return h ? `${h}:${p(m)}:${p(x)}` : `${m}:${p(x)}`; };
@@ -114,8 +133,8 @@ async function onShareRec(r) {
   const link = shareLink(x.share.token);
   try { await navigator.clipboard.writeText(link); copiedRec.value = r.id; setTimeout(() => { copiedRec.value = ''; }, 1800); } catch (e) { st.err = '复制不了，分享链接是：' + link; }
 }
-function onUnshare(r) { if (confirm('收回分享链接？已经发出去的链接会打不开。')) shareRecording(r.id, false); }
-function onDelRec(r) { if (confirm(`删除录像“${r.title}”？删了就找不回来了。`)) delRecording(r.id); }
+function onUnshare(r) { askConfirm('收回分享链接', '收回分享链接？已经发出去的链接会打不开。', () => shareRecording(r.id, false), '收回', true); }
+function onDelRec(r) { askConfirm('删除录像', `删除录像“${r.title}”？删了就找不回来了。`, () => delRecording(r.id), '删除', true); }
 // 有在合成的：隔几秒刷新一下进度
 let recPoll = null;
 watch(() => st.phase === 'home' && !!st.recs && st.recs.list.some((r) => r.status !== 'ready' && r.status !== 'failed'), (on) => {
@@ -239,8 +258,16 @@ function doShare() {
 }
 function openWhiteboard() {
   closeMenus();
+  if (st.wb.mode === 'board') {
+    setWbMode('off');
+    return;
+  }
+  if (screenStream.value && !sharingSelf.value && !iAmMod.value) {
+    st.tip = '正在共享屏幕，仅主持人或当前共享者可切换到白板';
+    return;
+  }
   if (st.viaClient) stopShare();
-  setWbMode(st.wb.mode === 'board' ? 'off' : 'board');
+  setWbMode('board');
 }
 function toggleAnnotate() {
   closeMenus();
@@ -248,9 +275,8 @@ function toggleAnnotate() {
 }
 function onMainShareClick() {
   closeMenus();
-  if (st.wb.mode === 'board') { setWbMode('off'); return; }
   if (st.viaClient) { stopShare(); return; }
-  if (canShare) openPicker(); else openWhiteboard();
+  if (canShare) openPicker();
 }
 
 // ---------- 白板与画面批注绘制 ----------
@@ -260,6 +286,8 @@ const wbColor = ref('#f0525a');
 const wbColors = ['#f0525a', '#f5c46a', '#3b82f6', '#35c46a', '#14171c', '#ffffff'];
 const wbCanDraw = computed(() => wbActive.value && (st.wb.allowAll || iAmMod.value || st.wb.by === st.me));
 const wbCanManage = computed(() => iAmMod.value || st.wb.by === st.me);
+const canUseBoard = computed(() => wbBoard.value ? wbCanManage.value : (!screenStream.value || sharingSelf.value || iAmMod.value));
+const canToggleAnnotate = computed(() => (!!screenStream.value || sharingSelf.value) && (sharingSelf.value || iAmMod.value));
 let wbCur = null;
 function wbNorm(e) {
   const el = wbEl.value;
@@ -305,10 +333,13 @@ function redrawWb() {
   if (cv.width !== W || cv.height !== H) { cv.width = W; cv.height = H; }
   const ctx = cv.getContext('2d');
   ctx.clearRect(0, 0, W, H);
-  for (const it of st.wb.items) drawStroke(ctx, W, H, it);
+  // 若共享者已把批注合成进视频流（baked=true），观众端不再重复画已提交的笔迹，避免重影，仅画自己落笔时的实时预览
+  if (!(wbAnnotate.value && st.wb.baked && !sharingSelf.value)) {
+    for (const it of st.wb.items) drawStroke(ctx, W, H, it);
+  }
   if (wbCur) drawStroke(ctx, W, H, wbCur);
 }
-watch(() => [st.wb.mode, st.wb.items.length, box.value.w, box.value.h], () => nextTick(redrawWb));
+watch(() => [st.wb.mode, st.wb.baked, st.wb.items.length, box.value.w, box.value.h], () => nextTick(redrawWb));
 function onWbDown(e) {
   if (!wbCanDraw.value) return;
   const pt = wbNorm(e);
@@ -463,9 +494,21 @@ watch([gallery, strip, mainTile], () => {
   setVisible(m);
 }, { flush: 'post', immediate: true });
 
-// 共享画面手势缩放 / 拖动与手机横屏全屏（支持 Android 原生横屏锁 + iOS 90° 旋转全屏）
+// 共享画面手势缩放 / 拖动与全屏模式（桌面一键全屏 + Esc 退出 + 工具条自动隐藏；手机支持横屏全屏）
 const scrScale = ref(1), scrX = ref(0), scrY = ref(0);
-const scrFull = ref(false), scrRot = ref(false);
+const scrFull = ref(false), scrRot = ref(false), scrIdle = ref(false);
+let scrIdleTimer = 0;
+function bumpScrUi() {
+  scrIdle.value = false;
+  clearTimeout(scrIdleTimer);
+  if (scrFull.value) scrIdleTimer = setTimeout(() => { scrIdle.value = true; }, 2600);
+}
+function onScrKey(e) {
+  if (e.key === 'Escape' && scrFull.value) {
+    e.preventDefault();
+    exitScreenFull();
+  }
+}
 const scrStyle = computed(() => (scrScale.value > 1 || scrX.value || scrY.value ? { transform: `translate3d(${scrX.value}px, ${scrY.value}px, 0) scale(${scrScale.value})` } : {}));
 function clampPan(s, x, y) {
   const el = mainEl.value;
@@ -534,10 +577,12 @@ async function toggleScreenFull() {
   }
   // 竖屏且无法调用系统横屏锁（例如 iOS Safari）：启用 90° CSS 旋转全屏
   scrRot.value = !locked && window.innerWidth < window.innerHeight;
+  bumpScrUi();
   nextTick(fitBox);
 }
 function exitScreenFull() {
-  scrFull.value = false; scrRot.value = false;
+  scrFull.value = false; scrRot.value = false; scrIdle.value = false;
+  clearTimeout(scrIdleTimer);
   try { if (document.fullscreenElement) document.exitFullscreen().catch(() => {}); } catch (e) {}
   try { if (screen.orientation && screen.orientation.unlock) screen.orientation.unlock(); } catch (e) {}
   nextTick(fitBox);
@@ -633,19 +678,34 @@ const phoneLine = computed(() => {
 });
 // 录制：只有主持人能开停；开之前说清楚录什么、谁能看
 function onRecord() {
-  if (st.rec.on) { if (confirm('停止录制？会后会合成一个视频，只有发起会议的账号能在“我的录像”里看。')) toggleRecord(); return; }
-  if (confirm('开始录制？\n\n会录下屏幕共享和所有人的声音（不录摄像头），所有人都会看到“录制中”。\n会后合成一个视频，只有发起会议的账号能在“我的录像”里看，默认保留 30 天。')) toggleRecord();
+  if (st.rec.on) {
+    askConfirm('停止录制', '停止录制？会后会合成一个视频，只有发起会议的账号能在“我的录像”里看。', () => toggleRecord(), '停止录制', true);
+    return;
+  }
+  askConfirm('开始录制', '会录下屏幕共享和所有人的声音（不录摄像头），所有人都会看到“录制中”。会后合成一个视频，只有发起会议的账号能在“我的录像”里看，默认保留 30 天。', () => toggleRecord(), '开始录制');
 }
 const recNow = ref(Date.now());
 let recTick = null;
 watch(() => st.rec.on, (on) => { clearInterval(recTick); recTick = on ? setInterval(() => { recNow.value = Date.now(); }, 1000) : null; recNow.value = Date.now(); }, { immediate: true });
 const recFor = computed(() => (st.rec.on && st.rec.since ? fmtDur((recNow.value - st.rec.since) / 1000) : ''));
 function onLeave() { if (iAmHost.value) { toggleMenu('leave'); return; } doLeave(); }
-function doLeave() { closeMenus(); leave(); if (inClient) closeWin(); }
-function onEnd() { closeMenus(); if (confirm('结束会议？所有人都会被请出去。')) { endAll(); if (inClient) closeWin(); } }
-function onGive(t) { if (confirm(`把主持人转让给 ${t.name}？你会变回普通成员。`)) { giveHost(t.id); openRow.value = ''; } }
-function onKick(t) { if (confirm(`请 ${t.name} 离开会议？`)) kick(t.id); }
-function onMuteAll() { if (confirm('把所有人静音？')) muteAll(); }
+async function doLeave() {
+  closeMenus();
+  try { if (st.viaClient) await stopShare(); } catch {}
+  leave();
+  if (inClient) setTimeout(() => tauriInvoke('meet_force_close'), 120);
+}
+function onEnd() {
+  closeMenus();
+  askConfirm('结束会议', '结束会议？所有人都会被请出去。', async () => {
+    try { if (st.viaClient) await stopShare(); } catch {}
+    endAll();
+    if (inClient) setTimeout(() => tauriInvoke('meet_force_close'), 160);
+  }, '结束会议', true);
+}
+function onGive(t) { askConfirm('转让主持人', `把主持人转让给 ${t.name}？你会变回普通成员。`, () => { giveHost(t.id); openRow.value = ''; }, '确认转让'); }
+function onKick(t) { askConfirm('请出会议', `请 ${t.name} 离开会议？`, () => kick(t.id), '请出', true); }
+function onMuteAll() { askConfirm('全员静音', '把所有人静音？', () => muteAll(), '全员静音'); }
 // 网页：关标签页前问一下；客户端的窗口由客户端处理（关窗口就离开、停止共享）
 const warnLeave = (e) => { if (!inClient && st.phase === 'room') { e.preventDefault(); e.returnValue = ''; } };
 
@@ -663,11 +723,203 @@ function sendStk(id) { emo.value = false; closeMenus(); sendSticker(id); }
 const hhmm = (t) => { const d = new Date(t); return String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0'); };
 watch(() => [st.chat.length, panel.value], () => { if (panel.value === 'chat') nextTick(() => { const b = chatBox.value; if (b) b.scrollTop = b.scrollHeight; }); });
 
-onMounted(() => {
+// ---------- 会议悬浮窗（方案 A：独立小窗）与关闭确认 ----------
+const tauriInvoke = (cmd, args) => window.__TAURI__?.core?.invoke(cmd, args);
+const tauriListen = (ev, fn) => window.__TAURI__?.event?.listen(ev, fn);
+const roomStartAt = ref(0);
+const elapsedSec = ref(0);
+const chatFloatVisible = ref(true);
+const annotateDraw = ref(false);
+const closeAskOpen = ref(false);
+let elapsedTimer = 0;
+let unFloatAct = null;
+let unCloseAsk = null;
+
+const elapsedStr = computed(() => {
+  const s = elapsedSec.value;
+  const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), sec = s % 60;
+  const p = (n) => String(n).padStart(2, '0');
+  return h > 0 ? `${p(h)}:${p(m)}:${p(sec)}` : `${p(m)}:${p(sec)}`;
+});
+
+const currentSpeakerName = computed(() => {
+  const id = st.speaker || st.lastSpeaker;
+  if (!id) return '';
+  if (id === st.me) return st.name || '我';
+  const peer = st.peers.find((x) => x.id === id);
+  return peer ? peer.name : '';
+});
+
+function enterFloatMode() {
+  if (!inClient) return;
+  closeAskOpen.value = false;
+  syncFloatState();
+  tauriInvoke('meet_float_enter');
+}
+
+async function forceCloseMeeting() {
+  closeAskOpen.value = false;
+  try { if (st.viaClient) await stopShare(); } catch {}
+  try { await leave(); } catch {}
+  tauriInvoke('meet_force_close');
+}
+
+function syncFloatState() {
+  if (!inClient || !sharingSelf.value) return;
+  const hands = st.peers.filter((p) => p.hand).map((p) => ({ id: p.id, name: p.name }));
+  const waiting = (st.waiting || []).map((w) => ({ id: w.id, name: w.name }));
+  const chat = (st.chat || []).slice(-24).map((m, idx) => ({
+    id: m.id || `${m.t || 0}-${idx}`,
+    name: m.name || '',
+    text: m.text || '',
+    sticker: !!m.sticker,
+    me: !!m.me,
+    t: m.t || 0,
+  }));
+  tauriInvoke('meet_float_sync', {
+    state: {
+      elapsed: elapsedStr.value,
+      speaker: currentSpeakerName.value,
+      mic: !!st.mic,
+      cam: !!st.cam,
+      unread: st.unread || 0,
+      chatVisible: chatFloatVisible.value,
+      isMod: !!iAmMod.value,
+      wbMode: st.wb.mode || 'off',
+      wbAllowAll: !!st.wb.allowAll,
+      wbBaked: !!st.wb.baked,
+      wbItems: st.wb.items || [],
+      lasers: st.lasers || [],
+      annotateDraw: annotateDraw.value,
+      shareCtl: !!st.shareCtl,
+      allowUnmute: !!st.settings.allowUnmute,
+      locked: !!st.settings.lock,
+      waiting,
+      hands,
+      chat,
+      theme: localStorage.getItem('sd_theme') || 'auto',
+    },
+  });
+}
+
+watch(() => st.phase, (ph) => {
+  clearInterval(elapsedTimer);
+  if (ph === 'room') {
+    roomStartAt.value = Date.now();
+    elapsedSec.value = 0;
+    elapsedTimer = setInterval(() => {
+      elapsedSec.value = Math.max(0, Math.floor((Date.now() - roomStartAt.value) / 1000));
+    }, 1000);
+  } else {
+    roomStartAt.value = 0;
+    elapsedSec.value = 0;
+    closeAskOpen.value = false;
+  }
+}, { immediate: true });
+
+// 开始桌面共享自动进入右上角悬浮气泡；停止共享自动恢复完整会议窗口
+watch(sharingSelf, (on, prev) => {
+  if (!inClient) return;
+  if (on && !prev) {
+    syncFloatState();
+    tauriInvoke('meet_float_enter');
+  } else if (!on && prev) {
+    annotateDraw.value = false;
+    closeAskOpen.value = false;
+    tauriInvoke('meet_float_exit', { showMeet: true });
+    tauriInvoke('meet_annotate_mode', { visible: false, draw: false })?.catch?.(() => {});
+  }
+});
+
+watch(
+  () => [
+    elapsedSec.value, currentSpeakerName.value, st.mic, !!st.cam, st.unread, chatFloatVisible.value,
+    iAmMod.value, st.wb.mode, st.wb.allowAll, st.wb.baked, st.wb.items.length, st.lasers.length,
+    annotateDraw.value, st.shareCtl, st.settings.allowUnmute, st.settings.lock,
+    st.waiting.length, st.peers.filter((p) => p.hand).length, st.chat.length,
+  ],
+  () => { syncFloatState(); },
+);
+
+async function handleFloatAction(a) {
+  if (!a || !a.type) return;
+  switch (a.type) {
+    case 'toggleMic': toggleMic(); break;
+    case 'toggleCam': toggleCam(); break;
+    case 'stopShare': stopShare(); break;
+    case 'expandAll': tauriInvoke('meet_float_exit', { showMeet: true }); break;
+    case 'toggleChatFloat':
+      chatFloatVisible.value = !chatFloatVisible.value;
+      tauriInvoke('meet_chat_mode', { visible: chatFloatVisible.value, interactive: false });
+      break;
+    case 'replyChat':
+      chatFloatVisible.value = true;
+      tauriInvoke('meet_chat_mode', { visible: true, interactive: true });
+      break;
+    case 'sendChat':
+      if (a.text) sendChat(a.text);
+      break;
+    case 'toggleAnnotate':
+      if (st.wb.mode === 'annotate') {
+        annotateDraw.value = false;
+        setWbMode('off');
+      } else {
+        setWbMode('annotate', undefined, true);
+      }
+      break;
+    case 'toggleAnnotateDraw':
+      annotateDraw.value = !annotateDraw.value;
+      tauriInvoke('meet_annotate_mode', { visible: st.wb.mode === 'annotate', draw: annotateDraw.value })?.catch?.(() => {});
+      break;
+    case 'setWbBaked':
+      setWbMode(undefined, undefined, !!a.baked);
+      break;
+    case 'setWbAllowAll':
+      setWbMode(undefined, !!a.allowAll);
+      break;
+    case 'wbAdd':
+      if (a.stroke) wbAdd(a.stroke);
+      break;
+    case 'wbLaser':
+      wbLaser(a.x, a.y);
+      break;
+    case 'wbUndo': wbUndo(); break;
+    case 'wbClear': wbClear(); break;
+    case 'muteAll': muteAll(); break;
+    case 'setSetting':
+      if (a.key === 'locked') setSetting('lock', !!a.val);
+      else setSetting(a.key, a.val);
+      break;
+    case 'setShareControl': setShareControl(!!a.on); break;
+    case 'admit': admit(a.id); break;
+    case 'deny': deny(a.id); break;
+    case 'lowerHand': lowerHand(a.id); break;
+  }
+}
+
+// 批注同步到客户端合成器（录制包含批注）与本机透明批注覆盖层
+watch(
+  () => [sharingSelf.value, st.wb.mode, st.wb.baked, st.wb.items.length],
+  () => {
+    const annOn = sharingSelf.value && st.wb.mode === 'annotate';
+    syncAnnotateBake(st.wb.items, annOn && !!st.wb.baked);
+    if (inClient) {
+      if (!annOn) annotateDraw.value = false;
+      tauriInvoke('meet_annotate_mode', { visible: annOn, draw: annOn && annotateDraw.value })?.catch?.(() => {});
+    }
+  },
+);
+
+onMounted(async () => {
   window.addEventListener('hashchange', onHash);
   window.addEventListener('resize', onResize);
   window.addEventListener('beforeunload', warnLeave);
+  window.addEventListener('keydown', onScrKey);
   document.addEventListener('fullscreenchange', onFsChange);
+  if (inClient) {
+    unFloatAct = await tauriListen('meet-float-action', (ev) => handleFloatAction(ev.payload));
+    unCloseAsk = await tauriListen('meet-close-ask', () => { closeAskOpen.value = true; });
+  }
   // 客户端打开窗口时带了要做的事：发起一场新的，或者进某个会议号
   if (EMB && EMB.create && !roomOfHash()) {
     st.phase = 'starting';
@@ -679,7 +931,12 @@ onBeforeUnmount(() => {
   window.removeEventListener('hashchange', onHash);
   window.removeEventListener('resize', onResize);
   window.removeEventListener('beforeunload', warnLeave);
+  window.removeEventListener('keydown', onScrKey);
   document.removeEventListener('fullscreenchange', onFsChange);
+  clearTimeout(scrIdleTimer);
+  if (typeof unFloatAct === 'function') unFloatAct();
+  if (typeof unCloseAsk === 'function') unCloseAsk();
+  clearInterval(elapsedTimer);
   exitScreenFull();
   endDrag();
   stopStallWatch();
@@ -846,6 +1103,7 @@ onBeforeUnmount(() => {
           <button v-if="st.rec.on" class="recbadge" :disabled="!iAmHost" :title="iAmHost ? '停止录制' : `${st.rec.by || '主持人'}在录制这场会议：屏幕共享和所有人的声音`" :aria-label="'录制中 ' + recFor" @click.stop="onRecord"><span class="dot"></span>{{ recFor }}</button>
         </div>
         <div class="t-r">
+          <button v-if="inClient && sharingSelf" class="btn sm pri" title="收起为右上角小气泡悬浮窗继续共享" @click.stop="enterFloatMode">收起悬浮</button>
           <button class="icon-btn" :class="{ on: st.danmakuOn }" :aria-pressed="st.danmakuOn" :title="st.danmakuOn ? '关闭弹幕' : '打开弹幕'" @click.stop="setDanmaku(!st.danmakuOn)"><svg class="ic" viewBox="0 0 24 24" v-html="IC.dm"></svg></button>
           <div v-if="!wbBoard && !screenStream && !sharingSelf" class="seg" role="group" aria-label="视图">
             <button :class="{ on: view === 'gallery' }" :aria-pressed="view === 'gallery'" title="画廊视图" @click.stop="setView('gallery')"><svg class="ic" viewBox="0 0 24 24" v-html="IC.grid"></svg></button>
@@ -871,7 +1129,7 @@ onBeforeUnmount(() => {
       <div class="body">
         <section class="stage" :class="{ staged }">
           <!-- 主区域：白板 / 别人共享的屏幕 / 自己共享的实时预览 / 演讲者视图 -->
-          <div v-if="wbBoard || screenStream || sharingSelf" ref="mainEl" class="main" :class="{ 'scr-full': scrFull, 'scr-rot': scrRot, zoomed: scrScale > 1, 'wb-bg': wbBoard }" @pointerdown="selLayer = ''" @touchstart="onScrTouchStart" @touchmove="onScrTouchMove" @touchend="onScrTouchEnd" @wheel="onScrWheel">
+          <div v-if="wbBoard || screenStream || sharingSelf" ref="mainEl" class="main" :class="{ 'scr-full': scrFull, 'scr-rot': scrRot, zoomed: scrScale > 1, 'wb-bg': wbBoard }" @pointerdown="selLayer = ''" @pointermove="scrFull && bumpScrUi()" @dblclick="!wbActive && (screenStream || sharingSelf) && toggleScreenFull()" @touchstart="onScrTouchStart" @touchmove="onScrTouchMove" @touchend="onScrTouchEnd" @wheel="onScrWheel">
             <div v-if="wbBoard" class="wb-sheet"></div>
             <video v-else-if="screenStream" ref="screenVid" v-stream="screenStream" class="fit" :style="scrStyle" autoplay playsinline muted @loadedmetadata="onVidSize" @resize="onVidSize"></video>
             <video v-else-if="st.ownScreen" ref="screenVid" v-stream="st.ownScreen" class="fit" autoplay playsinline muted @loadedmetadata="onVidSize" @resize="onVidSize"></video>
@@ -983,12 +1241,12 @@ onBeforeUnmount(() => {
             <span v-if="wbBoard" class="tag">协作白板</span>
             <span v-else-if="screenStream" class="tag">{{ sharer.name }} 的共享</span>
             <span v-else-if="sharingSelf" class="tag">正在共享：{{ shareLabel }}</span>
-            <div v-if="!wbBoard && (screenStream || sharingSelf)" class="scr-ctls" @click.stop @touchstart.stop>
+            <div v-if="!wbBoard && (screenStream || sharingSelf)" class="scr-ctls" :class="{ hidden: scrFull && scrIdle }" @click.stop @touchstart.stop>
               <button v-if="sharingSelf && st.layerOk" class="btn sm" :class="{ pri: board }" @click="board = !board"><svg class="ic" viewBox="0 0 24 24" v-html="IC.layers"></svg><span>场景图层</span></button>
-              <button class="btn sm" :class="{ pri: wbAnnotate }" @click="toggleAnnotate"><svg class="ic" viewBox="0 0 24 24" v-html="IC.pen"></svg><span>{{ wbAnnotate ? '退出批注' : '批注' }}</span></button>
+              <button v-if="canToggleAnnotate || wbAnnotate" class="btn sm" :class="{ pri: wbAnnotate }" @click="toggleAnnotate"><svg class="ic" viewBox="0 0 24 24" v-html="IC.pen"></svg><span>{{ wbAnnotate ? '退出批注' : '批注' }}</span></button>
               <button v-if="screenStream && scrScale > 1.05" class="btn sm" title="还原缩放" @click="resetScrZoom">{{ scrScale.toFixed(1) }}×</button>
               <button v-if="sharer && sharer.ctl" class="btn sm" title="对方在电脑上点了接受后，你就能操作那台电脑" @click="requestControl(sharer)">请求控制</button>
-              <button v-if="screenStream" class="btn sm" :title="scrFull ? '退出全屏' : '横屏全屏'" @click="toggleScreenFull"><svg class="ic" viewBox="0 0 24 24" v-html="scrFull ? IC.unfull : IC.full"></svg><span>{{ scrFull ? '退出' : '横屏' }}</span></button>
+              <button class="btn sm" :title="scrFull ? '退出全屏 (Esc)' : '全屏观看共享画面'" @click="toggleScreenFull"><svg class="ic" viewBox="0 0 24 24" v-html="scrFull ? IC.unfull : IC.full"></svg><span>{{ scrFull ? '退出全屏' : '全屏' }}</span></button>
             </div>
           </div>
           <div v-else-if="mainTile" class="main tile" :class="{ speaking: st.speaker === mainTile.id && !mainTile.muted }">
@@ -1257,24 +1515,29 @@ onBeforeUnmount(() => {
           </div>
         </div>
         <div class="bar-c">
-          <div class="ctl-wrap split">
-            <button class="ctl share" :class="{ on: st.viaClient || wbBoard }" :disabled="st.screenBusy" @click.stop="onMainShareClick">
-              <svg class="ic" viewBox="0 0 24 24" v-html="st.viaClient || wbBoard ? IC.stop : IC.screen"></svg>
-              <span>{{ st.screenBusy ? '正在共享…' : wbBoard ? '关闭白板' : st.viaClient ? '停止共享' : canShare ? '共享屏幕' : '白板' }}</span>
+          <div v-if="canShare" class="ctl-wrap split">
+            <button class="ctl share" :class="{ on: st.viaClient }" :disabled="st.screenBusy" @click.stop="onMainShareClick">
+              <svg class="ic" viewBox="0 0 24 24" v-html="st.viaClient ? IC.stop : IC.screen"></svg>
+              <span>{{ st.screenBusy ? '正在共享…' : st.viaClient ? '停止共享' : '共享屏幕' }}</span>
             </button>
-            <button class="ctl-up" :class="{ on: menu === 'share' }" :aria-expanded="menu === 'share'" aria-label="切换共享方式" title="切换共享屏幕 / 应用 / 白板" @click.stop="toggleMenu('share')">
+            <button class="ctl-up" :class="{ on: menu === 'share' }" :aria-expanded="menu === 'share'" aria-label="切换共享方式" title="切换共享屏幕 / 应用" @click.stop="toggleMenu('share')">
               <svg class="ic" viewBox="0 0 24 24" v-html="IC.chev"></svg>
             </button>
             <div v-if="menu === 'share'" class="menu" role="menu" @click.stop>
-              <button v-if="canShare" role="menuitem" @click="openPicker('screen')"><b>{{ st.viaClient ? '切换共享屏幕' : '共享屏幕' }}</b><span>选择整块显示器</span></button>
-              <button v-if="canShare" role="menuitem" @click="openPicker('apps')"><b>{{ st.viaClient ? '切换为共享应用' : '共享应用窗口' }}</b><span>只共享选中的单个或多个应用</span></button>
-              <button role="menuitem" @click="openWhiteboard"><b>{{ wbBoard ? '退出白板模式' : '切换到白板模式' }}</b><span>全员实时协作画板</span></button>
-              <button v-if="screenStream || sharingSelf" role="menuitem" @click="toggleAnnotate"><b>{{ wbAnnotate ? '关闭画面批注' : '开启画面批注' }}</b><span>在共享画面上直接画图标记</span></button>
+              <button role="menuitem" @click="openPicker('screen')"><b>{{ st.viaClient ? '切换共享屏幕' : '共享屏幕' }}</b><span>选择整块显示器</span></button>
+              <button role="menuitem" @click="openPicker('apps')"><b>{{ st.viaClient ? '切换为共享应用' : '共享应用窗口' }}</b><span>只共享选中的单个或多个应用</span></button>
+              <button v-if="canToggleAnnotate" role="menuitem" @click="toggleAnnotate"><b>{{ wbAnnotate ? '关闭画面批注' : '开启画面批注' }}</b><span>在共享画面上直接画图标记</span></button>
               <button v-if="sharingSelf && st.layerOk" role="menuitem" @click="board = !board; closeMenus()"><b>{{ board ? '隐藏场景图层面板' : '场景图层（OBS）' }}</b><span>叠加文字、图片、视频、多机位、虚拟屏</span></button>
               <button v-if="sharingSelf" role="menuitem" @click="setShareControl(!st.shareCtl); closeMenus()"><b>{{ st.shareCtl ? '已允许请求控制 ✓' : '允许别人请求控制' }}</b><span>需在本机点接受后才可控制</span></button>
               <button v-if="st.viaClient" role="menuitem" class="danger" @click="stopShare(); closeMenus()"><b>停止共享</b></button>
             </div>
           </div>
+          <button class="ctl" :class="{ on: wbBoard }" :disabled="!canUseBoard" :title="canUseBoard ? (wbBoard ? '关闭协作白板' : '在会议窗口内打开全员协作白板') : '正在共享屏幕，仅主持人或共享者可切换白板'" @click.stop="openWhiteboard">
+            <svg class="ic" viewBox="0 0 24 24" v-html="IC.board"></svg><span>{{ wbBoard ? '关闭白板' : '白板' }}</span>
+          </button>
+          <button v-if="!canShare && canToggleAnnotate" class="ctl" :class="{ on: wbAnnotate }" title="在共享画面上开启/关闭全员批注" @click.stop="toggleAnnotate">
+            <svg class="ic" viewBox="0 0 24 24" v-html="IC.pen"></svg><span>{{ wbAnnotate ? '关闭批注' : '批注' }}</span>
+          </button>
           <div class="ctl-wrap">
             <button class="ctl" :class="{ on: st.phones.length > 0, warn: st.phones.some((d) => d.lost || d.bg) }" :aria-expanded="menu === 'phone'" title="连接多个机位设备（手机/平板/摄像头）" @click.stop="onPhone">
               <svg class="ic" viewBox="0 0 24 24" v-html="IC.phone"></svg><span>多机位</span>
@@ -1309,6 +1572,31 @@ onBeforeUnmount(() => {
           </div>
         </div>
       </footer>
+
+      <!-- 共享期间点击窗口关闭按钮的二次确认弹窗 -->
+      <div v-if="closeAskOpen" class="modal-mask" @click.self="closeAskOpen = false">
+        <div class="modal-card" role="dialog" aria-modal="true" aria-label="正在共享屏幕">
+          <h3>正在共享屏幕</h3>
+          <p class="hint">可将会议窗口收起为右上角悬浮气泡继续共享，或直接停止共享并离开会议。</p>
+          <div class="modal-acts">
+            <button class="btn" @click="closeAskOpen = false">取消</button>
+            <button class="btn danger-fill" @click="forceCloseMeeting">停止共享并离开</button>
+            <button class="btn pri" @click="enterFloatMode">收起为悬浮窗</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 通用页内确认弹窗（替代在 Tauri WebView 中可能被拦截的 window.confirm） -->
+    <div v-if="confirmDlg" class="modal-mask" @click.self="confirmDlg = null">
+      <div class="modal-card" role="dialog" aria-modal="true" :aria-label="confirmDlg.title">
+        <h3>{{ confirmDlg.title }}</h3>
+        <p class="hint">{{ confirmDlg.message }}</p>
+        <div class="modal-acts">
+          <button class="btn" @click="confirmDlg = null">取消</button>
+          <button class="btn" :class="confirmDlg.danger ? 'danger-fill' : 'pri'" @click="runConfirm">{{ confirmDlg.okText }}</button>
+        </div>
+      </div>
     </div>
   </div>
 </template>
@@ -1327,6 +1615,12 @@ onBeforeUnmount(() => {
 .btn.big{height:46px;width:100%;font-size:15px}
 .btn.danger-fill{background:#d93a3a;border-color:#d93a3a;color:#fff}
 .btn.danger-fill:hover{background:#e54848}
+.modal-mask{position:fixed;inset:0;z-index:200;background:rgba(0,0,0,.55);backdrop-filter:blur(4px);display:flex;align-items:center;justify-content:center;padding:16px}
+.modal-card{width:100%;max-width:420px;background:var(--card);border:1px solid var(--line);border-radius:16px;padding:20px;display:flex;flex-direction:column;gap:12px;box-shadow:0 18px 48px rgba(0,0,0,.45)}
+.modal-card h3{margin:0;font-size:16px;font-weight:650}
+.modal-acts{display:flex;justify-content:flex-end;gap:8px;margin-top:4px;flex-wrap:wrap}
+.scr-ctls{transition:opacity .24s ease}
+.scr-ctls.hidden{opacity:0;pointer-events:none}
 :focus-visible{outline:2px solid var(--gold);outline-offset:2px}
 .mono{font-family:var(--mono);letter-spacing:.02em}
 .grow{flex:1}

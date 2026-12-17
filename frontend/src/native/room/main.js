@@ -1,6 +1,9 @@
 import { createApp } from 'vue';
 import RoomApp from './RoomApp.vue';
 import '@/common/base.css';
+import { initAutoTheme } from '@/common/autoTheme';
+
+initAutoTheme();
 
 const app = createApp(RoomApp);
 app.config.errorHandler = (err, inst, info) => {

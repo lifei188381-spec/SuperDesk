@@ -1,12 +1,23 @@
 <!doctype html>
-<html lang="zh-CN" data-theme="dark" style="color-scheme:dark">
+<html lang="zh-CN">
 <head>
 <meta charset="utf-8">
 <!-- 会议室模式（会议大屏）的全屏页面：客户端在会议室模式下开机直接打开它，见 docs/meeting-room.md。
      服务器地址、设备码、会议室名由客户端在加载前给（window.__SD_EMBED，meet + room），页面拿不到设备私钥 -->
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark light">
 <title>SuperDesk 会议室</title>
-<style>html,body{background:#0b0d11;margin:0;height:100%;overflow:hidden;cursor:default}</style>
+<style>html,body{margin:0;height:100%;overflow:hidden;cursor:default}</style>
+<script>
+(function () {
+  var m = 'system';
+  try { m = localStorage.getItem('sd_theme') || 'system'; } catch (e) {}
+  var dark = m === 'light' ? false : m === 'dark' ? true : !(window.matchMedia && matchMedia('(prefers-color-scheme: light)').matches);
+  var r = document.documentElement;
+  r.setAttribute('data-theme', dark ? 'dark' : 'light');
+  r.style.colorScheme = dark ? 'dark' : 'light';
+})();
+</script>
 </head>
 <body>
 <div id="app"></div>

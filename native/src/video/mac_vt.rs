@@ -661,9 +661,16 @@ impl VtPipeline {
                 let pids = crate::sharepick::capture_pids(&apps);
                 let all_apps = content.applications();
                 let sel: Vec<&screencapturekit::shareable_content::SCRunningApplication> = all_apps.iter().filter(|a| pids.contains(&a.process_id())).collect();
-                // 选中的应用里也不带本程序自己的窗口（会议窗口等），排除名单照样生效
-                log::info!("只采 {} 个应用的窗口（选了 {} 个，另排除 {} 个窗口）", sel.len(), apps.len(), excluded.len());
-                SCContentFilter::create().with_display(display).with_including_applications(&sel, &excluded).build()?
+                // 注意：ScreenCaptureKit 的 with_including_applications(&sel, &excepting) 里，
+                // exceptingWindows 是对“包含规则”的反选列表：不在 sel 里的窗口放进去反而会被强制拍进来！
+                // 所以这里只保留确实属于 sel 应用内的被排除窗口（如 SuperDesk 不在 sel 里，绝不能传进来）。
+                let app_excluded: Vec<&screencapturekit::shareable_content::SCWindow> = excluded
+                    .iter()
+                    .copied()
+                    .filter(|w| w.owning_application().is_some_and(|a| pids.contains(&a.process_id())))
+                    .collect();
+                log::info!("只采 {} 个应用的窗口（选了 {} 个，另排除 {} 个窗口）", sel.len(), apps.len(), app_excluded.len());
+                SCContentFilter::create().with_display(display).with_including_applications(&sel, &app_excluded).build()?
             };
             // 真彩：要 BGRA（420v 色度在采集时就丢了），sRGB 色彩空间，再自己转 4:4:4。
             // 会议合成也要 BGRA（图层在 RGB 上叠），编码器自己转 4:2:0

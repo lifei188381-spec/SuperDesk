@@ -8,7 +8,24 @@
 <!-- 飞行记录仪：必须第一个加载，后面脚本的报错、连接、键盘时间线都靠它记 -->
 <script src="telemetry.js" data-src="remote"></script>
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover, interactive-widget=resizes-visual">
+<meta name="color-scheme" content="dark light">
 <meta name="theme-color" content="#0e1116">
+<script>
+(function () {
+  var mq = window.matchMedia ? window.matchMedia('(prefers-color-scheme: dark)') : null;
+  function apply() {
+    var m = 'system';
+    try { m = localStorage.getItem('sd_theme') || 'system'; } catch (e) {}
+    var dark = m === 'light' ? false : m === 'dark' ? true : (mq ? mq.matches : true);
+    var r = document.documentElement;
+    r.setAttribute('data-theme', dark ? 'dark' : 'light');
+    r.style.colorScheme = dark ? 'dark' : 'light';
+  }
+  apply();
+  if (mq && mq.addEventListener) mq.addEventListener('change', apply);
+  window.addEventListener('storage', function (e) { if (e.key === 'sd_theme') apply(); });
+})();
+</script>
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <link rel="manifest" href="manifest.webmanifest">

@@ -22,8 +22,8 @@
 <!-- 脚本还没到的这一小会儿：先按上次选的主题把底色铺好，免得白闪一下 -->
 <script>
 (function () {
-  var m = 'dark';
-  try { m = localStorage.getItem('sd_theme') || 'dark'; } catch (e) {}
+  var m = 'system';
+  try { m = localStorage.getItem('sd_theme') || 'system'; } catch (e) {}
   var dark = m === 'system' ? !(window.matchMedia && matchMedia('(prefers-color-scheme: light)').matches) : m !== 'light';
   var r = document.documentElement;
   r.setAttribute('data-theme', dark ? 'dark' : 'light');

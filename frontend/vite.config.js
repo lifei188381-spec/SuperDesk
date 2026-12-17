@@ -43,7 +43,7 @@ export default defineConfig(({ mode }) => {
       rollupOptions: {
         input: web
           ? { index: resolve(root, 'index.html'), meet: resolve(root, 'meet.html'), phone: resolve(root, 'phone.html'), roomctl: resolve(root, 'roomctl.html') }
-          : { index: resolve(root, 'index.html'), files: resolve(root, 'files.html'), meet: resolve(root, 'meet.html'), room: resolve(root, 'room.html') },
+          : { index: resolve(root, 'index.html'), files: resolve(root, 'files.html'), meet: resolve(root, 'meet.html'), room: resolve(root, 'room.html'), 'meet-float': resolve(root, 'meet-float.html'), 'meet-chat': resolve(root, 'meet-chat.html'), 'meet-annotate': resolve(root, 'meet-annotate.html') },
       },
     },
   };

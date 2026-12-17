@@ -318,4 +318,27 @@ onBeforeUnmount(() => { clearInterval(tick); });
 .mask { position: absolute; inset: 0; background: rgba(0,0,0,.6); display: flex; align-items: center; justify-content: center; }
 .dlg { background: #161b24; border-radius: 14px; padding: 24px 28px; max-width: 520px; font-size: 18px; }
 .dlg .row { display: flex; justify-content: flex-end; gap: 12px; margin-top: 18px; }
+
+/* 浅色主题适配（默认跟随系统） */
+:global(:root[data-theme="light"]) .rm { color: #181c24; background: #f3f5f9; }
+:global(:root[data-theme="light"]) .muted,
+:global(:root[data-theme="light"]) .date,
+:global(:root[data-theme="light"]) .sched .when,
+:global(:root[data-theme="light"]) .alone { color: #5b6472; }
+:global(:root[data-theme="light"]) .btn { border-color: #d5dce6; background: #ffffff; color: #181c24; }
+:global(:root[data-theme="light"]) .btn.primary { background: #2f6fed; border-color: #2f6fed; color: #ffffff; }
+:global(:root[data-theme="light"]) .btn.danger { background: #fee2e2; border-color: #fca5a5; color: #b91c1c; }
+:global(:root[data-theme="light"]) .btn.off { color: #dc2626; }
+:global(:root[data-theme="light"]) .sched li,
+:global(:root[data-theme="light"]) .card,
+:global(:root[data-theme="light"]) .tile,
+:global(:root[data-theme="light"]) .dlg { background: #ffffff; border: 1px solid #e2e8f0; box-shadow: 0 2px 10px rgba(15,23,42,.05); }
+:global(:root[data-theme="light"]) .sched li.now { background: #e8f0fe; border-color: #bfdbfe; }
+:global(:root[data-theme="light"]) .avatar { background: #e2e8f0; color: #334155; }
+:global(:root[data-theme="light"]) .tag { background: rgba(255,255,255,.88); color: #181c24; border: 1px solid rgba(15,23,42,.1); }
+:global(:root[data-theme="light"]) .status { color: #15803d; }
+:global(:root[data-theme="light"]) .status.busy { color: #b45309; }
+:global(:root[data-theme="light"]) .note { background: #ffffff; color: #181c24; border: 1px solid #cbd5e1; box-shadow: 0 6px 24px rgba(15,23,42,.12); }
+:global(:root[data-theme="light"]) .offline { background: #dc2626; color: #fff; }
+:global(:root[data-theme="light"]) .self { border-color: #cbd5e1; }
 </style>

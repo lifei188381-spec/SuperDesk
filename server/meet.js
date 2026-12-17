@@ -697,17 +697,40 @@ function createMeet(o) {
     // ---------- 白板与画面批注 ----------
     'wb-mode'(p, m) {
       const room = p.room; need(room, '还没进会议');
+      const sharer = () => {
+        for (const x of room.peers.values()) {
+          if ([...x.producers.values()].some((y) => y.appData.source === 'screen')) return x.id;
+        }
+        return '';
+      };
+      const curSharer = sharer();
       const mode = m && ['off', 'annotate', 'board'].includes(m.mode) ? m.mode : room.wb.mode;
       if (typeof (m && m.allowAll) === 'boolean') {
         need(mod(room, p) || room.wb.by === p.id || !room.wb.by, '只有主持人或白板发起人能改权限');
         room.wb.allowAll = m.allowAll;
       }
+      if (typeof (m && m.baked) === 'boolean') {
+        need(mod(room, p) || curSharer === p.id || room.wb.by === p.id, '只有主持人或共享者能修改批注合成设置');
+        room.wb.baked = m.baked;
+      }
       if (m && m.mode !== undefined) {
         if (mode === 'off') {
           need(mod(room, p) || room.wb.by === p.id || !room.wb.by, '只有主持人或白板发起人能关闭白板');
-          room.wb.mode = 'off'; room.wb.by = ''; room.wb.items = [];
-        } else {
-          room.wb.mode = mode; room.wb.by = p.id;
+          room.wb.mode = 'off'; room.wb.by = ''; room.wb.items = []; room.wb.baked = false;
+        } else if (mode === 'board') {
+          if (curSharer && curSharer !== p.id) {
+            need(mod(room, p), '正在共享屏幕，仅主持人或当前共享者可切换到白板');
+          }
+          if (room.wb.mode === 'board' && room.wb.by && room.wb.by !== p.id) {
+            need(mod(room, p), '已有参会者开启白板');
+          }
+          if (room.wb.mode !== 'board') room.wb.items = [];
+          room.wb.mode = 'board'; room.wb.by = p.id; room.wb.baked = false;
+        } else if (mode === 'annotate') {
+          need(curSharer, '当前没有共享画面，无法开启批注');
+          need(mod(room, p) || curSharer === p.id, '只有主持人或当前共享者能开启画面批注');
+          if (room.wb.mode !== 'annotate') room.wb.items = [];
+          room.wb.mode = 'annotate'; room.wb.by = p.id;
         }
       }
       cast(room, { ev: 'wb-state', wb: room.wb });

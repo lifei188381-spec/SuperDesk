@@ -668,7 +668,7 @@ export async function switchShare(sel, label) {
   await startShare(sel, label);
 }
 // ---------- 白板与画面批注 ----------
-export const setWbMode = (mode, allowAll) => call('wb-mode', { ...(mode !== undefined ? { mode } : {}), ...(typeof allowAll === 'boolean' ? { allowAll } : {}) }).then((wb) => { if (wb) st.wb = wb; return wb; }).catch((e) => { st.tip = e.message; });
+export const setWbMode = (mode, allowAll, baked) => call('wb-mode', { ...(mode !== undefined ? { mode } : {}), ...(typeof allowAll === 'boolean' ? { allowAll } : {}), ...(typeof baked === 'boolean' ? { baked } : {}) }).then((wb) => { if (wb) st.wb = wb; return wb; }).catch((e) => { st.tip = e.message; });
 export const wbAdd = (stroke) => call('wb-add', stroke).catch((e) => { st.tip = e.message; });
 export const wbUndo = () => act('wb-undo');
 export const wbClear = () => act('wb-clear');
@@ -743,11 +743,74 @@ function attachVideoStream(id, stream, ownStream) {
   layerMedia.set(id, { video: v, stream, ownStream: !!ownStream });
   ensureLivePump();
 }
+let wbBakedActive = false;
+let wbBakeCanvas = null;
 function sendCompLayers() {
   compTimer = null; compAt = Date.now();
   if (!st.viaClient) return;
   const visibleLayers = st.scene.filter((l) => l.visible !== false).map(({ id, kind, x, y, w, round, matte, img }) => ({ id, kind, x, y, w, round: !!round, matte: !!matte, img }));
+  if (wbBakedActive) {
+    visibleLayers.push({ id: '__wb_annotate__', kind: 'img', x: 0, y: 0, w: 1, round: false, matte: false, img: '__wb_annotate__' });
+  }
   call('comp-layers', { layers: visibleLayers }).catch((e) => { st.tip = e.message; });
+}
+/** 将全员屏幕批注笔迹渲染为透明 PNG 图层，送入客户端 Rust 合成器（随 screen 轨一起推流并自动进服务端录像） */
+export async function syncAnnotateBake(items, enabled) {
+  if (!st.viaClient) {
+    wbBakedActive = false;
+    return;
+  }
+  if (!enabled || !Array.isArray(items) || !items.length) {
+    if (wbBakedActive) {
+      wbBakedActive = false;
+      syncComposer();
+    }
+    return;
+  }
+  const W = 1280, H = 720;
+  if (!wbBakeCanvas) {
+    wbBakeCanvas = document.createElement('canvas');
+    wbBakeCanvas.width = W;
+    wbBakeCanvas.height = H;
+  }
+  const ctx = wbBakeCanvas.getContext('2d');
+  ctx.clearRect(0, 0, W, H);
+  for (const s of items) {
+    if (!s || !s.pts || s.pts.length < 2) continue;
+    ctx.save();
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    ctx.strokeStyle = s.color || '#f0525a';
+    ctx.lineWidth = (s.tool === 'hl' ? (s.w || 3) * 4 : (s.w || 3)) * (W / 960);
+    if (s.tool === 'hl') ctx.globalAlpha = 0.35;
+    const x0 = s.pts[0][0] * W, y0 = s.pts[0][1] * H;
+    const last = s.pts[s.pts.length - 1];
+    const x1 = last[0] * W, y1 = last[1] * H;
+    ctx.beginPath();
+    if (s.tool === 'line' || s.tool === 'arrow') {
+      ctx.moveTo(x0, y0); ctx.lineTo(x1, y1); ctx.stroke();
+      if (s.tool === 'arrow') {
+        const ang = Math.atan2(y1 - y0, x1 - x0), len = Math.max(10, ctx.lineWidth * 4);
+        ctx.beginPath();
+        ctx.moveTo(x1, y1); ctx.lineTo(x1 - len * Math.cos(ang - 0.5), y1 - len * Math.sin(ang - 0.5));
+        ctx.moveTo(x1, y1); ctx.lineTo(x1 - len * Math.cos(ang + 0.5), y1 - len * Math.sin(ang + 0.5));
+        ctx.stroke();
+      }
+    } else if (s.tool === 'rect') {
+      ctx.strokeRect(x0, y0, x1 - x0, y1 - y0);
+    } else {
+      ctx.moveTo(x0, y0);
+      for (let i = 1; i < s.pts.length; i++) ctx.lineTo(s.pts[i][0] * W, s.pts[i][1] * H);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+  try {
+    const data = wbBakeCanvas.toDataURL('image/png');
+    await call('comp-img', { id: '__wb_annotate__', data });
+    wbBakedActive = true;
+    syncComposer();
+  } catch (e) {}
 }
 function syncComposer() {
   // 拖动时摆法连着变：最多每 50 毫秒发一次，最后一次一定发出去

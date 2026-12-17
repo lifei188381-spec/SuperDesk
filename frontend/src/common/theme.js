@@ -1,4 +1,4 @@
-// 主题：深色（默认）/ 浅色 / 跟随系统，Naive UI + SuperDesk 品牌绿。选择存在 localStorage（sd_theme），各窗口共用
+// 主题：跟随系统（默认）/ 深色 / 浅色，Naive UI + SuperDesk 品牌色。选择存在 localStorage（sd_theme），各窗口共用
 import { reactive, computed, watch } from 'vue';
 import { darkTheme, zhCN, dateZhCN, createDiscreteApi } from 'naive-ui';
 
@@ -39,7 +39,7 @@ export const lightOverrides = {
 
 // ---------- 深色 / 浅色 / 跟随系统 ----------
 const mq = window.matchMedia ? window.matchMedia('(prefers-color-scheme: dark)') : null;
-const saved = () => { try { return localStorage.getItem('sd_theme') || 'dark'; } catch (e) { return 'dark'; } };
+const saved = () => { try { return localStorage.getItem('sd_theme') || 'system'; } catch (e) { return 'system'; } };
 export const themeState = reactive({ mode: saved(), sysDark: mq ? mq.matches : true });
 if (mq) mq.addEventListener('change', (e) => { themeState.sysDark = e.matches; });
 // 别的窗口（主窗口 / 文件传输）改了主题，这边跟着变

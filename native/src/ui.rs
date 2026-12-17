@@ -990,6 +990,16 @@ async fn room_exit(app: tauri::AppHandle) -> R<()> {
     Ok(())
 }
 
+/// 主窗口“会议”页直连服务器的 /meet（查我的会议、预约、录像、投屏）：给它服务器地址和登录令牌
+#[tauri::command]
+fn meet_auth() -> R<Value> {
+    let cfg = config::read();
+    if cfg.server.is_empty() {
+        return Err("还没有设置服务器地址".into());
+    }
+    Ok(json!({ "server": update::http_base(&cfg.server), "token": crate::tunnel_client::token() }))
+}
+
 /// 主窗口里“投屏到会议室”要连服务器的 /meet：给它服务器的网页地址（http/https）
 #[tauri::command]
 fn meet_server() -> R<String> {
@@ -1009,6 +1019,304 @@ async fn meet_targets() -> R<Value> {
     Err("这个系统不支持共享屏幕".into())
 }
 
+// ---------------- 会议悬浮窗（meet-float / meet-chat / meet-annotate） ----------------
+static MEET_SHARING_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static MEET_FORCE_CLOSE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static MEET_CHAT_VISIBLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+static MEET_FLOAT_STATE: std::sync::OnceLock<std::sync::Mutex<Value>> = std::sync::OnceLock::new();
+
+fn float_state_store() -> &'static std::sync::Mutex<Value> {
+    MEET_FLOAT_STATE.get_or_init(|| std::sync::Mutex::new(json!({})))
+}
+
+/// 给悬浮窗配置 macOS 跨桌面置顶 + 防截屏（Windows 走 set_window_no_capture）
+fn configure_overlay_window(w: &tauri::WebviewWindow) {
+    set_window_no_capture(w, true);
+    #[cfg(target_os = "macos")]
+    {
+        let w2 = w.clone();
+        let _ = w.run_on_main_thread(move || {
+            if let Ok(ptr) = w2.ns_window() {
+                if !ptr.is_null() {
+                    use objc2::msg_send;
+                    use objc2::runtime::AnyObject;
+                    unsafe {
+                        let obj = ptr as *mut AnyObject;
+                        // CanJoinAllSpaces (1) | Stationary (16) | IgnoresCycle (64) | FullScreenAuxiliary (256)
+                        let behavior: usize = 1 | 16 | 64 | 256;
+                        let _: () = msg_send![obj, setCollectionBehavior: behavior];
+                        let _: () = msg_send![obj, setHasShadow: false];
+                    }
+                }
+            }
+        });
+    }
+}
+
+/// 获取主显示器逻辑尺寸（宽, 高）与起始偏移（x, y），用于默认右上角/左下角定位
+fn primary_work_rect(app: &tauri::AppHandle) -> (f64, f64, f64, f64) {
+    if let Ok(Some(m)) = app.primary_monitor() {
+        let sf = m.scale_factor().max(1.0);
+        let pos = m.position();
+        let sz = m.size();
+        return (pos.x as f64 / sf, pos.y as f64 / sf, sz.width as f64 / sf, sz.height as f64 / sf);
+    }
+    (0.0, 0.0, 1440.0, 900.0)
+}
+
+/// 关闭所有会议附属浮层窗口（悬浮条、聊天浮层、批注层）
+fn close_meet_overlays(app: &tauri::AppHandle) {
+    for label in ["meet-float", "meet-chat", "meet-annotate"] {
+        if let Some(w) = app.get_webview_window(label) {
+            let _ = w.close();
+        }
+    }
+}
+
+/// 进入悬浮模式：隐藏会议主窗口（不断开音视频），显示右上角悬浮小气泡与左下角聊天浮层
+#[tauri::command]
+async fn meet_float_enter(app: tauri::AppHandle) -> R<()> {
+    if let Some(m) = app.get_webview_window("meet") {
+        let _ = m.hide();
+    }
+    let (mx, my, mw, mh) = primary_work_rect(&app);
+    // 1. 右上角悬浮窗（一级小气泡默认尺寸 252x52）
+    if let Some(w) = app.get_webview_window("meet-float") {
+        let _ = w.show();
+        let _ = w.set_always_on_top(true);
+        configure_overlay_window(&w);
+    } else {
+        let bw = 252.0;
+        let bh = 52.0;
+        let x = (mx + mw - bw - 18.0).max(mx + 8.0);
+        let y = my + 42.0;
+        let w = WebviewWindowBuilder::new(&app, "meet-float", WebviewUrl::App(ui_page(&app, "meet-float.html").into()))
+            .additional_browser_args(WV2_ARGS)
+            .title("SuperDesk 会议悬浮窗")
+            .decorations(false)
+            .transparent(true)
+            .shadow(false)
+            .always_on_top(true)
+            .resizable(false)
+            .skip_taskbar(true)
+            .inner_size(bw, bh)
+            .position(x, y)
+            .build()
+            .map_err(es)?;
+        configure_overlay_window(&w);
+    }
+    // 2. 左下角自动滚动透明聊天浮层（默认鼠标穿透）
+    let show_chat = MEET_CHAT_VISIBLE.load(std::sync::atomic::Ordering::Relaxed);
+    if let Some(w) = app.get_webview_window("meet-chat") {
+        if show_chat {
+            let _ = w.show();
+            let _ = w.set_always_on_top(true);
+            let _ = w.set_ignore_cursor_events(true);
+            configure_overlay_window(&w);
+        }
+    } else if show_chat {
+        let cw = 360.0;
+        let ch = 260.0;
+        let x = mx + 20.0;
+        let y = (my + mh - ch - 56.0).max(my + 40.0);
+        let w = WebviewWindowBuilder::new(&app, "meet-chat", WebviewUrl::App(ui_page(&app, "meet-chat.html").into()))
+            .additional_browser_args(WV2_ARGS)
+            .title("SuperDesk 会议聊天")
+            .decorations(false)
+            .transparent(true)
+            .shadow(false)
+            .always_on_top(true)
+            .resizable(false)
+            .skip_taskbar(true)
+            .inner_size(cw, ch)
+            .position(x, y)
+            .build()
+            .map_err(es)?;
+        let _ = w.set_ignore_cursor_events(true);
+        configure_overlay_window(&w);
+    }
+    Ok(())
+}
+
+/// 退出悬浮模式：隐藏悬浮条与聊天浮层，按需恢复会议主窗口（三级全览态）
+#[tauri::command]
+fn meet_float_exit(app: tauri::AppHandle, show_meet: bool) -> R<()> {
+    for label in ["meet-float", "meet-chat"] {
+        if let Some(w) = app.get_webview_window(label) {
+            let _ = w.hide();
+        }
+    }
+    if show_meet {
+        if let Some(m) = app.get_webview_window("meet") {
+            let _ = m.unminimize();
+            let _ = m.show();
+            let _ = m.set_focus();
+        }
+    }
+    Ok(())
+}
+
+/// 一级/二级/子菜单切换时动态调整悬浮窗尺寸，按屏幕左右半区自动贴边锚定，避免展开到屏幕外
+#[tauri::command]
+fn meet_float_resize(app: tauri::AppHandle, width: f64, height: f64) -> R<bool> {
+    let Some(w) = app.get_webview_window("meet-float") else {
+        return Ok(true);
+    };
+    let sf = w.scale_factor().unwrap_or(1.0).max(1.0);
+    let cur_pos = w.outer_position().map(|p| (p.x as f64 / sf, p.y as f64 / sf)).unwrap_or((100.0, 42.0));
+    let cur_sz = w.inner_size().map(|s| (s.width as f64 / sf, s.height as f64 / sf)).unwrap_or((252.0, 52.0));
+    let (mx, my, mw, mh) = w
+        .current_monitor()
+        .ok()
+        .flatten()
+        .map(|m| {
+            let msf = m.scale_factor().max(1.0);
+            (m.position().x as f64 / msf, m.position().y as f64 / msf, m.size().width as f64 / msf, m.size().height as f64 / msf)
+        })
+        .unwrap_or_else(|| primary_work_rect(&app));
+    let center_x = cur_pos.0 + cur_sz.0 * 0.5;
+    let anchor_right = center_x >= mx + mw * 0.5;
+    let new_x = if anchor_right {
+        (cur_pos.0 + cur_sz.0 - width).clamp(mx + 6.0, (mx + mw - width - 6.0).max(mx + 6.0))
+    } else {
+        cur_pos.0.clamp(mx + 6.0, (mx + mw - width - 6.0).max(mx + 6.0))
+    };
+    let new_y = cur_pos.1.clamp(my + 6.0, (my + mh - height - 6.0).max(my + 6.0));
+    let _ = w.set_size(tauri::LogicalSize::new(width, height));
+    let _ = w.set_position(tauri::LogicalPosition::new(new_x, new_y));
+    Ok(anchor_right)
+}
+
+/// 会议主窗口同步状态给悬浮窗和聊天浮层
+#[tauri::command]
+fn meet_float_sync(app: tauri::AppHandle, state: Value) -> R<()> {
+    use tauri::Emitter;
+    if let Ok(mut g) = float_state_store().lock() {
+        *g = state.clone();
+    }
+    for label in ["meet-float", "meet-chat", "meet-annotate"] {
+        if app.get_webview_window(label).is_some() {
+            let _ = app.emit_to(label, "meet-float-state", &state);
+        }
+    }
+    Ok(())
+}
+
+/// 悬浮窗/聊天浮层初始化时拉取最新会议状态
+#[tauri::command]
+fn meet_float_get_state() -> Value {
+    float_state_store().lock().map(|g| g.clone()).unwrap_or_else(|_| json!({}))
+}
+
+/// 悬浮窗/聊天浮层向会议主窗口回传操作指令
+#[tauri::command]
+fn meet_float_action(app: tauri::AppHandle, action: Value) -> R<()> {
+    use tauri::Emitter;
+    let _ = app.emit_to("meet", "meet-float-action", action);
+    Ok(())
+}
+
+/// 控制左下角聊天浮层的显隐与鼠标穿透/回复交互态
+#[tauri::command]
+async fn meet_chat_mode(app: tauri::AppHandle, visible: bool, interactive: bool) -> R<()> {
+    use tauri::Emitter;
+    MEET_CHAT_VISIBLE.store(visible, std::sync::atomic::Ordering::Relaxed);
+    if !visible {
+        if let Some(w) = app.get_webview_window("meet-chat") {
+            let _ = w.set_ignore_cursor_events(true);
+            let _ = w.hide();
+        }
+        return Ok(());
+    }
+    let w = if let Some(w) = app.get_webview_window("meet-chat") {
+        let _ = w.show();
+        w
+    } else {
+        let (mx, my, _mw, mh) = primary_work_rect(&app);
+        let cw = 360.0;
+        let ch = 260.0;
+        let x = mx + 20.0;
+        let y = (my + mh - ch - 56.0).max(my + 40.0);
+        let w = WebviewWindowBuilder::new(&app, "meet-chat", WebviewUrl::App(ui_page(&app, "meet-chat.html").into()))
+            .additional_browser_args(WV2_ARGS)
+            .title("SuperDesk 会议聊天")
+            .decorations(false)
+            .transparent(true)
+            .shadow(false)
+            .always_on_top(true)
+            .resizable(false)
+            .skip_taskbar(true)
+            .inner_size(cw, ch)
+            .position(x, y)
+            .build()
+            .map_err(es)?;
+        configure_overlay_window(&w);
+        w
+    };
+    let _ = w.set_always_on_top(true);
+    let _ = w.set_ignore_cursor_events(!interactive);
+    if interactive {
+        let _ = w.set_focus();
+    }
+    let _ = app.emit_to("meet-chat", "meet-chat-interactive", interactive);
+    Ok(())
+}
+
+/// 控制共享者本机全屏透明桌面批注层（防截屏隔离；平时鼠标穿透只看全员笔迹，draw=true 时可直接在桌面圈画）
+#[tauri::command]
+async fn meet_annotate_mode(app: tauri::AppHandle, visible: bool, draw: bool) -> R<()> {
+    use tauri::Emitter;
+    if !visible {
+        if let Some(w) = app.get_webview_window("meet-annotate") {
+            let _ = w.set_ignore_cursor_events(true);
+            let _ = w.hide();
+        }
+        return Ok(());
+    }
+    let w = if let Some(w) = app.get_webview_window("meet-annotate") {
+        let _ = w.show();
+        w
+    } else {
+        let (mx, my, mw, mh) = primary_work_rect(&app);
+        let w = WebviewWindowBuilder::new(&app, "meet-annotate", WebviewUrl::App(ui_page(&app, "meet-annotate.html").into()))
+            .additional_browser_args(WV2_ARGS)
+            .title("SuperDesk 桌面批注")
+            .decorations(false)
+            .transparent(true)
+            .shadow(false)
+            .always_on_top(true)
+            .resizable(false)
+            .skip_taskbar(true)
+            .inner_size(mw, mh)
+            .position(mx, my)
+            .build()
+            .map_err(es)?;
+        configure_overlay_window(&w);
+        w
+    };
+    let _ = w.set_always_on_top(true);
+    let _ = w.set_ignore_cursor_events(!draw);
+    if draw {
+        let _ = w.set_focus();
+    }
+    let _ = app.emit_to("meet-annotate", "meet-annotate-draw", draw);
+    Ok(())
+}
+
+/// 用户在关闭确认弹窗里选择“停止共享并离开会议”后，强制关闭会议窗口
+#[tauri::command]
+fn meet_force_close(app: tauri::AppHandle) -> R<()> {
+    MEET_FORCE_CLOSE.store(true, std::sync::atomic::Ordering::Relaxed);
+    MEET_SHARING_ACTIVE.store(false, std::sync::atomic::Ordering::Relaxed);
+    #[cfg(any(target_os = "macos", windows))]
+    crate::meet::stop();
+    close_meet_overlays(&app);
+    if let Some(m) = app.get_webview_window("meet") {
+        let _ = m.close();
+    }
+    Ok(())
+}
+
 /// 开始共享：页面向服务器要来的共享码 + 选择（{screen} 或 {apps}，audio）。状态用 meet-share 事件回给页面（会议窗口，或主窗口里的投屏到会议室）
 #[tauri::command]
 fn meet_share(app: tauri::AppHandle, token: String, title: String, sel: Value) -> R<()> {
@@ -1018,13 +1326,19 @@ fn meet_share(app: tauri::AppHandle, token: String, title: String, sel: Value) -
         if sel.apps.len() > 16 {
             return Err("最多同时共享 16 个应用".into());
         }
-        // Windows：共享期间会议窗口自己不进截屏（共享整块屏时不会拍到自己，画面里不会一层套一层）
+        // 共享期间会议窗口自己不进截屏（共享整块屏时不会拍到自己，画面里不会一层套一层）
         no_capture(&app, true);
+        MEET_SHARING_ACTIVE.store(true, std::sync::atomic::Ordering::Relaxed);
         let a = app.clone();
         let notify: std::sync::Arc<dyn Fn(Value) + Send + Sync> = std::sync::Arc::new(move |v: Value| {
             use tauri::Emitter;
             if v["on"] == false {
                 no_capture(&a, false);
+                MEET_SHARING_ACTIVE.store(false, std::sync::atomic::Ordering::Relaxed);
+                let _ = meet_float_exit(a.clone(), true);
+                if let Some(ann) = a.get_webview_window("meet-annotate") {
+                    let _ = ann.hide();
+                }
             }
             // 发给所有窗口：会议窗口里的共享、主窗口“会议”页的投屏到会议室都走这里
             let _ = a.emit("meet-share", v);
@@ -1032,6 +1346,7 @@ fn meet_share(app: tauri::AppHandle, token: String, title: String, sel: Value) -
         let r = crate::meet::start(&config::read().server, token, title, sel, notify);
         if r.is_err() {
             no_capture(&app, false);
+            MEET_SHARING_ACTIVE.store(false, std::sync::atomic::Ordering::Relaxed);
         }
         return r;
     }
@@ -1042,16 +1357,42 @@ fn meet_share(app: tauri::AppHandle, token: String, title: String, sel: Value) -
     }
 }
 
-/// 会议窗口进不进截屏（Windows 10 2004 起支持；更老的系统设不上就算了）
-fn no_capture(app: &tauri::AppHandle, on: bool) {
+/// 指定窗口进不进截屏（Windows: SetWindowDisplayAffinity；macOS: NSWindow.setSharingType）
+fn set_window_no_capture(w: &tauri::WebviewWindow, on: bool) {
     #[cfg(windows)]
-    if let Some(w) = app.get_webview_window("meet") {
+    {
         if let Ok(h) = w.hwnd() {
             use windows::Win32::UI::WindowsAndMessaging::{SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WDA_NONE};
             let _ = unsafe { SetWindowDisplayAffinity(windows::Win32::Foundation::HWND(h.0 as _), if on { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE }) };
         }
     }
-    let _ = (app, on);
+    #[cfg(target_os = "macos")]
+    {
+        let w2 = w.clone();
+        let _ = w.run_on_main_thread(move || {
+            if let Ok(ptr) = w2.ns_window() {
+                if !ptr.is_null() {
+                    use objc2::msg_send;
+                    use objc2::runtime::AnyObject;
+                    // NSWindowSharingNone = 0, NSWindowSharingReadOnly = 1
+                    let st: usize = if on { 0 } else { 1 };
+                    unsafe {
+                        let obj = ptr as *mut AnyObject;
+                        let _: () = msg_send![obj, setSharingType: st];
+                    }
+                }
+            }
+        });
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let _ = (w, on);
+}
+
+/// 会议窗口进不进截屏
+fn no_capture(app: &tauri::AppHandle, on: bool) {
+    if let Some(w) = app.get_webview_window("meet") {
+        set_window_no_capture(&w, on);
+    }
 }
 
 #[tauri::command]
@@ -1658,10 +1999,37 @@ pub fn run() -> anyhow::Result<()> {
             if let (tauri::WindowEvent::Destroyed, Some(id)) = (event, window.label().strip_prefix("term-").and_then(|s| s.parse::<u32>().ok())) {
                 crate::termc::close(id);
             }
-            // 会议窗口关了：在共享的话一起停
-            if let (tauri::WindowEvent::Destroyed, "meet") = (event, window.label()) {
-                #[cfg(any(target_os = "macos", windows))]
-                crate::meet::stop();
+            // 会议窗口：共享期间点关闭弹窗确认；点最小化自动收起为悬浮窗；彻底销毁时停共享并关闭浮层
+            if window.label() == "meet" {
+                match event {
+                    tauri::WindowEvent::CloseRequested { api, .. } => {
+                        let sharing = MEET_SHARING_ACTIVE.load(std::sync::atomic::Ordering::Relaxed);
+                        let force = MEET_FORCE_CLOSE.swap(false, std::sync::atomic::Ordering::Relaxed);
+                        if sharing && !force {
+                            api.prevent_close();
+                            use tauri::Emitter;
+                            let _ = window.app_handle().emit_to("meet", "meet-close-ask", true);
+                        }
+                    }
+                    tauri::WindowEvent::Resized(_) => {
+                        if MEET_SHARING_ACTIVE.load(std::sync::atomic::Ordering::Relaxed)
+                            && window.is_minimized().unwrap_or(false)
+                        {
+                            let app_h = window.app_handle().clone();
+                            tauri::async_runtime::spawn(async move {
+                                let _ = meet_float_enter(app_h).await;
+                            });
+                        }
+                    }
+                    tauri::WindowEvent::Destroyed => {
+                        MEET_SHARING_ACTIVE.store(false, std::sync::atomic::Ordering::Relaxed);
+                        MEET_FORCE_CLOSE.store(false, std::sync::atomic::Ordering::Relaxed);
+                        close_meet_overlays(window.app_handle());
+                        #[cfg(any(target_os = "macos", windows))]
+                        crate::meet::stop();
+                    }
+                    _ => {}
+                }
             }
             // 会议室窗口被系统关掉了（不是从页面上退出）：屏幕常亮跟着关，把主窗口叫出来，主界面“设置”里能再进会议室模式
             if let (tauri::WindowEvent::Destroyed, "room") = (event, window.label()) {
@@ -1674,7 +2042,8 @@ pub fn run() -> anyhow::Result<()> {
             get_state, open_console, open_browser, latest_version, save_settings, install_agent, uninstall_agent, open_perm, net_diagnose, tunnel_state, tunnel_login, tunnel_logout, tunnel_add, tunnel_remove, open_remote, book_set, book_remove, tunnel_register, set_access, refresh_code, net_quick, set_tunnel_policy, server_call, restart_if_updated, tunnel_rename, embed_params, set_control, tunnel_open, wall_get, plugins_list, plugin_install, plugin_remove, plugin_open,
             ident_forget, mesh_state, mesh_helper_install, set_net_subnets, set_net_route, pass_check, pass_set, open_files, ft_state, ft_ls, ft_mkdir, ft_send, ft_cancel, ft_pause, ft_clear, ft_test_report, ft_places,
             open_term, term_state, term_send, term_input, term_clip, term_test_report, set_term_policy, ice_extra_get, ice_extra_set, servers_extra_get, servers_extra_set, set_lock_policy, set_wall_share, tunnels_in, set_privacy_policy, set_host_option, display_guard, set_privacy_look, privacy_preview, set_ui_theme,
-            open_meet, meet_targets, meet_share, meet_stop, meet_server, room_ticket, room_claim_code, room_mode, room_enter, room_exit
+            open_meet, meet_targets, meet_share, meet_stop, meet_server, meet_auth, room_ticket, room_claim_code, room_mode, room_enter, room_exit,
+            meet_float_enter, meet_float_exit, meet_float_resize, meet_float_sync, meet_float_get_state, meet_float_action, meet_chat_mode, meet_annotate_mode, meet_force_close
         ])
         .setup(|app| {
             crate::tunnel_client::start();

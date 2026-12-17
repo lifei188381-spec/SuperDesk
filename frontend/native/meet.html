@@ -1,11 +1,21 @@
 <!doctype html>
-<html lang="zh-CN" data-theme="dark" style="color-scheme:dark">
+<html lang="zh-CN">
 <head>
 <meta charset="utf-8">
 <!-- 客户端的会议窗口：和网页参会页同一份界面（src/web/meet），打进客户端里；服务器地址、登录令牌由客户端在加载前给（window.__SD_EMBED） -->
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark light">
 <title>SuperDesk 会议</title>
-<style>html,body{background:#0d0f13}</style>
+<script>
+(function () {
+  var m = 'system';
+  try { m = localStorage.getItem('sd_theme') || 'system'; } catch (e) {}
+  var dark = m === 'light' ? false : m === 'dark' ? true : !(window.matchMedia && matchMedia('(prefers-color-scheme: light)').matches);
+  var r = document.documentElement;
+  r.setAttribute('data-theme', dark ? 'dark' : 'light');
+  r.style.colorScheme = dark ? 'dark' : 'light';
+})();
+</script>
 </head>
 <body>
 <div id="app"></div>
