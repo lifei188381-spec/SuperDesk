@@ -61,8 +61,9 @@ export const st = reactive({
   shareCtl: false, // 共享时：允许别人请求控制这台电脑
   targets: null, // 共享选择面板的内容：{ screens: [{id, name, primary, w, h}], apps: [{pid, name, icon, n}] }
   shareSel: null, // 这次共享的是什么：{ screen } 或 { apps: [pid], names: [...] }
-  scene: [], // 共享时摆在画面上的图层：{ id, kind: 'cam' | 'img', x, y, w, round, img, ar }（x / y / w 是相对共享画面的比例）
-  layerOk: false, // 这次共享能不能摆图层（客户端在这台电脑的屏幕上显示图层）
+  scene: [], // 共享时摆在画面上的图层：{ id, kind: 'cam' | 'img', x, y, w, round, matte, img, ar }（x / y / w 是相对共享画面的比例）
+  layerOk: false, // 这次共享能不能摆图层
+  layerMatte: false, // 客户端能不能给摄像头小窗去背景（人像分割，见 docs/compositor.md）
   compScreen: '', // 客户端推的屏幕那一路的编号（摆图层时自己预览用）
   compCam: '', // 客户端那边摄像头小窗的状态：ok / unsupported / denied / none / busy
   ownScreen: null, // 自己推出去的屏幕（MediaStream；只在摆图层时订阅，看到的就是别人看到的）
@@ -285,6 +286,7 @@ function onEvent(m) {
     st.scene = []; st.compCam = '';
     st.compScreen = m.on ? m.screen || '' : '';
     st.layerOk = !!m.on && !!m.layers;
+    st.layerMatte = st.layerOk && !!m.matte;
     st.screenBusy = false;
     if (!m.on) { previewOwn(false); roomCastOff(); st.shareSel = null; }
     else if (EMB && EMB.room) roomCastOn(m.audio);
@@ -594,14 +596,15 @@ export function stopShare() {
 }
 
 // ---------- 图层 ----------
-// 共享屏幕的人把摄像头小窗、图片摆在共享画面上。合成在共享的这台电脑上：客户端把图层真的显示在屏幕上（native overlay），
-// 采集到的屏幕自然带着，别人收到的就是合好的画面。这边只管摆：摆法和图片经服务器转给自己的客户端，服务器不存。
+// 共享屏幕的人把摄像头小窗、图片摆在共享画面上。合成在共享的这台电脑上：客户端在编码前把图层叠进推出去的画面
+// （新客户端，见 docs/compositor.md；老客户端是把图层真的显示在屏幕上），别人收到的就是合好的画面。
+// 这边只管摆：摆法和图片经服务器转给自己的客户端，服务器不存。
 // 把当前的摆法告诉客户端
 let compTimer = null, compAt = 0;
 function sendCompLayers() {
   compTimer = null; compAt = Date.now();
   if (!st.viaClient) return;
-  call('comp-layers', { layers: st.scene.map(({ id, kind, x, y, w, round, img }) => ({ id, kind, x, y, w, round: !!round, img })) }).catch((e) => { st.tip = e.message; });
+  call('comp-layers', { layers: st.scene.map(({ id, kind, x, y, w, round, matte, img }) => ({ id, kind, x, y, w, round: !!round, matte: !!matte, img })) }).catch((e) => { st.tip = e.message; });
 }
 function syncComposer() {
   // 拖动时摆法连着变：最多每 50 毫秒发一次，最后一次一定发出去
@@ -880,7 +883,7 @@ function finish(reason) {
   dropRemote();
   for (const k of Object.keys(local)) { try { local[k].stop(); } catch (e) {} delete local[k]; }
   if (st.viaClient && canShare) TAURI().core.invoke('meet_stop').catch(() => {});
-  Object.assign(st, { peers: [], waiting: [], chat: [], danmaku: [], unread: 0, chatOpen: false, hand: false, mic: false, cam: null, viaClient: false, shareCtl: false, shareSel: null, screenBusy: false, compScreen: '', compCam: '', ownScreen: null, scene: [], layerOk: false, phone: null, phoneCam: null, phoneQr: null, rec: { on: false }, cohost: false, speaker: '', lastSpeaker: '', tip: '', reconnecting: false });
+  Object.assign(st, { peers: [], waiting: [], chat: [], danmaku: [], unread: 0, chatOpen: false, hand: false, mic: false, cam: null, viaClient: false, shareCtl: false, shareSel: null, screenBusy: false, compScreen: '', compCam: '', ownScreen: null, scene: [], layerOk: false, layerMatte: false, phone: null, phoneCam: null, phoneQr: null, rec: { on: false }, cohost: false, speaker: '', lastSpeaker: '', tip: '', reconnecting: false });
   st.phase = 'ended'; st.ended = reason;
   log('end', { reason });
   if (ws) { try { ws.close(); } catch (e) {} }

@@ -57,6 +57,8 @@ mod overlay;
 mod pake;
 mod perm;
 mod scene;
+// 会议共享的合成器：图层（摄像头、图片）在编码前叠进画面（docs/compositor.md）
+mod compose;
 #[cfg(target_os = "macos")]
 mod overlay_mac;
 #[cfg(windows)]

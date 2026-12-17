@@ -828,8 +828,9 @@ function createMeet(o) {
       // 对不上（没登录、设备不归这个账号）就当没报，照常共享，只是不能请求控制
       const device = String(m.device || '');
       const mine = owner.user && o.devices && device ? o.devices(owner.user).some((d) => d.id === device) : false;
-      // layers：这个客户端能把主讲人摆的图层显示在这台电脑的屏幕上
-      p.comp = { room, owner, transport: null, prods: [], device: mine ? device : '', ctl: false, layers: m.layers === 1 };
+      // layers：这个客户端能显示主讲人摆的图层。compose：图层是在编码前合成进推出去的画面的（不再是屏幕上的透明窗口，
+      // 本机屏幕上看不到）；matte：还能给摄像头小窗去背景（人像分割）。见 docs/compositor.md
+      p.comp = { room, owner, transport: null, prods: [], device: mine ? device : '', ctl: false, layers: m.layers === 1, compose: m.compose === 1, matte: m.matte === 1 };
       owner.comp = p;
       if (owner.roomDev) pushDevice(owner.roomDev); // 会议室：大屏、手机上显示“某某 正在投屏”
       return { title: room.title, name: owner.name };
@@ -873,7 +874,7 @@ function createMeet(o) {
         }
         // 会议大屏多给一个 audio：电脑声音那一路的编号，大屏要自己放出来（协议 10.10）
         const sa = owner.roomDev && c.prods.find((x) => x.appData.source === 'screen-audio');
-        tx(owner.ws, { ev: 'companion', on: true, screen: c.prods[0].id, layers: c.layers, ...(sa ? { audio: sa.id } : {}) });
+        tx(owner.ws, { ev: 'companion', on: true, screen: c.prods[0].id, layers: c.layers, compose: c.compose, matte: c.matte, ...(sa ? { audio: sa.id } : {}) });
         note('meet.share', { room: room.id, audio: c.prods.length > 1 });
         return { sdp: sdpx.buildAnswer(offer, accepted, t) };
       } catch (e) {
@@ -894,7 +895,7 @@ function createMeet(o) {
       need(list.length <= 8, '图层最多 8 个');
       const num = (v, lo, hi) => (typeof v === 'number' && isFinite(v) ? Math.min(hi, Math.max(lo, v)) : lo);
       const id = (v) => (typeof v === 'string' && /^[\w-]{1,40}$/.test(v) ? v : '');
-      const layers = list.map((l) => ({ id: id(l && l.id), kind: l && l.kind === 'cam' ? 'cam' : 'img', x: num(l.x, 0, 1), y: num(l.y, 0, 1), w: num(l.w, 0.02, 1), round: l.round === true, img: id(l.img) }))
+      const layers = list.map((l) => ({ id: id(l && l.id), kind: l && l.kind === 'cam' ? 'cam' : 'img', x: num(l.x, 0, 1), y: num(l.y, 0, 1), w: num(l.w, 0.02, 1), round: l.round === true, img: id(l.img), matte: l.kind === 'cam' && l.matte === true && p.comp.comp.matte }))
         .filter((l) => l.id && (l.kind === 'cam' || l.img));
       need(layers.filter((l) => l.kind === 'cam').length <= 1, '摄像头小窗只能有一个');
       tx(p.comp.ws, { ev: 'layers', layers });

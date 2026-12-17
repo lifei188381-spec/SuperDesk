@@ -208,8 +208,9 @@ pub fn open(max_height: u32, fps: u32, kbps: u32, codec: Codec, c444: bool, hdr:
     {
         let (w, h) = capture::target_size(native, max_height);
         // 支持显卡直编的机器优先走这条路；建不起来会记 error 上报，这一路退回下面的 Media Foundation，不让会话没画面
-        // 会议里只共享应用：要在内存画面上涂黑别的地方，不走画面不离开显卡的直编（见 sharepick.rs）
-        if crate::displays::capture_apps().is_empty() {
+        // 会议里只共享应用：要在内存画面上涂黑别的地方，不走画面不离开显卡的直编（见 sharepick.rs）；
+        // 会议合成器要把图层叠到内存画面上，也一样（见 compose/mod.rs）
+        if crate::displays::capture_apps().is_empty() && crate::compose::for_thread().is_none() {
             if let Some(p) = win_mf::win_nv::open(w, h, fps, kbps, codec, c444, hdr) {
                 return Ok(Box::new(p?));
             }
