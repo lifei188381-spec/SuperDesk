@@ -2,7 +2,8 @@
 // 远程桌面插件自己的页面：自由输入地址连接；经隧道的 RDP、最近连过的地址
 import { ref, computed } from 'vue';
 import { NCard, NButton, NInput } from 'naive-ui';
-import { st, invoke, toast } from '../store';
+import { st, invoke } from '../store';
+import { toast } from '@/common/theme';
 import { ago, lsGet, lsSet } from '@/common/fmt';
 
 const addr = ref(''), name = ref('');
