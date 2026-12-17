@@ -1458,8 +1458,8 @@ fn apply_mac_unified_header(w: &tauri::WebviewWindow) {
                         let tb: *mut AnyObject = msg_send![alloc, initWithIdentifier: id];
                         let _: () = msg_send![tb, setShowsBaselineSeparator: false];
                         let _: () = msg_send![win, setToolbar: tb];
-                        // NSWindowToolbarStyleUnifiedCompact = 5（标准 38px 顶栏，红绿灯垂直居中）
-                        let style: isize = 5;
+                        // NSWindowToolbarStyleUnifiedCompact = 4（标准 38px 顶栏，红绿灯垂直居中）
+                        let style: isize = 4;
                         let _: () = msg_send![win, setToolbarStyle: style];
                     }
                 }
