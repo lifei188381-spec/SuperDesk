@@ -139,7 +139,8 @@ function createMeet(o) {
   // 新出现的一路：在录的话交给录制（摄像头不录，record.js 自己会跳过）。录制用的订阅单独建在本机的通道上，
   // 不进 room.micCons，所以“开麦的人多了只转最响的 3 路”的暂停管不到它：录下来每个人的声音都在
   const recAdd = (room, pr, owner) => { if (room.rec && pr.appData.source !== 'cam') rec.add(room.rec, pr, { source: pr.appData.source, peer: owner.id, name: owner.name }); };
-  const phoneRec = (room) => { for (const p of room.peers.values()) if (p.phone && p.phone.ph) phoneSync(p.phone); };
+  const phoneRec = (room) => { for (const p of room.peers.values()) for (const pc of peerPhones(p)) if (pc.ph) phoneSync(pc); };
+  const peerPhones = (p) => (p.phones ? [...p.phones.values()] : p.phone ? [p.phone] : []);
   function stopRec(room, reason) { if (room.rec) rec.stop(room.rec, reason).catch(() => {}); }
 
   function closeRoom(room, reason) {
@@ -149,10 +150,10 @@ function createMeet(o) {
     clearTimeout(room.ageTimer);
     clearInterval(room.gateTimer);
     room.slot.n--;
-    for (const r of room.rejoin.values()) if (r.phone && r.phone.ph) dropPhone(r.phone, reason);
+    for (const r of room.rejoin.values()) for (const pc of (r.phones || (r.phone ? [r.phone] : []))) if (pc && pc.ph) dropPhone(pc, reason);
     for (const p of [...room.peers.values(), ...room.waiting.values()]) {
       if (p.comp) dropComp(p.comp, reason);
-      if (p.phone) dropPhone(p.phone, reason);
+      for (const pc of peerPhones(p)) dropPhone(pc, reason);
       if (p.roomDev) roomPeerLeft(p, true);
       tx(p.ws, { ev: 'closed', reason }); p.room = null; p.waitRoom = null; try { p.ws.close(); } catch {}
     }
@@ -196,11 +197,14 @@ function createMeet(o) {
     const takes = !cur || (p.user === room.owner && cur.user !== room.owner);
     if (takes) { room.host = p.id; room.cohosts.delete(p.id); }
     cast(room, { ev: 'joined', peer: peerInfo(room, p) }, p);
-    // 断线前连着的手机还在等：接回来，手机那头重新推
-    const pc = back && back.phone;
-    if (pc && pc.ph && pc.ph.held && pc.ph.room === room) {
+    // 断线前连着的手机 / 多机位设备还在等：全部接回来
+    const pcs = (back && back.phones) || (back && back.phone ? [back.phone] : []);
+    for (const pc of pcs) {
+      if (!pc || !pc.ph || !pc.ph.held || pc.ph.room !== room) continue;
       clearTimeout(pc.ph.holdTimer);
       Object.assign(pc.ph, { owner: p, held: false, holdTimer: null });
+      if (!p.phones) p.phones = new Map();
+      p.phones.set(pc.ph.id, pc);
       p.phone = pc;
       tx(pc.ws, { ev: 'resume', name: p.name });
       phoneSync(pc);
@@ -236,8 +240,8 @@ function createMeet(o) {
   // 手机推的几路挂在本人名下（owner.producers，appData.phone 为 true），别人看到的就是这个人的摄像头、麦克风。
   // held：本人的页面断线了，手机先停推、连接留着，本人凭重连凭据回来时接上（enter），回不来到点收掉
   function phoneState(pc) {
-    const h = pc.ph, src = (s) => { const pr = h.prods.get(s); return pr ? { id: pr.id, paused: pr.paused } : null; };
-    return { on: true, cam: src('cam'), mic: src('mic'), bg: h.bg, facing: h.facing, label: h.label, ...(h.room.rec ? { rec: true } : {}) };
+    const h = pc.ph, src = (s) => { const pr = h.prods.get(s); return pr ? { id: pr.id, paused: pr.paused, ...(pr.appData.source === 'aux-cam' ? { aux: true } : {}) } : null; };
+    return { on: true, ...(h.multi ? { id: h.id } : {}), cam: src('cam'), mic: src('mic'), bg: h.bg, facing: h.facing, label: h.label, ...(h.room.rec ? { rec: true } : {}) };
   }
   // 状态有变化：本人的页面、手机自己各收一份
   function phoneSync(pc) {
@@ -253,7 +257,7 @@ function createMeet(o) {
     h.owner.producers.delete(pr.id);
     h.room.audible.delete(pr.id);
     try { pr.close(); } catch {}
-    if (h.owner.room === h.room) cast(h.room, { ev: 'unproduce', peer: h.owner.id, id: pr.id }, h.owner);
+    if (h.owner.room === h.room && pr.appData.source !== 'aux-cam') cast(h.room, { ev: 'unproduce', peer: h.owner.id, id: pr.id }, h.owner);
   }
   // 手机的几路停掉、传输通道关掉（连接本身留不留看调用的地方）
   function phoneStop(pc) {
@@ -261,28 +265,30 @@ function createMeet(o) {
     for (const t of pc.transports.values()) { try { t.close(); } catch {} }
     pc.transports.clear();
   }
-  // 收掉手机：告诉本人（没挂起时）和手机，关连接
+  // 收掉手机 / 多机位设备：告诉本人（没挂起时）和设备，关连接
   function dropPhone(pc, reason) {
     const h = pc.ph;
     if (!h) return;
     phoneStop(pc);
     clearTimeout(h.holdTimer);
     pc.ph = null;
-    if (h.owner.phone === pc) h.owner.phone = null;
-    if (!h.held) tx(h.owner.ws, { ev: 'phone', on: false, reason: reason || '' });
-    tx(pc.ws, { ev: 'closed', reason: reason || '手机已断开' });
+    if (h.owner.phones) h.owner.phones.delete(h.id);
+    if (h.owner.phone === pc) h.owner.phone = (h.owner.phones && [...h.owner.phones.values()].pop()) || null;
+    if (!h.held) tx(h.owner.ws, { ev: 'phone', ...(h.multi ? { id: h.id } : {}), on: false, reason: reason || '' });
+    tx(pc.ws, { ev: 'closed', reason: reason || '设备已断开' });
     try { pc.ws.close(); } catch {}
     note('meet.phone-end', { room: h.room.id });
   }
-  // 手机自己的连接断了（锁屏、切网络、浏览器把页面挂起）：停推，给本人报一声；手机凭续连码 90 秒内回来接着推
+  // 手机 / 多机位连接断了（锁屏、切网络、浏览器把页面挂起）：停推，给本人报一声；凭续连码 90 秒内回来接着推
   function phoneGone(pc) {
     const h = pc.ph;
     if (h.held) { pc.ph = null; clearTimeout(h.holdTimer); return; }
     phoneStop(pc);
     pc.ph = null;
-    if (h.owner.phone === pc) h.owner.phone = null;
-    phoneTokens.set(h.key, { room: h.room.id, peer: h.owner.id, until: Date.now() + REJOIN_TTL, back: true });
-    tx(h.owner.ws, { ev: 'phone', on: false, back: true, reason: '手机断开了，正在等它重新连上' });
+    if (h.owner.phones) h.owner.phones.delete(h.id);
+    if (h.owner.phone === pc) h.owner.phone = (h.owner.phones && [...h.owner.phones.values()].pop()) || null;
+    phoneTokens.set(h.key, { room: h.room.id, peer: h.owner.id, until: Date.now() + REJOIN_TTL, back: true, multi: !!h.multi, id: h.id });
+    tx(h.owner.ws, { ev: 'phone', ...(h.multi ? { id: h.id } : {}), on: false, back: true, reason: '设备断开了，正在等它重新连上' });
     note('meet.phone-lost', { room: h.room.id });
   }
   // 暂停 / 恢复自己名下的一路（电脑上点静音、手机上点静音、手机切到后台都走这里）
@@ -311,17 +317,21 @@ function createMeet(o) {
     room.peers.delete(p.id);
     const now = Date.now();
     for (const [k, v] of room.rejoin) if (v.until < now) room.rejoin.delete(k);
-    const pc = p.phone;
+    const pcs = peerPhones(p);
     p.phone = null;
-    if (pc && gone) dropPhone(pc, '电脑上离开了会议');
-    else if (pc) {
-      // 页面断线（多半马上重连回来）：手机先停推，连接和传输通道留着，回来了在原来的通道上接着推
-      for (const x of [...pc.ph.prods.keys()]) phoneUnproduce(pc, x);
-      pc.ph.held = true;
-      pc.ph.holdTimer = setTimeout(() => { if (pc.ph && pc.ph.held) { pc.ph.held = false; dropPhone(pc, '电脑上的会议页没有回来'); } }, REJOIN_TTL);
-      tx(pc.ws, { ev: 'hold' });
+    if (p.phones) p.phones.clear();
+    const heldPhones = [];
+    for (const pc of pcs) {
+      if (gone) dropPhone(pc, '电脑上离开了会议');
+      else if (pc.ph) {
+        for (const x of [...pc.ph.prods.keys()]) phoneUnproduce(pc, x);
+        pc.ph.held = true;
+        pc.ph.holdTimer = setTimeout(() => { if (pc.ph && pc.ph.held) { pc.ph.held = false; dropPhone(pc, '电脑上的会议页没有回来'); } }, REJOIN_TTL);
+        tx(pc.ws, { ev: 'hold' });
+        heldPhones.push(pc);
+      }
     }
-    if (!gone && p.key) room.rejoin.set(p.key, { name: p.name, cohost: room.cohosts.has(p.id), until: now + REJOIN_TTL, phone: pc && pc.ph ? pc : null, roomDev: p.roomDev || '' });
+    if (!gone && p.key) room.rejoin.set(p.key, { name: p.name, cohost: room.cohosts.has(p.id), until: now + REJOIN_TTL, phones: heldPhones, roomDev: p.roomDev || '' });
     if (p.roomDev) roomPeerLeft(p, gone);
     room.cohosts.delete(p.id);
     // 关传输通道，上面的发送、接收跟着关；别人那边订阅它的会各自收到 producerclose
@@ -892,16 +902,16 @@ function createMeet(o) {
       need(p.room && p.comp, '没在用客户端共享');
       need(p.comp.comp && p.comp.comp.layers, '那台电脑上的客户端版本太旧，不支持图层');
       const list = Array.isArray(m.layers) ? m.layers : [];
-      need(list.length <= 8, '图层最多 8 个');
+      need(list.length <= 16, '图层最多 16 个');
       const num = (v, lo, hi) => (typeof v === 'number' && isFinite(v) ? Math.min(hi, Math.max(lo, v)) : lo);
       const id = (v) => (typeof v === 'string' && /^[\w-]{1,40}$/.test(v) ? v : '');
       const layers = list.map((l) => ({ id: id(l && l.id), kind: l && l.kind === 'cam' ? 'cam' : 'img', x: num(l.x, 0, 1), y: num(l.y, 0, 1), w: num(l.w, 0.02, 1), round: l.round === true, img: id(l.img), matte: l.kind === 'cam' && l.matte === true && p.comp.comp.matte }))
         .filter((l) => l.id && (l.kind === 'cam' || l.img));
-      need(layers.filter((l) => l.kind === 'cam').length <= 1, '摄像头小窗只能有一个');
+      need(layers.filter((l) => l.kind === 'cam').length <= 1, '本机原生摄像头图层只能有一个');
       tx(p.comp.ws, { ev: 'layers', layers });
       return null;
     },
-    // 图片：PNG / JPEG 原始字节（base64），一次共享最多 16 张
+    // 图片：PNG / JPEG 原始字节（base64），最多 32 个独立编号（同编号可反复刷新，给文字/动态图层用）
     'comp-img'(p, m) {
       const cp = p.room && p.comp; need(cp, '没在用客户端共享');
       const c = cp.comp;
@@ -911,8 +921,20 @@ function createMeet(o) {
       const head = Buffer.from(m.data.slice(0, 16), 'base64');
       const png = head[0] === 0x89 && head[1] === 0x50 && head[2] === 0x4e && head[3] === 0x47, jpg = head[0] === 0xff && head[1] === 0xd8;
       need(png || jpg, '只收 PNG、JPEG 图片');
-      c.imgs = (c.imgs || 0) + 1;
-      need(c.imgs <= 16, '这次共享加的图片太多了');
+      if (!c.imgIds) c.imgIds = new Set();
+      if (!c.imgIds.has(m.id)) {
+        need(c.imgIds.size < 32, '这次共享加的图层素材太多了');
+        c.imgIds.add(m.id);
+      }
+      tx(cp.ws, { ev: 'img', id: m.id, data: m.data });
+      return null;
+    },
+    // 动态图层实时帧（视频文件、多机位设备、副屏/虚拟屏）：按图层编号快速刷新 JPEG/PNG 帧
+    'comp-frame'(p, m) {
+      const cp = p.room && p.comp;
+      if (!cp || !cp.comp || !cp.comp.layers) return null;
+      if (typeof m.id !== 'string' || !/^[\w-]{1,40}$/.test(m.id)) return null;
+      if (typeof m.data !== 'string' || m.data.length > 240 * 1024) return null;
       tx(cp.ws, { ev: 'img', id: m.id, data: m.data });
       return null;
     },
@@ -933,13 +955,15 @@ function createMeet(o) {
     // 本人在电脑上要一个手机码（页面显示成二维码）；手机扫码打开的页面另开一条连接凭它进来（phone），
     // 用浏览器的摄像头、麦克风以本人的名义推进会议。手机那条连接不算参会者：不进名单、不能订阅、不能聊天，只能推这两路。
     // 手机码一次性、5 分钟内有效；同一个人同一时间只连一部手机，新扫的顶掉旧的
-    'phone-token'(p) {
+    'phone-token'(p, m) {
       const room = p.room; need(room, '还没进会议');
+      const multi = !!(m && m.multi);
+      if (multi) need(peerPhones(p).length < 6, '最多同时连接 6 个多机位设备');
       const now = Date.now();
-      for (const [k, v] of phoneTokens) if (v.until < now || (v.peer === p.id && !v.back)) phoneTokens.delete(k);
-      need(phoneTokens.size < 5000, '服务器上待用的手机码太多了，稍后再试');
+      for (const [k, v] of phoneTokens) if (v.until < now || (!multi && v.peer === p.id && !v.back)) phoneTokens.delete(k);
+      need(phoneTokens.size < 5000, '服务器上待用的连接码太多了，稍后再试');
       const token = crypto.randomBytes(18).toString('base64url');
-      phoneTokens.set(token, { room: room.id, peer: p.id, until: now + PHONE_TTL });
+      phoneTokens.set(token, { room: room.id, peer: p.id, until: now + PHONE_TTL, multi });
       return { token, ttl: PHONE_TTL / 1000 };
     },
     phone(p, m) {
@@ -952,12 +976,20 @@ function createMeet(o) {
       const room = rooms.get(t.room);
       const owner = room && room.peers.get(t.peer);
       need(owner, '电脑上的会议页已经不在会议里了');
-      // 一个人只连一部手机：别的码作废，已经连着的那部让位
-      for (const [k, v] of phoneTokens) if (v.peer === owner.id) phoneTokens.delete(k);
-      if (owner.phone) dropPhone(owner.phone, '换了一部手机');
-      p.ph = { room, owner, prods: new Map(), bg: false, facing: '', held: false, holdTimer: null, key: crypto.randomBytes(18).toString('base64url'), label: clean(m.label, 40) };
+      if (!owner.phones) owner.phones = new Map();
+      const multi = !!t.multi;
+      if (multi) {
+        need(owner.phones.size < 6, '最多同时连接 6 个多机位设备');
+      } else {
+        // 兼容旧单机模式：别的码作废，已经连着的那部让位
+        for (const [k, v] of phoneTokens) if (v.peer === owner.id) phoneTokens.delete(k);
+        if (owner.phone) dropPhone(owner.phone, '换了一部手机');
+      }
+      const id = t.id || ('cam-' + crypto.randomBytes(3).toString('hex'));
+      p.ph = { id, multi, room, owner, prods: new Map(), bg: false, facing: '', held: false, holdTimer: null, key: crypto.randomBytes(18).toString('base64url'), label: clean(m.label, 40) };
+      owner.phones.set(id, p);
       owner.phone = p;
-      note('meet.phone', { room: room.id, back: !!t.back });
+      note('meet.phone', { room: room.id, back: !!t.back, multi });
       phoneSync(p);
       return { title: room.title, name: owner.name, key: p.ph.key, caps: room.router.rtpCapabilities };
     },
@@ -977,22 +1009,31 @@ function createMeet(o) {
       need((source === 'cam' || source === 'mic') && SOURCES[source] === m.kind, '手机只能发摄像头和麦克风');
       need(!h.prods.has(source), '这一路已经在发了');
       const { room, owner } = h;
-      // 主持人没让自己解除静音：麦克风照样接上，先静着（摄像头不受影响）
-      const paused = source === 'mic' && !(room.settings.allowUnmute || mod(room, owner));
-      const pr = await t.produce({ kind: m.kind, rtpParameters: m.rtpParameters, paused, appData: { source, peer: owner.id, phone: true } });
+      // 多机位模式且已有主摄像头时，新增机位作为辅助机位（aux-cam），不顶掉主摄像头，可供本机预览、随时切换与 OBS 图层合成
+      const hasCam = [...owner.producers.values()].some((x) => x.appData.source === 'cam');
+      const hasMic = [...owner.producers.values()].some((x) => x.appData.source === 'mic' && !x.paused);
+      const auxCam = h.multi && source === 'cam' && hasCam;
+      const auxMic = h.multi && source === 'mic' && hasMic;
+      const appSource = auxCam ? 'aux-cam' : source;
+      // 主持人没让自己解除静音、或多机位已有正在用的麦：先静着待命，随时可从下拉框切过来
+      const paused = source === 'mic' && (auxMic || !(room.settings.allowUnmute || mod(room, owner)));
+      const pr = await t.produce({ kind: m.kind, rtpParameters: m.rtpParameters, paused, appData: { source: appSource, camId: h.id, peer: owner.id, phone: true } });
       if (p.ph !== h || h.held || owner.room !== room || h.prods.has(source)) { pr.close(); throw new Error('电脑上的会议页暂时断开了，等它连回来'); }
-      // 本人在电脑上自己开着的同一路让给手机
-      for (const x of [...owner.producers.values()]) {
-        if (x.appData.source !== source) continue;
-        owner.producers.delete(x.id);
-        try { x.close(); } catch {}
-        cast(room, { ev: 'unproduce', peer: owner.id, id: x.id }, owner);
-        tx(owner.ws, { ev: 'phone-took', source });
+      // 非辅助机位：本人在电脑上自己开着的同一路让给它
+      if (!auxCam && !auxMic) {
+        for (const x of [...owner.producers.values()]) {
+          if (x.appData.source !== source) continue;
+          if (source === 'mic' && h.multi && x.appData.phone) { await x.pause().catch(() => {}); continue; }
+          owner.producers.delete(x.id);
+          try { x.close(); } catch {}
+          cast(room, { ev: 'unproduce', peer: owner.id, id: x.id }, owner);
+          tx(owner.ws, { ev: 'phone-took', source });
+        }
       }
       h.prods.set(source, pr);
       owner.producers.set(pr.id, pr);
       if (source === 'mic') room.levels.addProducer({ producerId: pr.id }).catch(() => {});
-      cast(room, { ev: 'produce', peer: owner.id, producer: { id: pr.id, kind: pr.kind, source, paused: pr.paused } }, owner);
+      if (!auxCam) cast(room, { ev: 'produce', peer: owner.id, producer: { id: pr.id, kind: pr.kind, source, paused: pr.paused } }, owner);
       recAdd(room, pr, owner);
       phoneSync(p);
       return { id: pr.id, paused: pr.paused };
@@ -1024,13 +1065,51 @@ function createMeet(o) {
       if (p.ph) dropPhone(p, '已在手机上结束');
       return null;
     },
-    // 本人在电脑上：停掉手机的某一路（source），或者把手机断开
+    // 本人在电脑上：在任意已连机位与本机之间切换主摄像头 / 主麦克风（不断开其他机位，随时可切回）
+    async 'phone-active'(p, m) {
+      const room = p.room; need(room, '还没进会议');
+      const source = m && m.source === 'mic' ? 'mic' : 'cam';
+      const targetId = String((m && m.id) || '');
+      const targetPc = targetId && p.phones ? p.phones.get(targetId) : null;
+      if (targetId) need(targetPc && targetPc.ph && targetPc.ph.prods.has(source), '这个机位没有开启该来源');
+      if (source === 'cam') {
+        const targetPr = targetPc ? targetPc.ph.prods.get('cam') : null;
+        for (const x of [...p.producers.values()]) {
+          if (x === targetPr || x.appData.source !== 'cam') continue;
+          if (x.appData.phone) {
+            x.appData.source = 'aux-cam';
+            cast(room, { ev: 'unproduce', peer: p.id, id: x.id }, p);
+          } else {
+            p.producers.delete(x.id);
+            try { x.close(); } catch {}
+            cast(room, { ev: 'unproduce', peer: p.id, id: x.id }, p);
+            tx(p.ws, { ev: 'phone-took', source: 'cam' });
+          }
+        }
+        if (targetPr && targetPr.appData.source !== 'cam') {
+          targetPr.appData.source = 'cam';
+          cast(room, { ev: 'produce', peer: p.id, producer: { id: targetPr.id, kind: targetPr.kind, source: 'cam', paused: targetPr.paused } }, p);
+        }
+      } else {
+        const targetPr = targetPc ? targetPc.ph.prods.get('mic') : null;
+        if (targetPr) need(room.settings.allowUnmute || mod(room, p), '主持人没有允许自己解除静音，可以先举手');
+        for (const x of [...p.producers.values()]) {
+          if (x === targetPr || x.appData.source !== 'mic' || x.paused) continue;
+          await setPaused(p, x, true);
+        }
+        if (targetPr && targetPr.paused) await setPaused(p, targetPr, false);
+      }
+      for (const pc of peerPhones(p)) if (pc.ph) phoneSync(pc);
+      return null;
+    },
+    // 本人在电脑上：停掉某个机位（或全部机位）的某一路（source），或者断开连接
     'phone-off'(p, m) {
       need(p.room, '还没进会议');
-      const pc = p.phone;
-      if (!pc) return null;
-      if (m.source) { phoneUnproduce(pc, String(m.source)); tx(pc.ws, { ev: 'off', source: String(m.source) }); phoneSync(pc); }
-      else dropPhone(pc, '电脑上断开了手机');
+      const list = m && m.id && p.phones ? [p.phones.get(String(m.id))].filter(Boolean) : peerPhones(p);
+      for (const pc of list) {
+        if (m && m.source) { phoneUnproduce(pc, String(m.source)); tx(pc.ws, { ev: 'off', source: String(m.source) }); phoneSync(pc); }
+        else dropPhone(pc, pc.ph && pc.ph.multi ? '电脑上断开了设备' : '电脑上断开了手机');
+      }
       return null;
     },
 

@@ -135,8 +135,8 @@ impl Compositor {
         match image::decode(bytes) {
             Ok(im) => {
                 let mut st = self.st.lock().unwrap();
-                // 一次共享最多 16 张（服务器也限了），这里再兜一道：超了先丢掉没被引用的
-                if st.imgs.len() >= 16 && !st.imgs.contains_key(id) {
+                // 一次共享最多 32 个独立图层槽位，超了先丢掉没被引用的
+                if st.imgs.len() >= 32 && !st.imgs.contains_key(id) {
                     let used: Vec<String> = st.layers.iter().map(|l| l.img.clone()).collect();
                     st.imgs.retain(|k, _| used.contains(k));
                 }
@@ -214,7 +214,14 @@ impl Compositor {
                 }
             }
             let px = match &im {
-                Some(im) => raster::resample::<4>(&im.px, im.w, im.h, im.w as usize * 4, Crop::full(im.w, im.h), rect.w, rect.h),
+                Some(im) => {
+                    let crop = if l.round { Crop::cover(im.w, im.h, rect.w, rect.h) } else { Crop::full(im.w, im.h) };
+                    let mut px = raster::resample::<4>(&im.px, im.w, im.h, im.w as usize * 4, crop, rect.w, rect.h);
+                    if l.round {
+                        raster::apply_alpha(&mut px, rect.w, rect.h, spec::radius(l, &rect), None);
+                    }
+                    px
+                }
                 None => cam_tile(st.cam.as_deref(), rect.w, rect.h, spec::radius(l, &rect), sig.matte),
             };
             let t = Tile { x: rect.x, y: rect.y, w: rect.w, h: rect.h, px: Arc::new(px) };

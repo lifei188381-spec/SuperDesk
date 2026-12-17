@@ -136,6 +136,7 @@ pub fn start(comp: &Arc<Compositor>) -> Result<Handle, &'static str> {
         let mut err: *mut AnyObject = std::ptr::null_mut();
         let input: *mut AnyObject = msg_send![class!(AVCaptureDeviceInput), deviceInputWithDevice: dev, error: &mut err as *mut *mut AnyObject];
         if input.is_null() {
+            log::warn!("会议合成：打不开本机摄像头（busy）");
             return Err("busy");
         }
         let session: Retained<AnyObject> = msg_send![class!(AVCaptureSession), new];
@@ -213,6 +214,8 @@ extern "C-unwind" fn did_output(_this: &AnyObject, _cmd: Sel, _output: *mut AnyO
             return;
         }
         let Some((bgra, w, h)) = copy_plane(pb, 4) else { return };
+        static FIRST: std::sync::Once = std::sync::Once::new();
+        FIRST.call_once(|| log::info!("会议合成：本机摄像头首帧 {w}x{h}"));
         let mask = if comp.wants_matte() { segment(pb) } else { None };
         comp.cam_frame(CamFrame { bgra, w, h, mask });
     });

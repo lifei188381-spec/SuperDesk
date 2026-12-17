@@ -379,13 +379,13 @@ const IC = {
     <div v-if="st.phase === 'connecting'" class="center"><p class="muted">正在连接…</p></div>
 
     <div v-else-if="st.phase === 'ended'" class="center">
-      <h2>用手机当摄像头</h2>
+      <h2>多机位设备</h2>
       <p class="muted">{{ st.ended }}</p>
     </div>
 
     <div v-else-if="st.phase === 'ready'" class="center">
-      <h2>用手机当摄像头、麦克风</h2>
-      <p class="muted">会议“{{ st.title }}”，别人看到、听到的是 <b>{{ st.name }}</b>。手机不另占参会名额，也不播放会议的声音。</p>
+      <h2>多机位接入</h2>
+      <p class="muted">接入会议「{{ st.title }}」（{{ st.name }}），不另占参会名额。</p>
       <label class="row"><input v-model="st.wantCam" type="checkbox"> 摄像头</label>
       <div v-if="st.wantCam" class="seg">
         <button :class="{ on: st.facing === 'user' }" @click="st.facing = 'user'">前置</button>

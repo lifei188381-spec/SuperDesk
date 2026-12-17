@@ -389,7 +389,7 @@ test('会议：原生客户端凭共享码把屏幕推进来（SDP 入口）', {
       { id: 'i1', kind: 'img', x: 0, y: 0.1, w: 0.3, round: false, img: 'p1', matte: false },
     ]);
     await assert.rejects(b.call('comp-layers', { layers: [{ id: 'c1', kind: 'cam' }, { id: 'c2', kind: 'cam' }] }), /只能有一个/);
-    await assert.rejects(b.call('comp-layers', { layers: Array.from({ length: 9 }, (_, i) => ({ id: 'l' + i, kind: 'cam' })) }), /最多 8 个/);
+    await assert.rejects(b.call('comp-layers', { layers: Array.from({ length: 17 }, (_, i) => ({ id: 'l' + i, kind: 'img', img: 'p' })) }), /最多 16 个/);
     await assert.rejects(b.call('comp-img', { id: 'p1', data: Buffer.from('GIF89a......').toString('base64') }), /只收 PNG、JPEG/);
     await assert.rejects(b.call('comp-img', { id: 'p1', data: 'A'.repeat(250 * 1024) }), /太大/);
     const png = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(32)]).toString('base64');

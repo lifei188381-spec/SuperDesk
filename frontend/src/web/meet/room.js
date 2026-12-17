@@ -67,10 +67,10 @@ export const st = reactive({
   compScreen: '', // 客户端推的屏幕那一路的编号（摆图层时自己预览用）
   compCam: '', // 客户端那边摄像头小窗的状态：ok / unsupported / denied / none / busy
   ownScreen: null, // 自己推出去的屏幕（MediaStream；只在摆图层时订阅，看到的就是别人看到的）
-  // 连着的手机（扫码替自己推摄像头 / 麦克风）：{ cam: {id, paused} | null, mic: 同上, bg: 切到了后台, facing, label }；
-  // 手机断线、等它在 90 秒内连回来时是 { lost: true }
+  // 已连接的多机位设备列表：[{ id, cam, mic, bg, facing, label, lost, stream }]；st.phone / st.phoneCam 始终指向当前主用机位
+  phones: [],
   phone: null,
-  phoneCam: null, // 手机摄像头的画面（自己这边看的那一份，MediaStream）
+  phoneCam: null, // 当前主用机位摄像头的画面（MediaStream）
   phoneQr: null, // 正在显示的二维码：{ url, until, warn }
   reconnecting: false,
   tip: '',
@@ -215,7 +215,13 @@ function dropConsumer(id, tell) {
   try { x.c.close(); } catch (e) {}
   if (x.el) x.el.remove();
   if (tell) call('unconsume', { id }).catch(() => {});
-  if (x.source === 'phonecam') { if (phoneCamId === id) { st.phoneCam = null; phoneCamId = ''; syncComposer(); } return; }
+  if (x.source === 'phonecam') {
+    for (const d of st.phones) if (d.consId === id) { d.consId = ''; d.stream = null; }
+    if (phoneCamId === id) { st.phoneCam = null; phoneCamId = ''; }
+    syncPhonePrimary();
+    syncComposer();
+    return;
+  }
   const p = peerOf(x.peer);
   if (!p) return;
   if (x.source === 'cam') p.cam = null;
@@ -278,11 +284,24 @@ function onEvent(m) {
     shoot(msg);
   } else if (m.ev === 'comp-cam') {
     st.compCam = m.cam || '';
+    // 本机原生摄像头不可用（例如 Mac mini 无内置摄像头或被占用），但会议里已有画面时自动无缝回退到当前会议摄像头流
+    if (m.cam && m.cam !== 'ok') {
+      const fallback = st.phoneCam || st.cam;
+      const nativeLayer = st.scene.find((l) => l.kind === 'cam');
+      if (fallback && nativeLayer) {
+        const ext = st.phones.find((d) => !d.lost && d.stream === fallback);
+        const img = nativeLayer.img || lid();
+        Object.assign(nativeLayer, { kind: 'img', img, matte: false, srcType: ext ? 'multicam' : 'cam', camSrc: ext ? 'ext:' + ext.id : 'meet', extId: ext ? ext.id : '', name: ext ? (ext.label || '多机位') : '会议摄像头' });
+        attachVideoStream(nativeLayer.id, fallback, false);
+        syncComposer();
+      }
+    }
   } else if (m.ev === 'force-mute') {
     if (producers.mic && st.mic) { producers.mic.pause(); st.mic = false; st.tip = '主持人把你静音了'; }
   } else if (m.ev === 'companion') {
     st.viaClient = !!m.on;
     st.shareCtl = false;
+    clearAllLayerSources();
     st.scene = []; st.compCam = '';
     st.compScreen = m.on ? m.screen || '' : '';
     st.layerOk = !!m.on && !!m.layers;
@@ -449,6 +468,12 @@ const camConstraints = (id) => ({ video: { ...(id ? { deviceId: { exact: id } } 
 export async function selectMic(id) {
   id = id || '';
   st.micId = id; lsPut('sd_meet_mic', id);
+  // 若当前正在用多机位麦克风，先切回本机麦克风
+  const activeExtMic = st.phones.find((d) => !d.lost && d.mic && !d.mic.paused);
+  if (activeExtMic) {
+    await call('phone-active', { id: '', source: 'mic' }).catch(() => {});
+    if (!producers.mic) { await toggleMic(); return; }
+  }
   if (!producers.mic || st.micBusy || st.reconnecting) return;
   st.micBusy = true;
   try {
@@ -465,6 +490,12 @@ export async function selectMic(id) {
 export async function selectCam(id) {
   id = id || '';
   st.camId = id; lsPut('sd_meet_cam', id);
+  // 若当前正在用多机位摄像头，先切回本机摄像头
+  const activeExtCam = st.phones.find((d) => !d.lost && d.cam && !d.cam.aux);
+  if (activeExtCam) {
+    await call('phone-active', { id: '', source: 'cam' }).catch(() => {});
+    if (!producers.cam) { await toggleCam(); return; }
+  }
   if (!producers.cam || st.camBusy || st.reconnecting) return;
   st.camBusy = true;
   try {
@@ -480,6 +511,21 @@ export async function selectCam(id) {
     refreshDevices();
   } catch (e) { st.tip = e && e.name && e.name !== 'Error' ? mediaErr(e, '摄像头') : e.message; }
   finally { st.camBusy = false; }
+}
+export async function selectExtCam(devId) {
+  if (!devId || st.camBusy || st.reconnecting) return;
+  st.camBusy = true;
+  try { await call('phone-active', { id: devId, source: 'cam' }); } catch (e) { st.tip = e.message; }
+  finally { st.camBusy = false; }
+}
+export async function selectExtMic(devId) {
+  if (!devId || st.micBusy || st.reconnecting) return;
+  st.micBusy = true;
+  try {
+    if (producers.mic && st.mic) { producers.mic.pause(); st.mic = false; }
+    await call('phone-active', { id: devId, source: 'mic' });
+  } catch (e) { st.tip = e.message; }
+  finally { st.micBusy = false; }
 }
 export async function selectSpk(id) {
   id = id || '';
@@ -595,33 +641,291 @@ export function stopShare() {
   if (canShare) TAURI().core.invoke('meet_stop').catch(() => {});
 }
 
-// ---------- 图层 ----------
-// 共享屏幕的人把摄像头小窗、图片摆在共享画面上。合成在共享的这台电脑上：客户端在编码前把图层叠进推出去的画面
-// （新客户端，见 docs/compositor.md；老客户端是把图层真的显示在屏幕上），别人收到的就是合好的画面。
-// 这边只管摆：摆法和图片经服务器转给自己的客户端，服务器不存。
-// 把当前的摆法告诉客户端
+// ---------- OBS 风格多来源场景图层 ----------
+// 支持任意添加最多 16 个图层，每个图层可绑定来源：文字、图片、视频文件、本机/多机位摄像头、屏幕/虚拟屏。
+// 本机主摄像头走客户端原生采集（支持人像去背景），其余动态/静态来源由本页合成帧推送到客户端合成器。
+const MAX_LAYERS = 16;
 let compTimer = null, compAt = 0;
+const layerMedia = new Map(); // layer id -> { video, stream, url, ownStream }
+let livePump = null, pumpCanvas = null, pumpCtx = null;
+
+function freeLayerMedia(id) {
+  const m = layerMedia.get(id);
+  if (!m) return;
+  layerMedia.delete(id);
+  if (m.video) { try { m.video.pause(); m.video.srcObject = null; m.video.src = ''; } catch (e) {} }
+  if (m.ownStream && m.stream) { try { m.stream.getTracks().forEach((t) => t.stop()); } catch (e) {} }
+  if (m.url) { try { URL.revokeObjectURL(m.url); } catch (e) {} }
+  checkLivePump();
+}
+function clearAllLayerSources() {
+  for (const id of [...layerMedia.keys()]) freeLayerMedia(id);
+  if (livePump) { clearInterval(livePump); livePump = null; }
+}
+function ensureLivePump() {
+  if (livePump) return;
+  if (!pumpCanvas) { pumpCanvas = document.createElement('canvas'); pumpCtx = pumpCanvas.getContext('2d'); }
+  livePump = setInterval(() => {
+    if (!st.viaClient || !ws || ws.readyState !== 1) return;
+    if (ws.bufferedAmount > 256 * 1024) return;
+    let active = 0;
+    for (const l of st.scene) {
+      if (l.visible === false || l.kind !== 'img' || !l.img) continue;
+      let v = null;
+      const m = layerMedia.get(l.id);
+      if (m && m.video) v = m.video;
+      if (!v || v.readyState < 2 || !v.videoWidth || !v.videoHeight) continue;
+      active++;
+      const vw = v.videoWidth, vh = v.videoHeight;
+      const ar = vw / vh;
+      if (Math.abs((l.ar || 0) - ar) > 0.02) l.ar = ar;
+      const cw = Math.min(640, vw);
+      const ch = Math.max(2, Math.round(cw / ar));
+      if (pumpCanvas.width !== cw || pumpCanvas.height !== ch) { pumpCanvas.width = cw; pumpCanvas.height = ch; }
+      pumpCtx.drawImage(v, 0, 0, cw, ch);
+      const dataUrl = pumpCanvas.toDataURL('image/jpeg', 0.72);
+      const comma = dataUrl.indexOf(',');
+      if (comma > 0) {
+        try { ws.send(JSON.stringify({ type: 'comp-frame', id: l.img, data: dataUrl.slice(comma + 1) })); } catch (e) {}
+      }
+    }
+    if (!active && !layerMedia.size) { clearInterval(livePump); livePump = null; }
+  }, 80);
+}
+function checkLivePump() {
+  if (layerMedia.size && st.viaClient) ensureLivePump();
+  else if (!layerMedia.size && livePump) { clearInterval(livePump); livePump = null; }
+}
+function attachVideoStream(id, stream, ownStream) {
+  freeLayerMedia(id);
+  const v = document.createElement('video');
+  v.muted = true; v.playsInline = true; v.autoplay = true; v.srcObject = stream;
+  v.play().catch(() => {});
+  layerMedia.set(id, { video: v, stream, ownStream: !!ownStream });
+  ensureLivePump();
+}
 function sendCompLayers() {
   compTimer = null; compAt = Date.now();
   if (!st.viaClient) return;
-  call('comp-layers', { layers: st.scene.map(({ id, kind, x, y, w, round, matte, img }) => ({ id, kind, x, y, w, round: !!round, matte: !!matte, img })) }).catch((e) => { st.tip = e.message; });
+  const visibleLayers = st.scene.filter((l) => l.visible !== false).map(({ id, kind, x, y, w, round, matte, img }) => ({ id, kind, x, y, w, round: !!round, matte: !!matte, img }));
+  call('comp-layers', { layers: visibleLayers }).catch((e) => { st.tip = e.message; });
 }
 function syncComposer() {
   // 拖动时摆法连着变：最多每 50 毫秒发一次，最后一次一定发出去
   if (st.viaClient && !compTimer) compTimer = setTimeout(sendCompLayers, Math.max(0, 50 - (Date.now() - compAt)));
 }
 const lid = () => Math.random().toString(36).slice(2, 10);
-/** 把自己的摄像头挂在共享画面上（只能一层；摄像头没开时画面上先不出现） */
+const nextOffset = () => { const n = st.scene.length % 5; return { x: 0.06 + n * 0.03, y: 0.08 + n * 0.04 }; };
+
+/** 添加摄像头图层：若当前正在用多机位摄像头则直接绑定该机位；否则优先本机原生摄像头（支持去背景） */
 export function addCamLayer() {
-  if (!st.viaClient || st.scene.some((l) => l.kind === 'cam') || st.scene.length >= 8) return;
-  st.scene.push({ id: lid(), kind: 'cam', x: 0.78, y: 0.7, w: 0.2, round: false });
+  if (!st.viaClient || st.scene.length >= MAX_LAYERS) { if (st.scene.length >= MAX_LAYERS) st.tip = `图层最多 ${MAX_LAYERS} 个`; return null; }
+  const activeExt = st.phones.find((d) => !d.lost && d.cam && !d.cam.aux && d.stream);
+  if (activeExt && !st.scene.some((l) => l.extId === activeExt.id)) {
+    return addExtCamLayer(activeExt.id);
+  }
+  const hasNative = st.scene.some((l) => l.kind === 'cam');
+  if (!hasNative) {
+    const l = reactive({ id: lid(), name: '本机摄像头', srcType: 'cam', visible: true, kind: 'cam', camSrc: 'native', x: 0.76, y: 0.68, w: 0.22, ar: 16 / 9, round: false, matte: false, img: '' });
+    st.scene.push(l);
+    syncComposer();
+    return l.id;
+  }
+  const ext = st.phones.find((d) => !d.lost && d.stream);
+  if (ext) return addExtCamLayer(ext.id);
+  if (st.cam) {
+    const img = lid(), pos = nextOffset();
+    const l = reactive({ id: lid(), name: '会议摄像头', srcType: 'cam', visible: true, kind: 'img', camSrc: 'meet', img, x: pos.x, y: pos.y, w: 0.22, ar: 16 / 9, round: false, matte: false });
+    st.scene.push(l);
+    attachVideoStream(l.id, st.cam, false);
+    syncComposer();
+    return l.id;
+  }
+  st.tip = '原生摄像头图层已存在，可添加多机位或选择其他摄像头';
+  return null;
+}
+/** 添加指定多机位设备图层 */
+export function addExtCamLayer(extId) {
+  if (!st.viaClient || st.scene.length >= MAX_LAYERS) return null;
+  const dev = st.phones.find((d) => d.id === extId);
+  if (!dev || !dev.stream) { st.tip = '该机位尚未开启摄像头'; return null; }
+  const img = lid();
+  const pos = nextOffset();
+  const l = reactive({ id: lid(), name: dev.label || '多机位', srcType: 'multicam', visible: true, kind: 'img', camSrc: 'ext:' + dev.id, extId: dev.id, img, x: pos.x, y: pos.y, w: 0.24, ar: 16 / 9, round: false, matte: false });
+  st.scene.push(l);
+  attachVideoStream(l.id, dev.stream, false);
   syncComposer();
+  return l.id;
+}
+/** 切换摄像头类图层的来源：'native' | 'ext:<id>' | 'dev:<deviceId>' */
+export async function setLayerCamSource(id, src) {
+  const l = st.scene.find((x) => x.id === id);
+  if (!l || !st.viaClient) return;
+  if (src === 'native') {
+    if (st.scene.some((x) => x.id !== id && x.kind === 'cam')) { st.tip = '已有一个本机原生摄像头图层'; return; }
+    freeLayerMedia(id);
+    Object.assign(l, { kind: 'cam', srcType: 'cam', camSrc: 'native', name: '本机摄像头', img: '', extId: '', deviceId: '' });
+    syncComposer();
+    return;
+  }
+  if (src.startsWith('ext:')) {
+    const extId = src.slice(4);
+    const dev = st.phones.find((d) => d.id === extId);
+    if (!dev || !dev.stream) { st.tip = '该机位未开启摄像头'; return; }
+    const img = l.img || lid();
+    Object.assign(l, { kind: 'img', srcType: 'multicam', camSrc: src, extId, deviceId: '', name: dev.label || '多机位', img, matte: false });
+    attachVideoStream(id, dev.stream, false);
+    syncComposer();
+    return;
+  }
+  if (src.startsWith('dev:')) {
+    const deviceId = src.slice(4);
+    try {
+      const s = await navigator.mediaDevices.getUserMedia({ video: { deviceId: { exact: deviceId }, width: { ideal: 960 }, height: { ideal: 540 }, frameRate: { ideal: 15 } } });
+      const d = st.cams.find((c) => c.id === deviceId);
+      const img = l.img || lid();
+      Object.assign(l, { kind: 'img', srcType: 'cam', camSrc: src, extId: '', deviceId, name: (d && d.label) || '摄像头', img, matte: false });
+      attachVideoStream(id, s, true);
+      syncComposer();
+    } catch (e) { st.tip = mediaErr(e, '摄像头'); }
+  }
+}
+/** 渲染文字图层到 PNG 并推送 */
+const TEXT_BG = {
+  pill: { fill: 'rgba(15,18,24,0.82)', stroke: 'rgba(255,255,255,0.16)', fg: '#ffffff' },
+  brand: { fill: 'rgba(163,41,49,0.92)', stroke: 'rgba(255,255,255,0.2)', fg: '#ffffff' },
+  light: { fill: 'rgba(255,255,255,0.94)', stroke: 'rgba(0,0,0,0.08)', fg: '#14171c' },
+  none: { fill: '', stroke: '', fg: '#ffffff' },
+};
+async function renderTextPng(l) {
+  const txt = String(l.text || '文字信息');
+  const lines = txt.split('\n').slice(0, 6);
+  const fs = Math.max(20, Math.min(96, Number(l.fontSize) || 40));
+  const padX = Math.round(fs * 0.75), padY = Math.round(fs * 0.45), lh = Math.round(fs * 1.35);
+  const cv = document.createElement('canvas');
+  const ctx = cv.getContext('2d');
+  const font = `600 ${fs}px -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif`;
+  ctx.font = font;
+  const maxW = Math.max(120, ...lines.map((s) => ctx.measureText(s || ' ').width));
+  cv.width = Math.min(1400, Math.ceil(maxW + padX * 2));
+  cv.height = Math.min(800, Math.ceil(lines.length * lh + padY * 2));
+  const theme = TEXT_BG[l.bg] || TEXT_BG.pill;
+  if (theme.fill) {
+    const r = Math.min(20, cv.height / 2);
+    ctx.beginPath();
+    ctx.roundRect(2, 2, cv.width - 4, cv.height - 4, r);
+    ctx.fillStyle = theme.fill; ctx.fill();
+    if (theme.stroke) { ctx.strokeStyle = theme.stroke; ctx.lineWidth = 2; ctx.stroke(); }
+  }
+  ctx.font = font;
+  ctx.textBaseline = 'middle';
+  ctx.fillStyle = l.color || theme.fg;
+  if (!theme.fill) { ctx.shadowColor = 'rgba(0,0,0,0.8)'; ctx.shadowBlur = 8; ctx.shadowOffsetY = 2; }
+  lines.forEach((line, i) => { ctx.fillText(line, padX, padY + lh * i + lh / 2, cv.width - padX * 2); });
+  const blob = await new Promise((r) => cv.toBlob(r, 'image/png'));
+  const b = new Uint8Array(await blob.arrayBuffer());
+  let bin = '';
+  for (let j = 0; j < b.length; j += 0x8000) bin += String.fromCharCode.apply(null, b.subarray(j, j + 0x8000));
+  return { data: btoa(bin), ar: cv.width / cv.height };
+}
+export async function addTextLayer(text) {
+  if (!st.viaClient || st.scene.length >= MAX_LAYERS) { if (st.scene.length >= MAX_LAYERS) st.tip = `图层最多 ${MAX_LAYERS} 个`; return null; }
+  const img = lid();
+  const pos = nextOffset();
+  const l = reactive({ id: lid(), name: '文字信息', srcType: 'text', visible: true, kind: 'img', img, text: text || '主讲人 · SuperDesk', fontSize: 42, color: '#ffffff', bg: 'pill', x: pos.x, y: 0.82, w: 0.32, ar: 4, round: false, matte: false });
+  try {
+    const { data, ar } = await renderTextPng(l);
+    l.ar = ar;
+    await call('comp-img', { id: img, data });
+    st.scene.push(l);
+    syncComposer();
+    return l.id;
+  } catch (e) { st.tip = e.message || '文字图层创建失败'; return null; }
+}
+export async function updateTextLayer(id, patch) {
+  const l = st.scene.find((x) => x.id === id);
+  if (!l || l.srcType !== 'text') return;
+  Object.assign(l, patch);
+  if (patch.bg && TEXT_BG[patch.bg] && !patch.color) l.color = TEXT_BG[patch.bg].fg;
+  l.name = (l.text || '文字信息').split('\n')[0].slice(0, 14) || '文字信息';
+  try {
+    const { data, ar } = await renderTextPng(l);
+    l.ar = ar;
+    await call('comp-img', { id: l.img, data });
+    syncComposer();
+  } catch (e) {}
 }
 /** 放一张图片到共享画面上 */
 export async function addImgLayer(file) {
-  if (!file || !st.viaClient) return;
-  if (st.scene.length >= 8) { st.tip = '图层最多 8 个，先去掉几个'; return; }
+  if (!file || !st.viaClient) return null;
+  if (st.scene.length >= MAX_LAYERS) { st.tip = `图层最多 ${MAX_LAYERS} 个`; return null; }
   return addClientImg(file);
+}
+export async function replaceImgLayer(id, file) {
+  const l = st.scene.find((x) => x.id === id);
+  if (!l || !file || !st.viaClient) return;
+  let bmp = null;
+  try { bmp = await createImageBitmap(file); } catch (e) { st.tip = '这个文件不是能显示的图片'; return; }
+  try {
+    const { data, ar } = await encodeForClient(bmp);
+    await call('comp-img', { id: l.img, data });
+    l.ar = ar; l.name = file.name.slice(0, 16) || '图片';
+    syncComposer();
+  } catch (e) { st.tip = e.message || '图片更新失败'; } finally { bmp.close(); }
+}
+/** 添加本地视频文件图层 */
+export function addVideoLayer(file) {
+  if (!file || !st.viaClient || st.scene.length >= MAX_LAYERS) return null;
+  const img = lid(), id = lid(), url = URL.createObjectURL(file);
+  const v = document.createElement('video');
+  v.muted = true; v.loop = true; v.playsInline = true; v.autoplay = true; v.src = url;
+  v.play().catch(() => {});
+  const pos = nextOffset();
+  const l = reactive({ id, name: file.name.slice(0, 16) || '视频', srcType: 'video', visible: true, kind: 'img', img, playing: true, loop: true, x: pos.x, y: pos.y, w: 0.3, ar: 16 / 9, round: false, matte: false });
+  st.scene.push(l);
+  layerMedia.set(id, { video: v, url });
+  ensureLivePump();
+  syncComposer();
+  return id;
+}
+export function toggleVideoLayer(id) {
+  const l = st.scene.find((x) => x.id === id), m = layerMedia.get(id);
+  if (!l || !m || !m.video) return;
+  if (m.video.paused) { m.video.play().catch(() => {}); l.playing = true; }
+  else { m.video.pause(); l.playing = false; }
+}
+export function setVideoLoop(id, loop) {
+  const l = st.scene.find((x) => x.id === id), m = layerMedia.get(id);
+  if (!l || !m || !m.video) return;
+  l.loop = !!loop; m.video.loop = !!loop;
+}
+/** 添加屏幕 / 窗口 / 虚拟屏图层（画中画） */
+export async function addScreenLayer(replaceId) {
+  if (!st.viaClient) return null;
+  if (!replaceId && st.scene.length >= MAX_LAYERS) { st.tip = `图层最多 ${MAX_LAYERS} 个`; return null; }
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia) { st.tip = '当前环境不支持选取画中画屏幕/虚拟屏'; return null; }
+  try {
+    const s = await navigator.mediaDevices.getDisplayMedia({ video: { frameRate: { ideal: 15 } }, audio: false });
+    const track = s.getVideoTracks()[0];
+    const label = (track && track.label ? track.label.slice(0, 16) : '') || '屏幕 / 虚拟屏';
+    let id = replaceId;
+    if (replaceId) {
+      const l = st.scene.find((x) => x.id === replaceId);
+      if (!l) { s.getTracks().forEach((t) => t.stop()); return null; }
+      l.name = label;
+      attachVideoStream(replaceId, s, true);
+    } else {
+      const img = lid();
+      id = lid();
+      const pos = nextOffset();
+      const l = reactive({ id, name: label, srcType: 'screen', visible: true, kind: 'img', img, x: pos.x, y: pos.y, w: 0.34, ar: 16 / 9, round: false, matte: false });
+      st.scene.push(l);
+      attachVideoStream(id, s, true);
+    }
+    if (track) track.addEventListener('ended', () => { if (layerMedia.get(id)?.stream === s) delLayer(id); });
+    syncComposer();
+    return id;
+  } catch (e) { if (e && e.name !== 'NotAllowedError') st.tip = '未能获取屏幕/虚拟屏：' + (e.message || e); return null; }
 }
 // 图片要交给客户端：压成 PNG（有透明的）或 JPEG，经服务器转过去（一条消息最多两百来 KB）
 const IMG_MAX = 170 * 1024;
@@ -649,15 +953,16 @@ async function encodeForClient(bmp) {
 }
 async function addClientImg(file) {
   let bmp = null;
-  try { bmp = await createImageBitmap(file); } catch (e) { st.tip = '这个文件不是能显示的图片'; return; }
+  try { bmp = await createImageBitmap(file); } catch (e) { st.tip = '这个文件不是能显示的图片'; return null; }
   try {
     const { data, ar } = await encodeForClient(bmp);
-    if (!st.viaClient) return;
-    const img = lid();
+    if (!st.viaClient) return null;
+    const img = lid(), id = lid(), pos = nextOffset();
     await call('comp-img', { id: img, data });
-    st.scene.push({ id: lid(), kind: 'img', img, ar, x: 0.04, y: 0.06, w: 0.22 });
+    st.scene.push(reactive({ id, name: file.name.slice(0, 16) || '图片', srcType: 'img', visible: true, kind: 'img', img, ar, x: pos.x, y: pos.y, w: 0.22, round: false, matte: false }));
     syncComposer();
-  } catch (e) { st.tip = e.message || '图片传不过去'; } finally { bmp.close(); }
+    return id;
+  } catch (e) { st.tip = e.message || '图片传不过去'; return null; } finally { bmp.close(); }
 }
 // 用客户端共享时，摆图层期间自己也看那台电脑推出来的屏幕：看到的就是别人看到的（图层是那台电脑上真的显示着的）
 let ownCons = null;
@@ -708,7 +1013,17 @@ export function setLayer(id, patch) {
   Object.assign(l, patch);
   syncComposer();
 }
-export function delLayer(id) { st.scene = st.scene.filter((x) => x.id !== id); syncComposer(); }
+export function delLayer(id) { freeLayerMedia(id); st.scene = st.scene.filter((x) => x.id !== id); syncComposer(); }
+export function toggleLayerVis(id) { const l = st.scene.find((x) => x.id === id); if (!l) return; l.visible = l.visible === false; syncComposer(); }
+/** 调整图层叠放顺序：dir = +1 上移一层，-1 下移一层 */
+export function moveLayer(id, dir) {
+  const i = st.scene.findIndex((x) => x.id === id);
+  const j = i + dir;
+  if (i < 0 || j < 0 || j >= st.scene.length) return;
+  const [it] = st.scene.splice(i, 1);
+  st.scene.splice(j, 0, it);
+  syncComposer();
+}
 /** 点到的那一层放到最上面 */
 export function topLayer(id) {
   const i = st.scene.findIndex((x) => x.id === id);
@@ -738,65 +1053,101 @@ export function requestControl(p) {
   else st.tip = '浏览器拦住了新窗口，允许弹出窗口后再试';
 }
 
-// ---------- 手机当摄像头 / 麦克风 ----------
-// 电脑上显示一个二维码，手机扫了打开 phone.html，用手机的摄像头、麦克风以自己的名义推进会议（服务器 phone-* 那几条）。
-// 二维码里的手机码一次性、5 分钟内有效；地址在 # 后面，不经服务器日志
-let phoneCamId = '', phoneLostTimer = null;
+// ---------- 多机位设备（手机 / 平板 / 浏览器扫码接入） ----------
+let phoneCamId = '';
+const phoneLostTimers = new Map();
 const isIp = (h) => /^\d+\.\d+\.\d+\.\d+$/.test(h) || h.indexOf(':') >= 0;
 export async function showPhoneQr() {
   try {
-    const r = await call('phone-token');
+    const r = await call('phone-token', { multi: true });
     const u = new URL(abs('phone.html'));
     u.search = ''; u.hash = r.token;
     let warn = '';
-    // 手机浏览器只在 https 下让网页用摄像头；本机地址手机连不到
-    if (/^(localhost|127\.|\[?::1)/.test(u.hostname) || /\.localhost$/.test(u.hostname)) warn = '这个页面是用本机地址打开的，手机连不到。用电脑的局域网地址或域名打开会议，再扫码';
+    if (/^(localhost|127\.|\[?::1)/.test(u.hostname) || /\.localhost$/.test(u.hostname)) warn = '当前为本机地址，外部设备无法访问，请改用局域网地址或域名打开后再扫码';
     else if (u.protocol === 'http:' && !isIp(u.hostname)) u.protocol = 'https:';
-    else if (u.protocol === 'http:') warn = '这是 http 的 IP 地址：手机浏览器只在 https 下给网页用摄像头和麦克风，扫了多半用不了';
+    else if (u.protocol === 'http:') warn = '当前为 HTTP IP 地址，移动浏览器通常仅在 HTTPS 下允许摄像头和麦克风';
     st.phoneQr = { url: u.href, until: Date.now() + r.ttl * 1000, warn };
     log('phone-qr', { warn: !!warn });
   } catch (e) { st.tip = e.message; }
 }
 export const hidePhoneQr = () => { st.phoneQr = null; };
-export const phoneOff = (source) => act('phone-off', source ? { source } : {});
+export const phoneOff = (source, id) => act('phone-off', { ...(source ? { source } : {}), ...(id ? { id } : {}) });
+function syncPhonePrimary() {
+  const activeCam = st.phones.find((d) => !d.lost && d.cam && !d.cam.aux) || null;
+  const activeMic = st.phones.find((d) => !d.lost && d.mic && !d.mic.paused) || st.phones.find((d) => !d.lost && d.mic) || null;
+  const first = activeCam || activeMic || st.phones[0] || null;
+  if (!first) { st.phone = null; st.phoneCam = null; return; }
+  st.phone = {
+    id: first.id,
+    cam: activeCam ? activeCam.cam : null,
+    mic: activeMic ? activeMic.mic : null,
+    bg: activeCam ? !!activeCam.bg : !!first.bg,
+    facing: activeCam ? activeCam.facing : first.facing,
+    label: first.label,
+    lost: !!first.lost,
+  };
+  st.phoneCam = activeCam && !activeCam.bg ? activeCam.stream || null : null;
+}
 function onPhone(m) {
-  clearTimeout(phoneLostTimer);
+  const id = m.id || 'default';
+  clearTimeout(phoneLostTimers.get(id)); phoneLostTimers.delete(id);
+  const idx = st.phones.findIndex((d) => d.id === id);
   if (m.on) {
-    const first = !st.phone || st.phone.lost;
-    st.phone = { cam: m.cam, mic: m.mic, bg: !!m.bg, facing: m.facing || '', label: m.label || '' };
-    if (first) { st.phoneQr = null; log('phone-on', {}); }
-    if (/手机/.test(st.tip)) st.tip = '';
+    const isNew = idx < 0 || st.phones[idx].lost;
+    const item = idx >= 0 ? st.phones[idx] : reactive({ id, cam: null, mic: null, bg: false, facing: '', label: '', lost: false, stream: null, consId: '' });
+    Object.assign(item, { cam: m.cam, mic: m.mic, bg: !!m.bg, facing: m.facing || '', label: m.label || `机位 ${idx >= 0 ? idx + 1 : st.phones.length + 1}`, lost: false });
+    if (idx < 0) st.phones.push(item);
+    if (isNew) { st.phoneQr = null; log('phone-on', { id }); }
+    syncPhonePrimary();
     syncPhoneCam();
     return;
   }
-  st.phone = m.back ? { lost: true } : null;
+  if (m.back && idx >= 0) {
+    st.phones[idx].lost = true; st.phones[idx].cam = null; st.phones[idx].mic = null;
+    st.tip = `${st.phones[idx].label || '机位'}暂时断开，返回页面后会自动重连`;
+    phoneLostTimers.set(id, setTimeout(() => {
+      phoneLostTimers.delete(id);
+      const k = st.phones.findIndex((d) => d.id === id && d.lost);
+      if (k >= 0) { st.phones.splice(k, 1); syncPhonePrimary(); syncPhoneCam(); }
+    }, 95000));
+  } else if (idx >= 0) {
+    const dev = st.phones[idx];
+    if (dev.consId) dropConsumer(dev.consId, true);
+    st.phones.splice(idx, 1);
+  }
+  syncPhonePrimary();
   syncPhoneCam();
-  if (m.back) {
-    st.tip = '手机断开了（锁屏、切到别的应用或者网络变了），回到那个页面会自动接上';
-    phoneLostTimer = setTimeout(() => { if (st.phone && st.phone.lost) { st.phone = null; st.tip = '手机没有连回来，要用的话重新扫码'; } }, 95000);
-  } else if (/在手机上结束/.test(m.reason || '')) st.tip = '手机那边结束了';
-  else if (m.reason && !/电脑上断开了手机|离开了会议/.test(m.reason)) st.tip = '手机：' + m.reason;
-  log('phone-off', { back: !!m.back });
+  if (m.reason && !/电脑上断开|离开了会议/.test(m.reason) && !m.back) st.tip = '多机位：' + m.reason;
+  log('phone-off', { back: !!m.back, id });
 }
-// 自己这边看手机的画面：订阅自己名下手机推的那一路摄像头（服务器只放行这一种“订自己”）
+// 订阅所有已连机位推上来的摄像头画面（供本机预览、切换主画面、OBS 图层合成使用）
 async function syncPhoneCam() {
-  const want = st.phone && st.phone.cam ? st.phone.cam.id : '';
-  const cur = phoneCamId && consumers.get(phoneCamId);
-  if (cur && cur.c.producerId === want) return;
-  if (cur) dropConsumer(phoneCamId, true);
-  if (!want || !recvT || pending.has('phonecam')) return;
-  pending.add('phonecam');
-  try {
-    const r = await call('consume', { producer: want, caps: device.rtpCapabilities });
-    const c = await recvT.consume({ id: r.id, producerId: r.producer, kind: r.kind, rtpParameters: r.rtpParameters });
-    consumers.set(c.id, { c, peer: st.me, source: 'phonecam', el: null });
-    phoneCamId = c.id;
-    st.phoneCam = markRaw(new MediaStream([c.track]));
-    syncComposer();
-    await call('resume', { id: c.id });
-    setSpatial(c.id, consumers.get(c.id), 1);
-  } catch (e) { log('phonecam-fail', { msg: e.message }, 'warn'); }
-  finally { pending.delete('phonecam'); if (st.phone && st.phone.cam && st.phone.cam.id !== (consumers.get(phoneCamId) || { c: {} }).c.producerId) syncPhoneCam(); }
+  if (!recvT) return;
+  for (const d of st.phones) {
+    const want = !d.lost && d.cam ? d.cam.id : '';
+    const cur = d.consId && consumers.get(d.consId);
+    if (cur && cur.c.producerId === want) continue;
+    if (cur) { dropConsumer(d.consId, true); d.consId = ''; d.stream = null; }
+    const tag = 'phonecam:' + d.id;
+    if (!want || pending.has(tag)) continue;
+    pending.add(tag);
+    try {
+      const r = await call('consume', { producer: want, caps: device.rtpCapabilities });
+      const c = await recvT.consume({ id: r.id, producerId: r.producer, kind: r.kind, rtpParameters: r.rtpParameters });
+      consumers.set(c.id, { c, peer: st.me, source: 'phonecam', el: null });
+      d.consId = c.id;
+      d.stream = markRaw(new MediaStream([c.track]));
+      phoneCamId = c.id;
+      // 若有 OBS 图层绑定了这个机位，自动重新挂载流
+      for (const l of st.scene) if (l.extId === d.id) attachVideoStream(l.id, d.stream, false);
+      syncPhonePrimary();
+      syncComposer();
+      await call('resume', { id: c.id });
+      setSpatial(c.id, consumers.get(c.id), 1);
+    } catch (e) { log('phonecam-fail', { msg: e.message }, 'warn'); }
+    finally { pending.delete(tag); }
+  }
+  syncPhonePrimary();
 }
 
 // ---------- 我的会议：个人会议号、预约 ----------
@@ -882,8 +1233,11 @@ function finish(reason) {
   quitting = true;
   dropRemote();
   for (const k of Object.keys(local)) { try { local[k].stop(); } catch (e) {} delete local[k]; }
+  clearAllLayerSources();
+  for (const t of phoneLostTimers.values()) clearTimeout(t);
+  phoneLostTimers.clear();
   if (st.viaClient && canShare) TAURI().core.invoke('meet_stop').catch(() => {});
-  Object.assign(st, { peers: [], waiting: [], chat: [], danmaku: [], unread: 0, chatOpen: false, hand: false, mic: false, cam: null, viaClient: false, shareCtl: false, shareSel: null, screenBusy: false, compScreen: '', compCam: '', ownScreen: null, scene: [], layerOk: false, layerMatte: false, phone: null, phoneCam: null, phoneQr: null, rec: { on: false }, cohost: false, speaker: '', lastSpeaker: '', tip: '', reconnecting: false });
+  Object.assign(st, { peers: [], waiting: [], chat: [], danmaku: [], unread: 0, chatOpen: false, hand: false, mic: false, cam: null, viaClient: false, shareCtl: false, shareSel: null, screenBusy: false, compScreen: '', compCam: '', ownScreen: null, scene: [], layerOk: false, layerMatte: false, phones: [], phone: null, phoneCam: null, phoneQr: null, rec: { on: false }, cohost: false, speaker: '', lastSpeaker: '', tip: '', reconnecting: false });
   st.phase = 'ended'; st.ended = reason;
   log('end', { reason });
   if (ws) { try { ws.close(); } catch (e) {} }

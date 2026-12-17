@@ -2,8 +2,8 @@
 //! 校验规则和服务器的 comp-layers 一致（server/meet.js），这里再校一遍：清单来自网络，不能指望对端
 use serde_json::Value;
 
-/// 最多几个图层、最多几个摄像头小窗（和服务器一致）
-pub const MAX_LAYERS: usize = 8;
+/// 最多几个图层（和服务器一致）
+pub const MAX_LAYERS: usize = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -65,7 +65,7 @@ pub fn parse(v: &Value) -> Vec<Layer> {
             x: num(&l["x"], 0.0, 1.0),
             y: num(&l["y"], 0.0, 1.0),
             w: num(&l["w"], 0.02, 1.0),
-            round: kind == Kind::Cam && l["round"] == true,
+            round: l["round"] == true,
             img: if kind == Kind::Img { img } else { String::new() },
             matte: kind == Kind::Cam && l["matte"] == true,
         });
@@ -102,6 +102,7 @@ pub fn place(l: &Layer, cw: u32, ch: u32, aspect: Option<f64>) -> Rect {
     let h = match l.kind {
         Kind::Cam if l.round => w,
         Kind::Cam => w * 9.0 / 16.0,
+        Kind::Img if l.round => w,
         Kind::Img => w / aspect.filter(|a| a.is_finite() && *a > 0.0).unwrap_or(1.0),
     };
     Rect {
@@ -112,10 +113,12 @@ pub fn place(l: &Layer, cw: u32, ch: u32, aspect: Option<f64>) -> Rect {
     }
 }
 
-/// 圆角半径（像素）：圆形小窗是宽的一半，方的跟页面上一样按宽的 3.5%、至少 4 像素；图片不切圆角
+/// 圆角半径（像素）：圆形图层是宽的一半，方形摄像头按宽的 3.5%、至少 4 像素；普通图片不切圆角
 pub fn radius(l: &Layer, r: &Rect) -> f32 {
+    if l.round {
+        return r.w as f32 / 2.0;
+    }
     match l.kind {
-        Kind::Cam if l.round => r.w as f32 / 2.0,
         Kind::Cam => (r.w as f32 * 0.035).max(4.0),
         Kind::Img => 0.0,
     }
@@ -150,14 +153,14 @@ mod tests {
 
     #[test]
     fn parse_limits_count() {
-        let v: Vec<Value> = (0..12).map(|i| json!({ "id": format!("l{i}"), "kind": "img", "img": "p", "w": 0.1 })).collect();
+        let v: Vec<Value> = (0..20).map(|i| json!({ "id": format!("l{i}"), "kind": "img", "img": "p", "w": 0.1 })).collect();
         assert_eq!(parse(&Value::Array(v)).len(), MAX_LAYERS);
     }
 
     #[test]
     fn matte_and_round_only_on_cam() {
         let l = parse(&json!([{ "id": "i", "kind": "img", "img": "p", "round": true, "matte": true }]));
-        assert!(!l[0].round && !l[0].matte);
+        assert!(l[0].round && !l[0].matte);
     }
 
     #[test]

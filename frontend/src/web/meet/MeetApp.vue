@@ -11,9 +11,10 @@ import {
   setCohost, giveHost, setShareControl, requestControl, loadMine, saveMeeting, delMeeting, loadMyRooms, inviteRoom,
   loadTargets, startShare, stopShare,
   toggleRecord, loadRecordings, setRecordingKeep, delRecording, retryRecording, shareRecording, recordingUrl, shareLink, meetLink,
-  addCamLayer, addImgLayer, setLayer, delLayer, topLayer, previewOwn,
+  addCamLayer, addImgLayer, replaceImgLayer, addTextLayer, updateTextLayer, addVideoLayer, toggleVideoLayer, setVideoLoop, addScreenLayer, addExtCamLayer, setLayerCamSource,
+  setLayer, delLayer, topLayer, moveLayer, toggleLayerVis, previewOwn,
   showPhoneQr, hidePhoneQr, phoneOff,
-  refreshDevices, selectMic, selectCam, selectSpk, requestScreenKeyframe,
+  refreshDevices, selectMic, selectCam, selectSpk, selectExtCam, selectExtMic, requestScreenKeyframe,
 } from './room';
 import { STICKERS, sticker, EMOJI } from './stickers';
 import qrcode from 'qrcode-generator';
@@ -237,9 +238,13 @@ const CAM_WHY = {
 };
 watch(() => st.compCam, (v) => { if (CAM_WHY[v]) st.tip = CAM_WHY[v]; });
 const canEdit = computed(() => sharingSelf.value && st.layerOk);
-const layers = computed(() => (canEdit.value ? st.scene : []));
+const layers = computed(() => (canEdit.value ? st.scene.filter((l) => l.visible !== false) : []));
+const sceneTopDown = computed(() => [...st.scene].reverse());
 const hasCamLayer = computed(() => st.scene.some((l) => l.kind === 'cam'));
-const mainEl = ref(null), imgPick = ref(null), selLayer = ref('');
+const mainEl = ref(null), imgPick = ref(null), imgRepPick = ref(null), vidPick = ref(null), selLayer = ref('');
+const addMenu = ref(false);
+const curLayer = computed(() => st.scene.find((l) => l.id === selLayer.value) || null);
+const SRC_BADGE = { text: '文', img: '图', video: '视', cam: '摄', multicam: '机', screen: '屏' };
 const ar = ref(16 / 9), box = ref({ l: 0, t: 0, w: 0, h: 0 });
 function fitBox() {
   const el = mainEl.value;
@@ -257,7 +262,7 @@ watch(mainEl, (el) => {
 });
 watch(() => st.ownScreen, (s) => { if (!s) { ar.value = 16 / 9; fitBox(); } });
 const boxStyle = computed(() => ({ left: box.value.l + 'px', top: box.value.t + 'px', width: box.value.w + 'px', height: box.value.h + 'px' }));
-const layerStyle = (l) => ({ left: l.x * 100 + '%', top: l.y * 100 + '%', width: l.w * 100 + '%', aspectRatio: String(l.kind === 'cam' ? (l.round ? 1 : 16 / 9) : l.ar || 1) });
+const layerStyle = (l) => ({ left: l.x * 100 + '%', top: l.y * 100 + '%', width: l.w * 100 + '%', aspectRatio: String(l.round ? 1 : l.kind === 'cam' ? 16 / 9 : l.ar || 16 / 9) });
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
 let drag = null;
 function startDrag(e, l, mode) {
@@ -288,16 +293,36 @@ function onLayerKey(e, l) {
   else return;
   e.preventDefault();
 }
-function toggleCamLayer() {
-  const l = st.scene.find((x) => x.kind === 'cam');
-  if (l) delLayer(l.id); else { addCamLayer(); board.value = true; }
+async function onAddSource(kind) {
+  addMenu.value = false;
+  board.value = true;
+  if (kind === 'text') { const id = await addTextLayer(); if (id) selLayer.value = id; }
+  else if (kind === 'img') { imgPick.value && imgPick.value.click(); }
+  else if (kind === 'video') { vidPick.value && vidPick.value.click(); }
+  else if (kind === 'cam') { const id = addCamLayer(); if (id) selLayer.value = id; }
+  else if (kind === 'screen') { const id = await addScreenLayer(); if (id) selLayer.value = id; }
+  else if (kind.startsWith('ext:')) { const id = addExtCamLayer(kind.slice(4)); if (id) selLayer.value = id; }
 }
-function onImgPick(e) {
+async function onImgPick(e) {
   const f = e.target.files && e.target.files[0];
   e.target.value = '';
   if (!f) return;
   board.value = true;
-  addImgLayer(f);
+  const id = await addImgLayer(f);
+  if (id) selLayer.value = id;
+}
+function onImgReplace(e) {
+  const f = e.target.files && e.target.files[0];
+  e.target.value = '';
+  if (f && selLayer.value) replaceImgLayer(selLayer.value, f);
+}
+function onVidPick(e) {
+  const f = e.target.files && e.target.files[0];
+  e.target.value = '';
+  if (!f) return;
+  board.value = true;
+  const id = addVideoLayer(f);
+  if (id) selLayer.value = id;
 }
 
 // 告诉连接层现在显示着谁、各要多大的画面（0 最小）
@@ -378,10 +403,14 @@ const qrSvg = computed(() => {
   return q.createSvgTag({ cellSize: 4, margin: 3, scalable: true });
 });
 function onPhone() {
-  if (st.phone) { toggleMenu('phone'); return; }
+  if (st.phones.length) { toggleMenu('phone'); return; }
   closeMenus();
   showPhoneQr();
 }
+const extMics = computed(() => st.phones.filter((d) => !d.lost && d.mic));
+const extCams = computed(() => st.phones.filter((d) => !d.lost && d.cam));
+const activeExtMicId = computed(() => (extMics.value.find((d) => !d.mic.paused) || {}).id || '');
+const activeExtCamId = computed(() => (extCams.value.find((d) => !d.cam.aux) || {}).id || '');
 const phoneLine = computed(() => {
   const p = st.phone;
   if (!p) return '';
@@ -631,7 +660,7 @@ onBeforeUnmount(() => {
               <h3>正在共享：{{ shareLabel }}</h3>
               <p>{{ st.shareSel && st.shareSel.apps && st.shareSel.apps.length ? '仅共享所选应用窗口' : '正在共享屏幕' }}{{ st.shareSel && st.shareSel.audio ? '（含系统声音）' : '' }}</p>
               <div class="sh-acts">
-                <button v-if="st.layerOk" class="btn" @click.stop="board = true"><svg class="ic" viewBox="0 0 24 24" v-html="IC.layers"></svg>摆图层</button>
+                <button v-if="st.layerOk" class="btn" @click.stop="board = true"><svg class="ic" viewBox="0 0 24 24" v-html="IC.layers"></svg>场景图层</button>
                 <button class="btn danger-fill" @click.stop="stopShare"><svg class="ic" viewBox="0 0 24 24" v-html="IC.stop"></svg>停止共享</button>
               </div>
               <label class="chk"><input type="checkbox" :checked="st.shareCtl" @change="setShareControl($event.target.checked)"> 允许别人请求控制这台电脑（要你在这台电脑上点接受）</label>
@@ -645,16 +674,81 @@ onBeforeUnmount(() => {
               >
                 <div v-if="phText(l)" class="ph">{{ phText(l) }}</div>
                 <button class="lbtn lx" title="去掉这个图层" aria-label="去掉这个图层" @pointerdown.stop @click.stop="delLayer(l.id)"><svg class="ic" viewBox="0 0 24 24" v-html="IC.close"></svg></button>
-                <button v-if="l.kind === 'cam'" class="lbtn lr" :title="l.round ? '改成方形' : '改成圆形'" :aria-label="l.round ? '改成方形' : '改成圆形'" @pointerdown.stop @click.stop="setLayer(l.id, { round: !l.round })"><svg class="ic" viewBox="0 0 24 24"><rect v-if="l.round" x="5" y="5" width="14" height="14" rx="2" /><circle v-else cx="12" cy="12" r="7" /></svg></button>
+                <button v-if="l.srcType !== 'text'" class="lbtn lr" :title="l.round ? '改成方形' : '改成圆形'" :aria-label="l.round ? '改成方形' : '改成圆形'" @pointerdown.stop @click.stop="setLayer(l.id, { round: !l.round })"><svg class="ic" viewBox="0 0 24 24"><rect v-if="l.round" x="5" y="5" width="14" height="14" rx="2" /><circle v-else cx="12" cy="12" r="7" /></svg></button>
                 <button v-if="l.kind === 'cam' && st.layerMatte" class="lbtn lm" :class="{ on: l.matte }" :title="l.matte ? '保留背景' : '去掉背景（只留人）'" :aria-label="l.matte ? '保留背景' : '去掉背景（只留人）'" @pointerdown.stop @click.stop="setLayer(l.id, { matte: !l.matte })"><svg class="ic" viewBox="0 0 24 24"><circle cx="12" cy="8" r="3.5" /><path d="M5 20c0-3.9 3.1-7 7-7s7 3.1 7 7" /><path v-if="!l.matte" d="M3 3l18 18" /></svg></button>
                 <span class="lh" title="拖动改大小" @pointerdown.stop="startDrag($event, l, 'size')"></span>
               </div>
             </div>
-            <div v-if="showBoard" class="ltools" @pointerdown.stop @click.stop>
-              <button class="btn sm" :aria-pressed="hasCamLayer" @click="toggleCamLayer"><svg class="ic" viewBox="0 0 24 24" v-html="IC.cam"></svg><span>{{ hasCamLayer ? '去掉摄像头小窗' : '摄像头小窗' }}</span></button>
-              <button class="btn sm" @click="imgPick && imgPick.click()"><svg class="ic" viewBox="0 0 24 24" v-html="IC.img"></svg><span>加图片</span></button>
+            <!-- OBS 风格场景图层面板 -->
+            <div v-if="showBoard" class="obs-panel" @pointerdown.stop @click.stop>
+              <div class="obs-h">
+                <strong>图层 ({{ st.scene.length }})</strong>
+                <div class="obs-add-wrap">
+                  <button class="btn sm pri" @click="addMenu = !addMenu">+ 添加来源</button>
+                  <div v-if="addMenu" class="obs-add-menu">
+                    <button @click="onAddSource('text')"><b>文字信息</b><span>标题、字幕、公告条</span></button>
+                    <button @click="onAddSource('img')"><b>图片</b><span>Logo、水印、PPT 贴图</span></button>
+                    <button @click="onAddSource('video')"><b>视频文件</b><span>本地 MP4 / WebM 循环播放</span></button>
+                    <button @click="onAddSource('cam')"><b>摄像头</b><span>本机摄像头或当前机位</span></button>
+                    <button v-for="d in extCams" :key="d.id" @click="onAddSource('ext:' + d.id)"><b>多机位：{{ d.label }}</b><span>实时画中画</span></button>
+                    <button @click="onAddSource('screen')"><b>屏幕 / 虚拟屏</b><span>叠加另一块屏幕或窗口</span></button>
+                  </div>
+                </div>
+                <button class="btn sm" @click="board = false; addMenu = false">完成</button>
+              </div>
               <input ref="imgPick" type="file" accept="image/png,image/jpeg,image/webp,image/gif" hidden @change="onImgPick">
-              <button class="btn sm" @click="board = false"><span>摆好了</span></button>
+              <input ref="imgRepPick" type="file" accept="image/png,image/jpeg,image/webp,image/gif" hidden @change="onImgReplace">
+              <input ref="vidPick" type="file" accept="video/mp4,video/webm,video/quicktime" hidden @change="onVidPick">
+              <div class="obs-list">
+                <p v-if="!st.scene.length" class="obs-empty">点「+ 添加来源」自由叠加文字、图片、视频、摄像头、多机位或虚拟屏</p>
+                <div v-for="l in sceneTopDown" :key="l.id" class="obs-row" :class="{ sel: selLayer === l.id, hid: l.visible === false }" @click="selLayer = l.id">
+                  <i class="obs-tag">{{ SRC_BADGE[l.srcType] || '层' }}</i>
+                  <span class="obs-nm">{{ l.name || '图层' }}</span>
+                  <button class="obs-ic" :title="l.visible === false ? '显示' : '隐藏'" @click.stop="toggleLayerVis(l.id)">{{ l.visible === false ? '○' : '●' }}</button>
+                  <button class="obs-ic" title="上移一层" @click.stop="moveLayer(l.id, 1)">↑</button>
+                  <button class="obs-ic" title="下移一层" @click.stop="moveLayer(l.id, -1)">↓</button>
+                  <button class="obs-ic" title="删除" @click.stop="delLayer(l.id)">×</button>
+                </div>
+              </div>
+              <div v-if="curLayer" class="obs-prop">
+                <template v-if="curLayer.srcType === 'text'">
+                  <textarea :value="curLayer.text" rows="2" placeholder="输入文字内容" @input="updateTextLayer(curLayer.id, { text: $event.target.value })"></textarea>
+                  <div class="obs-row-ctl">
+                    <button v-for="[k, lb] in [['pill','深色'],['brand','品牌红'],['light','白底'],['none','透明']]" :key="k" class="btn sm" :class="{ pri: curLayer.bg === k }" @click="updateTextLayer(curLayer.id, { bg: k })">{{ lb }}</button>
+                  </div>
+                  <label class="obs-rng"><span>字号 {{ curLayer.fontSize }}</span><input type="range" min="24" max="80" :value="curLayer.fontSize" @input="updateTextLayer(curLayer.id, { fontSize: +$event.target.value })"></label>
+                </template>
+                <template v-else-if="curLayer.srcType === 'cam' || curLayer.srcType === 'multicam'">
+                  <select class="obs-sel" :value="curLayer.camSrc || 'native'" @change="setLayerCamSource(curLayer.id, $event.target.value)">
+                    <option value="native">本机原生摄像头{{ st.layerMatte ? '（支持去背景）' : '' }}</option>
+                    <option v-for="d in extCams" :key="d.id" :value="'ext:' + d.id">多机位：{{ d.label }}</option>
+                    <option v-for="c in st.cams" :key="c.id" :value="'dev:' + c.id">摄像头：{{ c.label }}</option>
+                  </select>
+                  <div class="obs-row-ctl">
+                    <button class="btn sm" @click="setLayer(curLayer.id, { round: !curLayer.round })">{{ curLayer.round ? '切方形' : '切圆形' }}</button>
+                    <button v-if="curLayer.kind === 'cam' && st.layerMatte" class="btn sm" :class="{ pri: curLayer.matte }" @click="setLayer(curLayer.id, { matte: !curLayer.matte })">{{ curLayer.matte ? '人像去背景：开' : '人像去背景：关' }}</button>
+                  </div>
+                </template>
+                <template v-else-if="curLayer.srcType === 'video'">
+                  <div class="obs-row-ctl">
+                    <button class="btn sm" @click="toggleVideoLayer(curLayer.id)">{{ curLayer.playing ? '暂停' : '播放' }}</button>
+                    <label class="chk"><input type="checkbox" :checked="curLayer.loop" @change="setVideoLoop(curLayer.id, $event.target.checked)"> 循环</label>
+                    <button class="btn sm" @click="setLayer(curLayer.id, { round: !curLayer.round })">{{ curLayer.round ? '方形' : '圆形' }}</button>
+                  </div>
+                </template>
+                <template v-else-if="curLayer.srcType === 'img'">
+                  <div class="obs-row-ctl">
+                    <button class="btn sm" @click="imgRepPick && imgRepPick.click()">更换图片</button>
+                    <button class="btn sm" @click="setLayer(curLayer.id, { round: !curLayer.round })">{{ curLayer.round ? '方形' : '圆形' }}</button>
+                  </div>
+                </template>
+                <template v-else-if="curLayer.srcType === 'screen'">
+                  <div class="obs-row-ctl">
+                    <button class="btn sm" @click="addScreenLayer(curLayer.id)">更换屏幕 / 虚拟屏</button>
+                    <button class="btn sm" @click="setLayer(curLayer.id, { round: !curLayer.round })">{{ curLayer.round ? '方形' : '圆形' }}</button>
+                  </div>
+                </template>
+              </div>
             </div>
             <span v-if="screenStream" class="tag">{{ sharer.name }} 的共享</span>
             <span v-else-if="showBoard" class="tag">推出去的画面（大家看到的就是这样）</span>
@@ -794,8 +888,8 @@ onBeforeUnmount(() => {
       <div v-if="st.phoneQr" class="modal-wrap" @click.self="hidePhoneQr">
         <div class="modal qr-box" role="dialog" aria-label="用手机当摄像头、麦克风" @click.stop>
           <button class="x m-x" aria-label="关闭" @click="hidePhoneQr"><svg class="ic" viewBox="0 0 24 24" v-html="IC.close"></svg></button>
-          <h3>用手机当摄像头 / 麦克风</h3>
-          <p class="muted">手机扫码即可作为你的摄像头或麦克风接入，不另占名额。</p>
+          <h3>添加多机位设备</h3>
+          <p class="muted">用手机、平板或另一台设备扫码接入，可同时连接多个机位并随时切换或用于图层。</p>
           <div v-if="qrLeft" class="qr" v-html="qrSvg"></div>
           <div v-else class="qr qr-old"><button class="btn" @click="showPhoneQr">二维码已过期，点击刷新</button></div>
           <p v-if="st.phoneQr.warn" class="qr-warn">{{ st.phoneQr.warn }}</p>
@@ -869,12 +963,19 @@ onBeforeUnmount(() => {
               <svg class="ic" viewBox="0 0 24 24" v-html="IC.chev"></svg>
             </button>
             <div v-if="menu === 'mic'" class="menu left dev-menu" role="menu" @click.stop>
-              <div class="menu-hd">麦克风</div>
-              <button v-if="!st.mics.length" role="menuitem" disabled><span>未检测到麦克风</span></button>
-              <button v-for="d in st.mics" :key="d.id" role="menuitem" class="dev-opt" :class="{ cur: st.micId === d.id }" @click="selectMic(d.id); closeMenus()">
-                <svg class="ic" viewBox="0 0 24 24" v-html="st.micId === d.id ? IC.check : ''"></svg>
+              <div class="menu-hd">本机麦克风</div>
+              <button v-if="!st.mics.length" role="menuitem" disabled><span>未检测到本机麦克风</span></button>
+              <button v-for="d in st.mics" :key="d.id" role="menuitem" class="dev-opt" :class="{ cur: !activeExtMicId && st.micId === d.id }" @click="selectMic(d.id); closeMenus()">
+                <svg class="ic" viewBox="0 0 24 24" v-html="!activeExtMicId && st.micId === d.id ? IC.check : ''"></svg>
                 <b>{{ d.label }}</b>
               </button>
+              <template v-if="extMics.length">
+                <div class="menu-hd">多机位麦克风</div>
+                <button v-for="d in extMics" :key="d.id" role="menuitem" class="dev-opt" :class="{ cur: activeExtMicId === d.id }" @click="selectExtMic(d.id); closeMenus()">
+                  <svg class="ic" viewBox="0 0 24 24" v-html="activeExtMicId === d.id ? IC.check : ''"></svg>
+                  <b>{{ d.label }}</b>
+                </button>
+              </template>
               <template v-if="st.canSink && st.spks.length">
                 <div class="menu-hd">扬声器</div>
                 <button v-for="d in st.spks" :key="d.id" role="menuitem" class="dev-opt" :class="{ cur: st.spkId === d.id }" @click="selectSpk(d.id); closeMenus()">
@@ -885,19 +986,26 @@ onBeforeUnmount(() => {
             </div>
           </div>
           <div class="ctl-wrap split">
-            <button class="ctl" :class="{ off: !camOn }" :disabled="st.camBusy" :title="ph && ph.cam ? '用的是手机的摄像头，关掉后在手机上能再打开' : ''" @click.stop="toggleCam">
+            <button class="ctl" :class="{ off: !camOn }" :disabled="st.camBusy" :title="ph && ph.cam ? '当前使用多机位摄像头' : ''" @click.stop="toggleCam">
               <svg class="ic" viewBox="0 0 24 24" v-html="camOn ? IC.cam : IC.camOff"></svg><span>{{ camOn ? '关闭视频' : '开启视频' }}</span>
             </button>
             <button class="ctl-up" :class="{ on: menu === 'cam' }" :aria-expanded="menu === 'cam'" aria-label="选择摄像头" title="选择摄像头" @click.stop="toggleMenu('cam')">
               <svg class="ic" viewBox="0 0 24 24" v-html="IC.chev"></svg>
             </button>
             <div v-if="menu === 'cam'" class="menu left dev-menu" role="menu" @click.stop>
-              <div class="menu-hd">摄像头</div>
-              <button v-if="!st.cams.length" role="menuitem" disabled><span>未检测到摄像头</span></button>
-              <button v-for="d in st.cams" :key="d.id" role="menuitem" class="dev-opt" :class="{ cur: st.camId === d.id }" @click="selectCam(d.id); closeMenus()">
-                <svg class="ic" viewBox="0 0 24 24" v-html="st.camId === d.id ? IC.check : ''"></svg>
+              <div class="menu-hd">本机摄像头</div>
+              <button v-if="!st.cams.length" role="menuitem" disabled><span>未检测到本机摄像头</span></button>
+              <button v-for="d in st.cams" :key="d.id" role="menuitem" class="dev-opt" :class="{ cur: !activeExtCamId && st.camId === d.id }" @click="selectCam(d.id); closeMenus()">
+                <svg class="ic" viewBox="0 0 24 24" v-html="!activeExtCamId && st.camId === d.id ? IC.check : ''"></svg>
                 <b>{{ d.label }}</b>
               </button>
+              <template v-if="extCams.length">
+                <div class="menu-hd">多机位摄像头</div>
+                <button v-for="d in extCams" :key="d.id" role="menuitem" class="dev-opt" :class="{ cur: activeExtCamId === d.id }" @click="selectExtCam(d.id); closeMenus()">
+                  <svg class="ic" viewBox="0 0 24 24" v-html="activeExtCamId === d.id ? IC.check : ''"></svg>
+                  <b>{{ d.label }}</b>
+                </button>
+              </template>
             </div>
           </div>
         </div>
@@ -906,15 +1014,22 @@ onBeforeUnmount(() => {
             <svg class="ic" viewBox="0 0 24 24" v-html="st.viaClient ? IC.stop : IC.screen"></svg><span>{{ st.screenBusy ? '正在共享…' : st.viaClient ? '停止共享' : '共享屏幕' }}</span>
           </button>
           <div class="ctl-wrap">
-            <button class="ctl" :class="{ on: !!ph, warn: st.phone && (st.phone.lost || st.phone.bg) }" :aria-expanded="menu === 'phone'" title="用手机当摄像头、麦克风" @click.stop="onPhone">
-              <svg class="ic" viewBox="0 0 24 24" v-html="IC.phone"></svg><span>手机</span>
+            <button class="ctl" :class="{ on: st.phones.length > 0, warn: st.phones.some((d) => d.lost || d.bg) }" :aria-expanded="menu === 'phone'" title="连接多个机位设备（手机/平板/摄像头）" @click.stop="onPhone">
+              <svg class="ic" viewBox="0 0 24 24" v-html="IC.phone"></svg><span>多机位</span>
+              <i v-if="st.phones.length" class="num">{{ st.phones.length }}</i>
             </button>
-            <div v-if="menu === 'phone' && st.phone" class="menu" role="menu" @click.stop>
-              <p class="menu-line">{{ phoneLine }}</p>
-              <button v-if="ph && ph.cam" role="menuitem" @click="phoneOff('cam'); closeMenus()"><b>关掉手机的摄像头</b><span>在手机上能再打开</span></button>
-              <button v-if="ph && ph.mic" role="menuitem" @click="phoneOff('mic'); closeMenus()"><b>不用手机的麦克风</b><span>回到电脑上自己开麦克风</span></button>
-              <button role="menuitem" @click="phoneOff(); closeMenus()"><b>断开手机</b><span>手机上的页面跟着结束</span></button>
-              <button role="menuitem" @click="closeMenus(); showPhoneQr()"><b>换一部手机</b><span>显示新的二维码，新扫的顶替现在这部</span></button>
+            <div v-if="menu === 'phone' && st.phones.length" class="menu mc-menu" role="menu" @click.stop>
+              <div class="menu-hd">已连接机位（{{ st.phones.length }} / 6）</div>
+              <div v-for="d in st.phones" :key="d.id" class="mc-row">
+                <div class="mc-info">
+                  <b>{{ d.label }}</b>
+                  <span>{{ d.lost ? '重连中…' : d.bg ? '后台暂停' : [d.cam && (d.cam.aux ? '辅机位' : '主画面'), d.mic && (!d.mic.paused ? '主麦' : '麦待命')].filter(Boolean).join(' · ') || '已连接' }}</span>
+                </div>
+                <button v-if="!d.lost && d.cam && d.cam.aux" class="btn sm" @click="selectExtCam(d.id)">切主画面</button>
+                <button class="btn sm" @click="phoneOff('', d.id)">断开</button>
+              </div>
+              <button role="menuitem" @click="closeMenus(); showPhoneQr()"><b>+ 添加新机位</b><span>扫码接入更多手机或平板</span></button>
+              <button v-if="st.phones.length > 1" role="menuitem" class="danger" @click="phoneOff(); closeMenus()"><b>断开全部机位</b></button>
             </div>
           </div>
           <button class="ctl" title="输会议室大屏上的投屏码，把会议室拉进这场会" @click.stop="roomInviteOpen = true">
@@ -1119,6 +1234,36 @@ video.mirror{transform:scaleX(-1)}
 .layer:hover .lh,.layer.sel .lh,.layer:focus-within .lh{display:block}
 .ltools{position:absolute;left:10px;top:10px;display:flex;gap:6px;z-index:2}
 .ltools .btn{background:rgba(16,21,28,.85);backdrop-filter:blur(4px)}
+/* OBS 风格场景图层面板 */
+.obs-panel{position:absolute;right:12px;top:12px;width:276px;max-height:calc(100% - 24px);display:flex;flex-direction:column;background:rgba(20,23,29,.92);border:1px solid var(--m-line);border-radius:14px;backdrop-filter:blur(10px);box-shadow:0 12px 32px rgba(0,0,0,.55);z-index:5;overflow:visible}
+.obs-h{display:flex;align-items:center;gap:6px;padding:10px 10px 10px 12px;border-bottom:1px solid var(--m-line)}
+.obs-h strong{flex:1;font-size:13px}
+.obs-add-wrap{position:relative}
+.obs-add-menu{position:absolute;right:0;top:calc(100% + 6px);width:210px;padding:5px;border-radius:12px;background:var(--m-raise);border:1px solid var(--m-line);box-shadow:0 12px 28px rgba(0,0,0,.55);display:flex;flex-direction:column;gap:2px;z-index:8}
+.obs-add-menu button{display:flex;flex-direction:column;align-items:flex-start;padding:7px 9px;border:0;border-radius:8px;background:transparent;color:var(--m-fg);font:inherit;text-align:left;cursor:pointer}
+.obs-add-menu button:hover{background:#2a2f38}
+.obs-add-menu b{font-size:12.5px;font-weight:600}
+.obs-add-menu span{font-size:11px;color:var(--m-muted)}
+.obs-list{max-height:200px;overflow-y:auto;padding:6px;display:flex;flex-direction:column;gap:3px}
+.obs-empty{margin:10px 6px;font-size:12px;color:var(--m-muted);line-height:1.5;text-align:center}
+.obs-row{display:flex;align-items:center;gap:6px;padding:5px 6px;border-radius:8px;cursor:pointer;font-size:12.5px}
+.obs-row:hover{background:rgba(255,255,255,.05)}
+.obs-row.sel{background:rgba(163,41,49,.22);box-shadow:inset 0 0 0 1px rgba(163,41,49,.55)}
+.obs-row.hid{opacity:.45}
+.obs-tag{flex:none;width:20px;height:20px;border-radius:5px;background:rgba(255,255,255,.1);color:var(--gold);font-style:normal;font-size:11px;font-weight:700;display:flex;align-items:center;justify-content:center}
+.obs-nm{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.obs-ic{border:0;background:transparent;color:var(--m-muted);width:22px;height:22px;border-radius:5px;cursor:pointer;font-size:12px;padding:0;flex:none}
+.obs-ic:hover{background:rgba(255,255,255,.1);color:var(--m-fg)}
+.obs-prop{padding:10px;border-top:1px solid var(--m-line);display:flex;flex-direction:column;gap:8px}
+.obs-prop textarea,.obs-sel{width:100%;padding:7px 9px;border-radius:8px;border:1px solid var(--m-line);background:#0f1217;color:var(--m-fg);font:inherit;font-size:12.5px;resize:none}
+.obs-row-ctl{display:flex;flex-wrap:wrap;align-items:center;gap:6px}
+.obs-rng{display:flex;align-items:center;gap:8px;font-size:12px;color:var(--m-muted)}
+.obs-rng input{flex:1;accent-color:var(--brand)}
+.mc-menu{width:310px}
+.mc-row{display:flex;align-items:center;gap:6px;padding:7px 10px;border-radius:9px;background:rgba(255,255,255,.03);margin:2px 0}
+.mc-info{flex:1;min-width:0;display:flex;flex-direction:column;gap:1px}
+.mc-info b{font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.mc-info span{font-size:11.5px;color:var(--m-muted)}
 
 /* 弹幕 */
 .dm-layer{position:absolute;inset:0;overflow:hidden;pointer-events:none;z-index:3}
