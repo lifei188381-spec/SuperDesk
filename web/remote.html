@@ -276,11 +276,13 @@
     <!-- 剪贴板：发送 / 取回，以及最近传过的内容（点一条可以再发一次）；客户端里还有文件传输 -->
     <span class="tb-more">
       <button id="r-clip" data-pop="r-clip-pop" aria-haspopup="true" aria-expanded="false" title="剪贴板、文件传输"><svg class="tb-i" viewBox="0 0 24 24"><rect x="6" y="4.5" width="12" height="16" rx="2"/><path d="M9.5 4.5V4a1.5 1.5 0 0 1 1.5-1.5h2A1.5 1.5 0 0 1 14.5 4v.5M9 10h6M9 13.5h6M9 17h3.5"/></svg>剪贴板 ▾</button>
-      <div id="r-clip-pop" class="tb-pop right" hidden>
-        <button id="r-ft" type="button" data-shut title="文件传输（本机和远端各一栏，可传文件和文件夹）" hidden><svg class="mi" viewBox="0 0 24 24"><path d="M3 7.5a2 2 0 0 1 2-2h4l2 2.2h8a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><path d="M12 16v-5M9.8 13l2.2-2.2 2.2 2.2"/></svg>文件传输…</button>
-        <button id="r-paste" title="把本机剪贴板里的内容（文字、图片、文件）放进远端的剪贴板，然后在远端粘贴">本机剪贴板 → 远端</button>
-        <button id="r-copy" title="把远端剪贴板里的内容取回到本机的剪贴板">远端剪贴板 → 本机</button>
-        <label class="clip-auto" id="r-clip-auto-row" hidden title="连上之后两边一复制就同步到对方的剪贴板（连上之前就在剪贴板里的内容不自动发，要发点上面的按钮；本机复制的 200 MB 以内的文件也直接传过去）；同时开着几个远控窗口时只提示，点一下发到当前窗口的设备。关掉后本机复制了只提示、不自动发"><input type="checkbox" id="r-clip-auto"> 复制后自动同步</label>
+      <div id="r-clip-pop" class="tb-pop right clip-pop" hidden>
+        <button id="r-ft" type="button" data-shut title="文件传输（本机和远端各一栏，可传文件和文件夹）" hidden><svg class="mi" viewBox="0 0 24 24"><path d="M3 7.5a2 2 0 0 1 2-2h4l2 2.2h8a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><path d="M12 16v-5M9.8 13l2.2-2.2 2.2 2.2"/></svg><span>文件传输…</span><span class="arr" aria-hidden="true">›</span></button>
+        <div class="clip-acts">
+          <button id="r-paste" type="button" title="把本机剪贴板里的内容（文字、图片、文件）放进远端的剪贴板，然后在远端粘贴"><svg class="mi" viewBox="0 0 24 24"><path d="M12 19V5M6.5 10.5 12 5l5.5 5.5"/></svg>发到远端</button>
+          <button id="r-copy" type="button" title="把远端剪贴板里的内容取回到本机的剪贴板"><svg class="mi" viewBox="0 0 24 24"><path d="M12 5v14M6.5 13.5 12 19l5.5-5.5"/></svg>取回本机</button>
+        </div>
+        <label class="clip-auto" id="r-clip-auto-row" hidden title="连上之后两边一复制就同步到对方的剪贴板（连上之前就在剪贴板里的内容不自动发，要发点上面的按钮；本机复制的 200 MB 以内的文件也直接传过去）；同时开着几个远控窗口时只提示，点一下发到当前窗口的设备。关掉后本机复制了只提示、不自动发"><span>复制后自动同步</span><input type="checkbox" id="r-clip-auto"></label>
         <div id="r-clip-files" hidden></div>
         <div class="clip-cap">最近</div>
         <div id="r-clip-list"><div class="clip-empty">还没有传过内容</div></div>

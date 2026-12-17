@@ -324,6 +324,11 @@ async fn push(device: String, args: Value) -> Result<Value, String> {
     for p in files.iter().take(500) {
         let (Some(parent), Some(name)) = (p.parent(), p.file_name()) else { continue };
         let md = tokio::fs::metadata(p).await.map_err(|e| format!("读不了 {}：{e}", p.display()))?;
+        if md.is_dir() {
+            let _ = tokio::fs::read_dir(p).await.map_err(|e| format!("打不开 {}：{e}", p.display()))?;
+        } else {
+            let _ = tokio::fs::File::open(p).await.map_err(|e| format!("打不开 {}：{e}", p.display()))?;
+        }
         items.push((parent.to_string_lossy().to_string(), name.to_string_lossy().to_string(), md.is_dir(), if md.is_dir() { 0 } else { md.len() }));
     }
     if items.is_empty() {

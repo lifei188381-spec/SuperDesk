@@ -759,6 +759,14 @@ impl<'clipboard> Set<'clipboard> {
 			return Err(Error::ConversionFailure);
 		}
 
+		// SuperDesk 本地补丁：Windows 写入 CF_HDROP 前必须先 EmptyClipboard 清空旧格式并取得剪贴板所有权，
+		// 否则旧剪贴板内容（文字/图片等）会残留或导致 SetClipboardData 无效，远端无法粘贴文件
+		if let Err(e) = clipboard_win::raw::empty() {
+			return Err(Error::unknown(format!(
+				"Failed to empty the clipboard. Got error code: {e}"
+			)));
+		}
+
 		// Add space for the final null character
 		data_len += std::mem::size_of::<u16>();
 
@@ -783,6 +791,22 @@ impl<'clipboard> Set<'clipboard> {
 			if SetClipboardData(CF_HDROP.into(), h_global as HANDLE).failure() {
 				GlobalFree(h_global);
 				return Err(last_error("SetClipboardData failed with error"));
+			}
+
+			// SuperDesk 本地补丁：同时写入 Preferred DropEffect = DROPEFFECT_COPY (1)，
+			// 确保 Windows 资源管理器、桌面及第三方应用明确按“复制”方式粘贴文件
+			if let Some(fmt) = clipboard_win::register_format("Preferred DropEffect") {
+				if let Ok(h_eff) = global_alloc(std::mem::size_of::<u32>()) {
+					if let Ok(p_eff) = global_lock(h_eff) {
+						(p_eff as *mut u32).write(1u32);
+						global_unlock_checked(h_eff);
+						if SetClipboardData(fmt.get(), h_eff as HANDLE).failure() {
+							GlobalFree(h_eff);
+						}
+					} else {
+						GlobalFree(h_eff);
+					}
+				}
 			}
 		}
 

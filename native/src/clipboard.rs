@@ -92,13 +92,30 @@ fn board() -> Result<arboard::Clipboard, String> {
     arboard::Clipboard::new().map_err(|e| format!("打不开剪贴板：{e}"))
 }
 
+fn is_readable(p: &std::path::Path) -> bool {
+    if p.is_dir() {
+        std::fs::read_dir(p).is_ok()
+    } else {
+        std::fs::File::open(p).is_ok()
+    }
+}
+
 /// 读出剪贴板里现在是什么。优先级：文件 > 文字 > 图片
 /// （从 Office 里复制文字时剪贴板里往往也附带一张图片，这时要的是文字；在访达 / 资源管理器里复制文件时也会附带图标和文件名）
 pub fn read() -> Content {
     let Ok(mut c) = board() else { return Content::Empty };
     if let Ok(files) = c.get().file_list() {
         if !files.is_empty() {
-            return Content::Files(files);
+            let readable: Vec<PathBuf> = files.into_iter().filter(|p| is_readable(p)).collect();
+            if !readable.is_empty() {
+                return Content::Files(readable);
+            }
+            // 剪贴板里有文件路径但本程序无权读取（如 macOS 微信/QQ 沙盒 ~/Library/Containers/... 里的图片临时文件）：
+            // 直接回退从剪贴板内存读图片，避免塞进文件传输队列刷出一堆“打不开”失败记录
+            if let Some(Ok((png, w, h))) = read_image() {
+                return Content::Image(png, w, h);
+            }
+            return Content::Empty;
         }
     }
     if let Ok(s) = c.get_text() {

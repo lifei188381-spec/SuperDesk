@@ -107,7 +107,6 @@ function askPass(d, mode, view) {
   dd = dialog.create({
     title: `连接“${d.title || d.name || fmtCode(d.id)}”`, showIcon: false, positiveText: view ? '观看' : '连接', negativeText: '取消',
     content: () => h('div', { class: 'ask' }, [
-      h('p', '请输入那台设备 SuperDesk 首页上显示的验证码，或它设置的固定密码（同账号的设备也要输）。网页端不记密码，密码只在浏览器和那台设备之间核对，不经过服务器。'),
       h(NInput, {
         value: v.value, 'onUpdate:value': (x) => { v.value = x; }, autofocus: true, type: 'password', showPasswordOn: 'click', placeholder: '验证码或固定密码',
         inputProps: { autocomplete: 'off', autocapitalize: 'off', spellcheck: false }, onKeydown: (e) => { if (e.key === 'Enter') go(); },

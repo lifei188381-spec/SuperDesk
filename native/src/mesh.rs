@@ -1363,12 +1363,20 @@ pub fn state() -> Value {
 struct ActiveMeshNets {
     virt: Option<Net>,
     routed: Vec<Net>,
+    at: Option<Instant>,
 }
 
 static ACTIVE_NETS: std::sync::OnceLock<std::sync::RwLock<ActiveMeshNets>> = std::sync::OnceLock::new();
 
 fn active_nets_lock() -> &'static std::sync::RwLock<ActiveMeshNets> {
     ACTIVE_NETS.get_or_init(|| std::sync::RwLock::new(ActiveMeshNets::default()))
+}
+
+fn ensure_active_nets_fresh() {
+    let fresh = active_nets_lock().read().ok().and_then(|g| g.at).is_some_and(|t| t.elapsed() < Duration::from_secs(5));
+    if !fresh {
+        update_active_nets(&state());
+    }
 }
 
 fn parse_cidr_simple(s: &str) -> Option<Net> {
@@ -1383,7 +1391,7 @@ fn parse_cidr_simple(s: &str) -> Option<Net> {
 
 fn extract_active_nets(v: &Value) -> ActiveMeshNets {
     if v["on"] != true || v["stale"] == true {
-        return ActiveMeshNets::default();
+        return ActiveMeshNets { virt: None, routed: Vec::new(), at: Some(Instant::now()) };
     }
     let virt = v["ip"]
         .as_str()
@@ -1405,7 +1413,7 @@ fn extract_active_nets(v: &Value) -> ActiveMeshNets {
             }
         }
     }
-    ActiveMeshNets { virt, routed }
+    ActiveMeshNets { virt, routed, at: Some(Instant::now()) }
 }
 
 fn update_active_nets(v: &Value) {
@@ -1418,18 +1426,22 @@ fn update_active_nets(v: &Value) {
 /// 本机当前正经由组网虚拟网卡路由出去的网段（组网虚拟网段 + 已生效的远端路由）。
 /// 用于远控控制端过滤对端候选，避免 WebRTC 套娃走组网虚拟网卡（不会包含本机真实物理局域网）。
 pub fn active_cidrs() -> Vec<String> {
-    extract_active_nets(&state()).routed.into_iter().map(|n| n.to_string()).collect()
+    let v = state();
+    update_active_nets(&v);
+    extract_active_nets(&v).routed.into_iter().map(|n| n.to_string()).collect()
 }
 
 /// 该 IP 是否属于本机当前已启用的组网虚拟网卡网段（如 10.126.0.0/16）。
 /// 用于过滤本端上报的虚拟网卡 host 候选，绝不涉及物理局域网。
 pub fn is_mesh_virtual_ip(ip: Ipv4Addr) -> bool {
+    ensure_active_nets_fresh();
     active_nets_lock().read().ok().and_then(|g| g.virt).is_some_and(|n| n.contains(ip))
 }
 
 /// 该 IP 是否落在当前本机经由组网虚拟网卡路由出去的网段内（虚拟网段 + 已接管的远端路由）。
-/// 用于过滤对端发来的非中继候选，防止远控 / 隧道套娃走组网。
+/// 用于过滤对端发来的非中继候选，防止远控 / 隧道 / 文件传输套娃走组网。
 pub fn is_mesh_routed_ip(ip: Ipv4Addr) -> bool {
+    ensure_active_nets_fresh();
     active_nets_lock().read().ok().is_some_and(|g| g.routed.iter().any(|n| n.contains(ip)))
 }
 

@@ -48,9 +48,8 @@ async function askPeer() {
       <form style="margin-top:12px" @submit.prevent="ok">
         <n-input ref="inp" v-model:value="pass" type="password" show-password-on="click" placeholder="那台设备的验证码或固定密码" :input-props="{ autocomplete: 'off', spellcheck: false }" @keydown.enter.prevent="ok" />
         <n-checkbox v-model:checked="remember" style="margin-top:10px">记住密码</n-checkbox>
-        <p class="err">{{ err }}</p>
-        <p v-if="st.passAsk && st.passAsk.askPeer" style="margin:0 0 8px"><n-button text type="primary" @click="askPeer">不知道密码？请对方同意</n-button></p>
-        <div class="muted" style="font-size:12px;line-height:1.6">验证码在那台设备的 SuperDesk 首页上；人不在跟前时用它的固定密码（在那台设备的“设置 → 来访验证”里设）。密码只在本机和那台设备之间核对，不经过服务器。</div>
+        <p v-if="err" class="err" style="margin:8px 0 0">{{ err }}</p>
+        <p v-if="st.passAsk && st.passAsk.askPeer" style="margin:10px 0 0"><n-button text type="primary" @click="askPeer">不知道密码？请对方同意</n-button></p>
       </form>
       <template #footer>
         <div class="row">

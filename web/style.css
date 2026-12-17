@@ -27,9 +27,10 @@ body {
 #v-login { justify-content: center; }
 
 input, select, textarea, button { font: inherit; color: inherit; }
-input, textarea, select {
+input:not([type=checkbox]):not([type=radio]):not([type=range]), textarea, select {
   width: 100%; background: #0f1319; border: 1px solid var(--line); border-radius: 9px; padding: 9px 11px; outline: none;
 }
+input[type=checkbox], input[type=radio] { width: auto; padding: 0; accent-color: var(--accent); cursor: pointer; }
 input:focus, textarea:focus, select:focus { border-color: var(--accent); }
 textarea { resize: vertical; font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 12px; }
 label { display: flex; flex-direction: column; gap: 5px; font-size: 13px; color: var(--muted); }
@@ -169,20 +170,52 @@ html.extend #bar, html.extend #bar-handle { display: none !important; }
 :root[data-theme="light"] .bar .tb-more > button:not(.primary):hover { background: rgba(15,23,42,.07); }
 .bar button.ico { width: 28px; height: 28px; padding: 0; display: grid; place-items: center; }
 .bar button.ico svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
-.clip-cap { margin-top: 4px; padding: 5px 4px 0; border-top: 1px solid var(--line); color: var(--muted); font-size: 11.5px; }
-.clip-empty { padding: 4px; color: var(--muted); font-size: 12px; }
-.clip-it { display: flex; align-items: center; gap: 7px; padding: 5px 6px; border-radius: 7px; cursor: pointer; font-size: 12.5px; }
+/* 剪贴板下拉面板（重构紧凑卡片布局，兼容深浅主题） */
+.bar #r-clip-pop.clip-pop { width: 272px; padding: 10px; gap: 8px; border-radius: 10px; }
+.bar #r-clip-pop > #r-ft {
+  display: flex; align-items: center; gap: 8px; width: 100%; height: 34px; padding: 0 10px;
+  border-radius: 8px; border: 1px solid var(--line); background: #1e242d; color: var(--text);
+  font-size: 12.5px; font-weight: 500;
+}
+.bar #r-clip-pop > #r-ft .mi { width: 15px; height: 15px; flex: none; color: var(--muted); }
+.bar #r-clip-pop > #r-ft .arr { margin-left: auto; color: var(--muted); font-size: 15px; line-height: 1; }
+.bar #r-clip-pop > #r-ft:hover { background: #262e3a; }
+.bar #r-clip-pop .clip-acts { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+.bar #r-clip-pop .clip-acts button {
+  display: flex; align-items: center; justify-content: center; gap: 5px;
+  width: 100%; height: 32px; padding: 0 8px; border-radius: 8px;
+  border: 1px solid var(--line); background: rgba(255,255,255,.04); color: var(--text); font-size: 12.5px;
+}
+.bar #r-clip-pop .clip-acts button .mi { width: 13px; height: 13px; flex: none; stroke: currentColor; fill: none; stroke-width: 1.9; stroke-linecap: round; stroke-linejoin: round; }
+.bar #r-clip-pop .clip-acts button:hover { background: rgba(255,255,255,.09); }
+.clip-auto {
+  display: flex; flex-direction: row; align-items: center; justify-content: space-between;
+  gap: 8px; padding: 4px 2px 2px; font-size: 12.5px; color: var(--text); cursor: pointer; user-select: none;
+}
+.clip-auto input[type=checkbox] { width: 15px; height: 15px; margin: 0; flex: none; }
+#r-clip-files { display: flex; flex-direction: column; gap: 6px; }
+.clip-fl {
+  padding: 9px 10px; border: 1px solid var(--line); border-radius: 8px;
+  background: rgba(255,255,255,.03); font-size: 12px; display: flex; flex-direction: column; gap: 4px;
+}
+.clip-fl > div:first-child { font-weight: 500; color: var(--text); font-size: 12.5px; }
+.clip-fl .nm { color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }
+.bar #r-clip-pop .clip-fl button {
+  width: 100%; height: 30px; margin-top: 4px; border-radius: 7px; font-size: 12px; font-weight: 500;
+  background: var(--accent); border-color: var(--accent); color: #fff;
+}
+.bar #r-clip-pop .clip-fl button:hover { background: var(--accent-2); border-color: var(--accent-2); }
+.clip-cap { margin-top: 2px; padding: 8px 2px 0; border-top: 1px solid var(--line); color: var(--muted); font-size: 11.5px; font-weight: 500; }
+.clip-empty { padding: 8px 2px 2px; color: var(--muted); font-size: 12px; text-align: center; }
+.clip-it { display: flex; align-items: center; gap: 7px; padding: 6px; border-radius: 7px; cursor: pointer; font-size: 12.5px; }
 .clip-it:hover { background: #232a34; }
-.clip-it .dir { flex: none; color: var(--muted); font-size: 11px; }
+.clip-it .dir {
+  flex: none; color: var(--muted); font-size: 10.5px; padding: 1px 5px;
+  border-radius: 4px; background: rgba(255,255,255,.07);
+}
 .clip-it .txt { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-#r-clip-list { max-height: 240px; overflow-y: auto; }
-.clip-it .th { flex: none; width: 46px; height: 30px; object-fit: cover; border-radius: 4px; background: #0d1015; }
-.clip-auto { display: flex; align-items: center; gap: 6px; padding: 2px 4px; font-size: 12px; color: var(--muted); cursor: pointer; }
-.clip-auto input { margin: 0; }
-#r-clip-files { display: flex; flex-direction: column; gap: 5px; }
-.clip-fl { padding: 6px; border: 1px solid var(--line); border-radius: 8px; font-size: 12px; }
-.clip-fl .nm { color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin: 2px 0 5px; }
-.clip-fl button { width: 100%; }
+#r-clip-list { max-height: 220px; overflow-y: auto; display: flex; flex-direction: column; gap: 2px; }
+.clip-it .th { flex: none; width: 42px; height: 28px; object-fit: cover; border-radius: 4px; background: #0d1015; }
 .bar:has(.tb-pop:not([hidden])) { overflow: visible; }
 .bar #hud-ico { background: none; padding: 5px 4px; }
 .bar .tb-drag { flex: 1 1 12px; align-self: stretch; min-width: 12px; }
@@ -531,11 +564,10 @@ html:not(.mobile) .bar:has(#r-tabs:not([hidden])) { border-bottom: 2px solid var
 .bar .tb-pop.menu .tb-sec + .tb-sec { margin-top: 5px; padding-top: 5px; border-top: 1px solid var(--line); }
 .bar .tb-pop.menu .tb-sec:not(:has(> button:not([hidden]))) { display: none; }
 .bar .tb-pop.menu .tb-cap { padding: 2px 8px 3px; }
-.bar .tb-pop.menu .tb-sec > button, .bar #r-clip-pop > #r-ft { display: flex; align-items: center; gap: 9px; width: 100%; height: 30px; padding: 0 8px; border: 0; background: transparent; }
+.bar .tb-pop.menu .tb-sec > button { display: flex; align-items: center; gap: 9px; width: 100%; height: 30px; padding: 0 8px; border: 0; background: transparent; }
 .bar .tb-pop.menu .tb-sec > button:hover { background: #232a34; }
 .bar .tb-pop.menu .tb-sec > button[hidden], .bar #r-clip-pop > #r-ft[hidden] { display: none; }
 .bar .tb-pop.menu .tb-sec > button.on { color: var(--accent); }
-.bar #r-clip-pop > #r-ft { border: 1px solid var(--line); background: #1e242d; }
 /* 键盘操作时看得见焦点在哪 */
 .bar button:focus-visible, .bar select:focus-visible, .bar input:focus-visible { outline: 2px solid var(--gold); outline-offset: 1px; }
 /* “画质”“输入”这类设置下拉里分段：和“更多”菜单一个样子（段名 + 段间细线），每一项的名称前带图标 */
@@ -717,8 +749,12 @@ html:not(.mobile) .bar:has(#r-tabs:not([hidden])) { border-bottom: 2px solid var
 :root[data-theme="light"] #hud-ico .lan { color: #15803d; }
 :root[data-theme="light"] #hud-ico .relay { color: #b45309; }
 :root[data-theme="light"] .bar .tb-pop.menu .tb-sec > button:hover { background: #eef2f7; }
-:root[data-theme="light"] .bar #r-clip-pop > #r-ft { background: #f1f5f9; border-color: var(--line); color: var(--text); }
-:root[data-theme="light"] .bar #r-clip-pop > #r-ft:hover { background: #e2e8f0; }
+:root[data-theme="light"] .bar #r-clip-pop > #r-ft { background: #f8fafc; border-color: var(--line); color: var(--text); }
+:root[data-theme="light"] .bar #r-clip-pop > #r-ft:hover { background: #eef2f7; }
+:root[data-theme="light"] .bar #r-clip-pop .clip-acts button { background: #f8fafc; border-color: var(--line); color: var(--text); }
+:root[data-theme="light"] .bar #r-clip-pop .clip-acts button:hover { background: #eef2f7; }
+:root[data-theme="light"] .bar #r-clip-pop .clip-fl { background: #f8fafc; border-color: var(--line); }
+:root[data-theme="light"] .clip-it .dir { background: rgba(15, 23, 42, .06); }
 :root[data-theme="light"] #r-tabs button.on .ic { color: #b45309; }
 :root[data-theme="light"] #r-tabs button.on .res { color: #64748b; }
 :root[data-theme="light"] #hud { background: #ffffff; color: #181c24; border: 1px solid var(--line); box-shadow: 0 12px 30px rgba(15, 23, 42, .15); }

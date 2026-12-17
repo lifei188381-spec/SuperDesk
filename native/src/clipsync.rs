@@ -233,6 +233,9 @@ pub async fn serve(dc: Arc<dyn DataChannel>) {
                         g.own = seq;
                     })
                 };
+                if let Err(e) = &r {
+                    log::warn!("写入远端剪贴板文件失败：{e}");
+                }
                 say(&dc, json!({ "t": "ack", "id": m["id"], "ok": r.is_ok(), "msg": r.err() })).await;
             }
             _ => {}
