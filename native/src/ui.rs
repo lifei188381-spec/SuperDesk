@@ -1342,6 +1342,43 @@ async fn meet_annotate_mode(app: tauri::AppHandle, visible: bool, draw: bool) ->
     Ok(())
 }
 
+/// 会议主窗口展开/收起右侧栏时，向外扩展或还原窗口宽度（不挤压视频主画面）
+#[tauri::command]
+fn meet_side_resize(app: tauri::AppHandle, delta: f64) -> R<()> {
+    let Some(w) = app.get_webview_window("meet") else {
+        return Ok(());
+    };
+    if w.is_maximized().unwrap_or(false) || w.is_fullscreen().unwrap_or(false) {
+        return Ok(());
+    }
+    let sf = w.scale_factor().unwrap_or(1.0).max(1.0);
+    let Ok(pos) = w.outer_position() else { return Ok(()); };
+    let Ok(sz) = w.inner_size() else { return Ok(()); };
+    let cur_x = pos.x as f64 / sf;
+    let cur_y = pos.y as f64 / sf;
+    let cur_w = sz.width as f64 / sf;
+    let cur_h = sz.height as f64 / sf;
+    let (mx, _my, mw, _mh) = w
+        .current_monitor()
+        .ok()
+        .flatten()
+        .map(|m| {
+            let msf = m.scale_factor().max(1.0);
+            (m.position().x as f64 / msf, m.position().y as f64 / msf, m.size().width as f64 / msf, m.size().height as f64 / msf)
+        })
+        .unwrap_or_else(|| primary_work_rect(&app));
+    let new_w = (cur_w + delta).clamp(720.0, (mw - 16.0).max(720.0));
+    let mut new_x = cur_x;
+    if delta > 0.0 && cur_x + new_w > mx + mw - 8.0 {
+        new_x = (mx + mw - new_w - 8.0).max(mx + 8.0);
+    }
+    let _ = w.set_size(tauri::LogicalSize::new(new_w, cur_h));
+    if (new_x - cur_x).abs() > 1.0 {
+        let _ = w.set_position(tauri::LogicalPosition::new(new_x, cur_y));
+    }
+    Ok(())
+}
+
 /// 用户在关闭确认弹窗里选择“停止共享并离开会议”后，强制关闭会议窗口
 #[tauri::command]
 fn meet_force_close(app: tauri::AppHandle) -> R<()> {
@@ -2082,7 +2119,7 @@ pub fn run() -> anyhow::Result<()> {
             ident_forget, mesh_state, mesh_helper_install, set_net_subnets, set_net_route, pass_check, pass_set, open_files, ft_state, ft_ls, ft_mkdir, ft_send, ft_cancel, ft_pause, ft_clear, ft_test_report, ft_places,
             open_term, term_state, term_send, term_input, term_clip, term_test_report, set_term_policy, ice_extra_get, ice_extra_set, servers_extra_get, servers_extra_set, set_lock_policy, set_wall_share, tunnels_in, set_privacy_policy, set_host_option, display_guard, set_privacy_look, privacy_preview, set_ui_theme,
             open_meet, meet_targets, meet_share, meet_stop, meet_server, meet_auth, room_ticket, room_claim_code, room_mode, room_enter, room_exit,
-            meet_float_enter, meet_float_exit, meet_float_resize, meet_float_sync, meet_float_get_state, meet_float_action, meet_chat_mode, meet_annotate_mode, meet_force_close
+            meet_float_enter, meet_float_exit, meet_float_resize, meet_float_sync, meet_float_get_state, meet_float_action, meet_chat_mode, meet_annotate_mode, meet_side_resize, meet_force_close
         ])
         .setup(|app| {
             crate::tunnel_client::start();

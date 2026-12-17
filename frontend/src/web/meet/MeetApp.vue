@@ -152,6 +152,7 @@ const copied = ref(false), pinned = ref(''), page = ref(0);
 const view = ref((() => { try { return localStorage.getItem('sd_meet_view') === 'speaker' ? 'speaker' : 'gallery'; } catch (e) { return 'gallery'; } })());
 function setView(v) { view.value = v; pinned.value = ''; try { localStorage.setItem('sd_meet_view', v); } catch (e) {} }
 function toggleSide(tab) {
+  const prev = sideOpen.value;
   if (tab) {
     if (sideOpen.value && sideTab.value === tab) sideOpen.value = false;
     else { sideTab.value = tab; sideOpen.value = true; }
@@ -159,6 +160,9 @@ function toggleSide(tab) {
     sideOpen.value = !sideOpen.value;
   }
   openChat(sideOpen.value && sideTab.value === 'chat');
+  if (inClient && st.phase === 'room' && sideOpen.value !== prev) {
+    tauriInvoke('meet_side_resize', { delta: sideOpen.value ? 340 : -340 })?.catch?.(() => {});
+  }
 }
 function setSideTab(tab) { sideTab.value = tab; openChat(sideOpen.value && tab === 'chat'); }
 const panel = computed(() => (sideOpen.value ? sideTab.value : ''));
@@ -1703,8 +1707,12 @@ onBeforeUnmount(() => {
 :root[data-theme="light"] .modal{box-shadow:0 12px 32px rgba(15,23,42,.14)}
 :root[data-theme="light"] .menu>button:hover,
 :root[data-theme="light"] .obs-add-menu button:hover{background:#eef1f6}
-:root[data-theme="light"] .seg button.on,
+:root[data-theme="light"] .seg{background:#eef1f6}
+:root[data-theme="light"] .seg button.on{background:#ffffff;color:#181c24;box-shadow:0 1px 2px rgba(15,23,42,.1)}
 :root[data-theme="light"] .emo-tabs button.on{background:#e7ecf3;color:#181c24}
+:root[data-theme="light"] .wb-bar{background:rgba(255,255,255,.95);color:#181c24;box-shadow:0 6px 20px rgba(15,23,42,.12)}
+:root[data-theme="light"] .wb-dot{border-color:rgba(15,23,42,.2)}
+:root[data-theme="light"] .wb-dot.on{border-color:#181c24}
 :root[data-theme="light"] .pill:hover{border-color:#b8c2d0}
 :root[data-theme="light"] .tile{background:#e8edf4}
 :root[data-theme="light"] .avatar,
