@@ -55,6 +55,7 @@ const IC = {
   panel: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M15 4v16"/>',
   pen: '<path d="M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"/>',
   board: '<rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20l2-4M16 20l-2-4M7.5 11.5l2.5-2.5 2.5 2 3.5-3.5"/>',
+  pin: '<path d="M12 17v5M9 4h6l-1 6 3 3H7l3-3z"/>',
 };
 const isMac = !!(EMB && EMB.tb === 'mac');
 const closeWin = () => { try { window.__TAURI__.window.getCurrentWindow().close(); } catch (e) { window.close(); } };
@@ -505,12 +506,83 @@ let scrIdleTimer = 0;
 function bumpScrUi() {
   scrIdle.value = false;
   clearTimeout(scrIdleTimer);
+  clearTimeout(stageFullTimer);
+  clearTimeout(fsBarTimer);
+  clearTimeout(fsSideTimer);
   if (scrFull.value) scrIdleTimer = setTimeout(() => { scrIdle.value = true; }, 2600);
 }
+// 页内全屏（沉浸舞台模式）：只看舞台区，底部功能区与右侧聊天栏鼠标移至边缘悬浮唤出、移出自动隐藏；右侧栏可固定显示
+const stageFull = ref(false);
+const stageFullIdle = ref(false);
+const fsBarOpen = ref(false);
+const fsSideOpen = ref(false);
+const fsSidePinned = ref(false);
+let stageFullTimer = 0;
+let fsBarTimer = 0;
+let fsSideTimer = 0;
+function bumpStageFullUi() {
+  stageFullIdle.value = false;
+  clearTimeout(stageFullTimer);
+  if (stageFull.value) stageFullTimer = setTimeout(() => { stageFullIdle.value = true; }, 2400);
+}
+function onFsBarEnter() {
+  clearTimeout(fsBarTimer);
+  fsBarOpen.value = true;
+}
+function onFsBarLeave() {
+  clearTimeout(fsBarTimer);
+  if (menu.value) return;
+  fsBarTimer = setTimeout(() => { if (!menu.value) fsBarOpen.value = false; }, 340);
+}
+function onFsSideEnter() {
+  clearTimeout(fsSideTimer);
+  fsSideOpen.value = true;
+  openChat(sideTab.value === 'chat');
+}
+function onFsSideLeave() {
+  clearTimeout(fsSideTimer);
+  if (fsSidePinned.value || emo.value) return;
+  if (draftEl.value && document.activeElement === draftEl.value) return;
+  fsSideTimer = setTimeout(() => {
+    if (!fsSidePinned.value && !emo.value && document.activeElement !== draftEl.value) {
+      fsSideOpen.value = false;
+      openChat(false);
+    }
+  }, 380);
+}
+function toggleFsSidePin() {
+  fsSidePinned.value = !fsSidePinned.value;
+  if (fsSidePinned.value) {
+    clearTimeout(fsSideTimer);
+    fsSideOpen.value = true;
+  }
+}
+function toggleStageFull() {
+  stageFull.value = !stageFull.value;
+  if (stageFull.value) {
+    closeMenus();
+    fsBarOpen.value = false;
+    fsSideOpen.value = false;
+    bumpStageFullUi();
+  } else {
+    stageFullIdle.value = false;
+    fsBarOpen.value = false;
+    fsSideOpen.value = false;
+    clearTimeout(stageFullTimer);
+    clearTimeout(fsBarTimer);
+    clearTimeout(fsSideTimer);
+  }
+  nextTick(fitBox);
+}
 function onScrKey(e) {
-  if (e.key === 'Escape' && scrFull.value) {
-    e.preventDefault();
-    exitScreenFull();
+  if (e.key === 'Escape') {
+    if (scrFull.value) {
+      e.preventDefault();
+      exitScreenFull();
+    } else if (stageFull.value) {
+      e.preventDefault();
+      toggleStageFull();
+    }
   }
 }
 const scrStyle = computed(() => (scrScale.value > 1 || scrX.value || scrY.value ? { transform: `translate3d(${scrX.value}px, ${scrY.value}px, 0) scale(${scrScale.value})` } : {}));
@@ -587,6 +659,9 @@ async function toggleScreenFull() {
 function exitScreenFull() {
   scrFull.value = false; scrRot.value = false; scrIdle.value = false;
   clearTimeout(scrIdleTimer);
+  clearTimeout(stageFullTimer);
+  clearTimeout(fsBarTimer);
+  clearTimeout(fsSideTimer);
   try { if (document.fullscreenElement) document.exitFullscreen().catch(() => {}); } catch (e) {}
   try { if (screen.orientation && screen.orientation.unlock) screen.orientation.unlock(); } catch (e) {}
   nextTick(fitBox);
@@ -938,6 +1013,9 @@ onBeforeUnmount(() => {
   window.removeEventListener('keydown', onScrKey);
   document.removeEventListener('fullscreenchange', onFsChange);
   clearTimeout(scrIdleTimer);
+  clearTimeout(stageFullTimer);
+  clearTimeout(fsBarTimer);
+  clearTimeout(fsSideTimer);
   if (typeof unFloatAct === 'function') unFloatAct();
   if (typeof unCloseAsk === 'function') unCloseAsk();
   clearInterval(elapsedTimer);
@@ -1097,9 +1175,14 @@ onBeforeUnmount(() => {
       </div>
     </main>
 
-    <!-- 会议中 -->
-    <div v-else class="meet" @click="unlock(); closeMenus()">
-      <header class="top" :data-tauri-drag-region="inClient ? '' : undefined">
+    <!-- 会议中：左右整高分栏，左侧为会议主区（独立顶栏/画面/底栏），右侧栏整体外扩（独立 header/body/footer） -->
+    <div v-else class="meet" :class="{ 'stage-full': stageFull }" @click="unlock(); closeMenus()" @pointermove="stageFull && bumpStageFullUi()">
+      <div class="meet-main">
+      <div v-if="stageFull && isMac" class="dragbar" data-tauri-drag-region></div>
+      <button v-if="stageFull" class="btn sm stage-exit" :class="{ hidden: stageFullIdle, shifted: fsSideOpen || fsSidePinned }" title="退出页内全屏 (Esc)" @click.stop="toggleStageFull">
+        <svg class="ic" viewBox="0 0 24 24" v-html="IC.unfull"></svg><span>退出全屏</span>
+      </button>
+      <header v-show="!stageFull" class="top" :data-tauri-drag-region="inClient ? '' : undefined">
         <div class="t-l" :data-tauri-drag-region="inClient ? '' : undefined">
           <svg v-if="st.settings.lock" class="ic dim" viewBox="0 0 24 24" aria-label="会议已锁定" v-html="IC.lock"></svg>
           <strong class="ttl">{{ st.title }}</strong>
@@ -1113,6 +1196,7 @@ onBeforeUnmount(() => {
             <button :class="{ on: view === 'gallery' }" :aria-pressed="view === 'gallery'" title="画廊视图" @click.stop="setView('gallery')"><svg class="ic" viewBox="0 0 24 24" v-html="IC.grid"></svg></button>
             <button :class="{ on: view === 'speaker' }" :aria-pressed="view === 'speaker'" title="演讲者视图" @click.stop="setView('speaker')"><svg class="ic" viewBox="0 0 24 24" v-html="IC.speaker"></svg></button>
           </div>
+          <button class="icon-btn" :class="{ on: stageFull }" :aria-pressed="stageFull" title="页内全屏（只看舞台区，隐藏顶栏、底栏和侧栏）" @click.stop="toggleStageFull"><svg class="ic" viewBox="0 0 24 24" v-html="IC.full"></svg></button>
           <button class="icon-btn side-tgl" :class="{ on: sideOpen }" :aria-expanded="sideOpen" :title="sideOpen ? '收起侧边栏' : '展开参会者与聊天'" @click.stop="toggleSide()">
             <svg class="ic" viewBox="0 0 24 24" v-html="IC.panel"></svg>
             <b v-if="!sideOpen && sideBadge" class="s-dot">{{ sideBadge > 99 ? '99+' : sideBadge }}</b>
@@ -1303,94 +1387,6 @@ onBeforeUnmount(() => {
             </div>
           </div>
         </section>
-
-        <!-- 统一右侧侧边栏：聊天 + 参会者 + 举手 + 表情 -->
-        <aside v-if="sideOpen" class="side" aria-label="互动与参会者" @click.stop>
-          <div class="sh">
-            <div class="side-tabs" role="tablist">
-              <button role="tab" :aria-selected="sideTab === 'chat'" :class="{ on: sideTab === 'chat' }" @click="setSideTab('chat')">聊天<b v-if="st.unread" class="t-bdg">{{ st.unread > 99 ? '99+' : st.unread }}</b></button>
-              <button role="tab" :aria-selected="sideTab === 'people'" :class="{ on: sideTab === 'people' }" @click="setSideTab('people')">参会者 {{ all.length }}<b v-if="(iAmMod && st.waiting.length) || hands" class="t-bdg">{{ (iAmMod ? st.waiting.length : 0) + hands }}</b></button>
-            </div>
-            <button class="x" aria-label="收起侧边栏" @click="sideOpen = false"><svg class="ic" viewBox="0 0 24 24" v-html="IC.close"></svg></button>
-          </div>
-          <!-- 快捷互动条：举手 + 一键发表情 -->
-          <div class="side-quick">
-            <button class="btn sm" :class="{ pri: st.hand }" @click="toggleHand"><svg class="ic" viewBox="0 0 24 24" v-html="IC.hand"></svg><span>{{ st.hand ? '放下手' : '举手' }}</span></button>
-            <div class="sq-stks">
-              <button v-for="s in STICKERS.slice(0, 6)" :key="s.id" class="sq-stk" :title="s.name" @click="sendStk(s.id)"><img :src="s.src" alt=""></button>
-            </div>
-          </div>
-
-          <template v-if="sideTab === 'people'">
-            <div class="scroll">
-              <template v-if="iAmMod && st.waiting.length">
-                <div class="sub">等候中 · {{ st.waiting.length }}<button v-if="st.waiting.length > 1" class="btn sm" @click="admit()">全部准入</button></div>
-                <ul>
-                  <li v-for="w in st.waiting" :key="w.id">
-                    <span class="av">{{ initial(w.name) }}</span>
-                    <span class="nm">{{ w.name }}</span>
-                    <button class="btn sm pri" @click="admit(w.id)">准入</button>
-                    <button class="btn sm" @click="deny(w.id)">拒绝</button>
-                  </li>
-                </ul>
-                <div class="sub">会议中</div>
-              </template>
-              <ul>
-                <li v-for="t in all" :key="t.id" :class="{ wrap: openRow === t.id }">
-                  <span class="av">{{ initial(t.name) }}</span>
-                  <span class="nm">{{ t.name }}{{ t.me ? '（我）' : '' }}<small v-if="t.host">主持人</small><small v-else-if="t.cohost">联席主持人</small></span>
-                  <button v-if="t.hand && iAmMod && !t.me" class="x" title="放下他的手" aria-label="放下他的手" @click="lowerHand(t.id)"><svg class="ic hand" viewBox="0 0 24 24" v-html="IC.hand"></svg></button>
-                  <svg v-else-if="t.hand" class="ic hand" viewBox="0 0 24 24" aria-label="举着手" v-html="IC.hand"></svg>
-                  <svg class="ic" :class="{ off: t.muted }" viewBox="0 0 24 24" :aria-label="t.muted ? '静音中' : '开着麦'" v-html="t.muted ? IC.micOff : IC.mic"></svg>
-                  <button v-if="iAmMod && !t.me && (iAmHost || !t.muted || (!t.host && !t.cohost))" class="btn sm" :aria-expanded="openRow === t.id" @click="openRow = openRow === t.id ? '' : t.id">管理</button>
-                  <div v-if="openRow === t.id && iAmMod && !t.me" class="acts">
-                    <button v-if="!t.muted" class="btn sm" @click="mutePeer(t.id)">静音</button>
-                    <button v-if="iAmHost || (!t.host && !t.cohost)" class="btn sm" @click="onKick(t)">请出</button>
-                    <button v-if="iAmHost" class="btn sm" @click="setCohost(t.id, !t.cohost)">{{ t.cohost ? '取消联席主持人' : '设为联席主持人' }}</button>
-                    <button v-if="iAmHost" class="btn sm" @click="onGive(t)">转让主持人</button>
-                  </div>
-                </li>
-              </ul>
-            </div>
-            <div v-if="iAmMod" class="host">
-              <button class="btn sm" @click="onMuteAll">全员静音</button>
-              <label><input type="checkbox" :checked="st.settings.allowUnmute" @change="setSetting('allowUnmute', $event.target.checked)"> 允许成员自己解除静音</label>
-              <label><input type="checkbox" :checked="st.settings.muteOnJoin" @change="setSetting('muteOnJoin', $event.target.checked)"> 进入会议时静音</label>
-              <label><input type="checkbox" :checked="st.settings.waiting" @change="setSetting('waiting', $event.target.checked)"> 等候室（放行后才能进）</label>
-              <label><input type="checkbox" :checked="st.settings.lock" @change="setSetting('lock', $event.target.checked)"> 锁定会议（不再进人）</label>
-            </div>
-          </template>
-
-          <template v-else>
-            <div ref="chatBox" class="scroll msgs" aria-live="polite">
-              <p v-if="!st.chat.length" class="empty">暂无消息</p>
-              <div v-for="(m, i) in st.chat" :key="i" class="msg" :class="{ mine: m.me }">
-                <div class="mh">{{ m.me ? '我' : m.name }} <time>{{ hhmm(m.t) }}</time></div>
-                <img v-if="m.sticker && sticker(m.sticker)" class="stk" :src="sticker(m.sticker).src" :alt="sticker(m.sticker).name">
-                <div v-else class="mt sel-text">{{ m.text || '[表情]' }}</div>
-              </div>
-            </div>
-            <div class="composer">
-              <div v-if="emo" class="emo" role="dialog" aria-label="表情">
-                <div class="emo-tabs" role="tablist">
-                  <button role="tab" :aria-selected="emoTab === 'sticker'" :class="{ on: emoTab === 'sticker' }" @click="emoTab = 'sticker'">动态表情</button>
-                  <button role="tab" :aria-selected="emoTab === 'emoji'" :class="{ on: emoTab === 'emoji' }" @click="emoTab = 'emoji'">表情符号</button>
-                </div>
-                <div v-if="emoTab === 'sticker'" class="stk-grid">
-                  <button v-for="s in STICKERS" :key="s.id" :title="s.name" :aria-label="'发送表情：' + s.name" @click="sendStk(s.id)"><img :src="s.src" alt=""></button>
-                </div>
-                <div v-else class="emoji-grid">
-                  <button v-for="e in EMOJI" :key="e" :aria-label="e" @click="putEmoji(e)">{{ e }}</button>
-                </div>
-              </div>
-              <form class="send" @submit.prevent="doSend">
-                <button type="button" class="x" :class="{ on: emo }" aria-label="表情" :aria-expanded="emo" @click="emo = !emo"><svg class="ic" viewBox="0 0 24 24" v-html="IC.smile"></svg></button>
-                <input ref="draftEl" v-model="draft" placeholder="发给所有人" maxlength="500" autocomplete="off" aria-label="消息">
-                <button class="x pri" aria-label="发送" :disabled="!draft.trim()"><svg class="ic" viewBox="0 0 24 24" v-html="IC.send"></svg></button>
-              </form>
-            </div>
-          </template>
-        </aside>
       </div>
 
       <!-- 手机扫码：二维码里是一次性的手机码，5 分钟内有效 -->
@@ -1462,7 +1458,11 @@ onBeforeUnmount(() => {
         </div>
       </div>
 
-      <footer class="bar">
+      <!-- 页内全屏底部与右侧边缘感应热区：鼠标移入自动悬浮唤出功能区和侧边聊天区 -->
+      <div v-if="stageFull && !fsBarOpen" class="fs-hot-b" @pointerenter="onFsBarEnter"></div>
+      <div v-if="stageFull && !fsSideOpen && !fsSidePinned" class="fs-hot-r" @pointerenter="onFsSideEnter"></div>
+
+      <footer v-show="!stageFull || fsBarOpen" class="bar" :class="{ 'fs-float': stageFull }" @pointerenter="stageFull && onFsBarEnter()" @pointerleave="stageFull && onFsBarLeave()">
         <div class="bar-l">
           <div class="ctl-wrap split">
             <button class="ctl" :class="{ off: !micOn }" :disabled="st.micBusy" :title="ph && ph.mic ? '用的是手机的麦克风' : ''" @click.stop="toggleMic">
@@ -1576,6 +1576,104 @@ onBeforeUnmount(() => {
           </div>
         </div>
       </footer>
+      </div>
+
+      <!-- 整体外扩的独立右侧栏（普通模式外扩整高；页内全屏下悬浮唤出，支持固定显示） -->
+      <aside
+        v-if="(!stageFull && sideOpen) || (stageFull && (fsSideOpen || fsSidePinned))"
+        class="side"
+        :class="{ 'fs-float': stageFull, pinned: stageFull && fsSidePinned }"
+        aria-label="互动与参会者"
+        @click.stop
+        @pointerenter="stageFull && onFsSideEnter()"
+        @pointerleave="stageFull && onFsSideLeave()"
+      >
+        <header class="sh" :data-tauri-drag-region="inClient && !stageFull ? '' : undefined">
+          <div class="side-tabs" role="tablist">
+            <button role="tab" :aria-selected="sideTab === 'chat'" :class="{ on: sideTab === 'chat' }" @click="setSideTab('chat')">聊天<b v-if="st.unread" class="t-bdg">{{ st.unread > 99 ? '99+' : st.unread }}</b></button>
+            <button role="tab" :aria-selected="sideTab === 'people'" :class="{ on: sideTab === 'people' }" @click="setSideTab('people')">参会者 {{ all.length }}<b v-if="(iAmMod && st.waiting.length) || hands" class="t-bdg">{{ (iAmMod ? st.waiting.length : 0) + hands }}</b></button>
+          </div>
+          <button v-if="stageFull" class="x" :class="{ on: fsSidePinned }" :title="fsSidePinned ? '取消固定（鼠标移出自动隐藏）' : '固定显示侧边栏'" :aria-pressed="fsSidePinned" @click="toggleFsSidePin"><svg class="ic" viewBox="0 0 24 24" v-html="IC.pin"></svg></button>
+          <button class="x" aria-label="收起侧边栏" @click="stageFull ? (fsSidePinned = false, fsSideOpen = false, openChat(false)) : toggleSide()"><svg class="ic" viewBox="0 0 24 24" v-html="IC.close"></svg></button>
+        </header>
+        <!-- 快捷互动条：举手 + 一键发表情 -->
+        <div class="side-quick">
+          <button class="btn sm" :class="{ pri: st.hand }" @click="toggleHand"><svg class="ic" viewBox="0 0 24 24" v-html="IC.hand"></svg><span>{{ st.hand ? '放下手' : '举手' }}</span></button>
+          <div class="sq-stks">
+            <button v-for="s in STICKERS.slice(0, 6)" :key="s.id" class="sq-stk" :title="s.name" @click="sendStk(s.id)"><img :src="s.src" alt=""></button>
+          </div>
+        </div>
+
+        <template v-if="sideTab === 'people'">
+          <div class="scroll">
+            <template v-if="iAmMod && st.waiting.length">
+              <div class="sub">等候中 · {{ st.waiting.length }}<button v-if="st.waiting.length > 1" class="btn sm" @click="admit()">全部准入</button></div>
+              <ul>
+                <li v-for="w in st.waiting" :key="w.id">
+                  <span class="av">{{ initial(w.name) }}</span>
+                  <span class="nm">{{ w.name }}</span>
+                  <button class="btn sm pri" @click="admit(w.id)">准入</button>
+                  <button class="btn sm" @click="deny(w.id)">拒绝</button>
+                </li>
+              </ul>
+              <div class="sub">会议中</div>
+            </template>
+            <ul>
+              <li v-for="t in all" :key="t.id" :class="{ wrap: openRow === t.id }">
+                <span class="av">{{ initial(t.name) }}</span>
+                <span class="nm">{{ t.name }}{{ t.me ? '（我）' : '' }}<small v-if="t.host">主持人</small><small v-else-if="t.cohost">联席主持人</small></span>
+                <button v-if="t.hand && iAmMod && !t.me" class="x" title="放下他的手" aria-label="放下他的手" @click="lowerHand(t.id)"><svg class="ic hand" viewBox="0 0 24 24" v-html="IC.hand"></svg></button>
+                <svg v-else-if="t.hand" class="ic hand" viewBox="0 0 24 24" aria-label="举着手" v-html="IC.hand"></svg>
+                <svg class="ic" :class="{ off: t.muted }" viewBox="0 0 24 24" :aria-label="t.muted ? '静音中' : '开着麦'" v-html="t.muted ? IC.micOff : IC.mic"></svg>
+                <button v-if="iAmMod && !t.me && (iAmHost || !t.muted || (!t.host && !t.cohost))" class="btn sm" :aria-expanded="openRow === t.id" @click="openRow = openRow === t.id ? '' : t.id">管理</button>
+                <div v-if="openRow === t.id && iAmMod && !t.me" class="acts">
+                  <button v-if="!t.muted" class="btn sm" @click="mutePeer(t.id)">静音</button>
+                  <button v-if="iAmHost || (!t.host && !t.cohost)" class="btn sm" @click="onKick(t)">请出</button>
+                  <button v-if="iAmHost" class="btn sm" @click="setCohost(t.id, !t.cohost)">{{ t.cohost ? '取消联席主持人' : '设为联席主持人' }}</button>
+                  <button v-if="iAmHost" class="btn sm" @click="onGive(t)">转让主持人</button>
+                </div>
+              </li>
+            </ul>
+          </div>
+          <footer v-if="iAmMod" class="side-ft host">
+            <button class="btn sm" @click="onMuteAll">全员静音</button>
+            <label><input type="checkbox" :checked="st.settings.allowUnmute" @change="setSetting('allowUnmute', $event.target.checked)"> 允许成员自己解除静音</label>
+            <label><input type="checkbox" :checked="st.settings.muteOnJoin" @change="setSetting('muteOnJoin', $event.target.checked)"> 进入会议时静音</label>
+            <label><input type="checkbox" :checked="st.settings.waiting" @change="setSetting('waiting', $event.target.checked)"> 等候室（放行后才能进）</label>
+            <label><input type="checkbox" :checked="st.settings.lock" @change="setSetting('lock', $event.target.checked)"> 锁定会议（不再进人）</label>
+          </footer>
+        </template>
+
+        <template v-else>
+          <div ref="chatBox" class="scroll msgs" aria-live="polite">
+            <p v-if="!st.chat.length" class="empty">暂无消息</p>
+            <div v-for="(m, i) in st.chat" :key="i" class="msg" :class="{ mine: m.me }">
+              <div class="mh">{{ m.me ? '我' : m.name }} <time>{{ hhmm(m.t) }}</time></div>
+              <img v-if="m.sticker && sticker(m.sticker)" class="stk" :src="sticker(m.sticker).src" :alt="sticker(m.sticker).name">
+              <div v-else class="mt sel-text">{{ m.text || '[表情]' }}</div>
+            </div>
+          </div>
+          <footer class="side-ft composer">
+            <div v-if="emo" class="emo" role="dialog" aria-label="表情">
+              <div class="emo-tabs" role="tablist">
+                <button role="tab" :aria-selected="emoTab === 'sticker'" :class="{ on: emoTab === 'sticker' }" @click="emoTab = 'sticker'">动态表情</button>
+                <button role="tab" :aria-selected="emoTab === 'emoji'" :class="{ on: emoTab === 'emoji' }" @click="emoTab = 'emoji'">表情符号</button>
+              </div>
+              <div v-if="emoTab === 'sticker'" class="stk-grid">
+                <button v-for="s in STICKERS" :key="s.id" :title="s.name" :aria-label="'发送表情：' + s.name" @click="sendStk(s.id)"><img :src="s.src" alt=""></button>
+              </div>
+              <div v-else class="emoji-grid">
+                <button v-for="e in EMOJI" :key="e" :aria-label="e" @click="putEmoji(e)">{{ e }}</button>
+              </div>
+            </div>
+            <form class="send" @submit.prevent="doSend">
+              <button type="button" class="x" :class="{ on: emo }" aria-label="表情" :aria-expanded="emo" @click="emo = !emo"><svg class="ic" viewBox="0 0 24 24" v-html="IC.smile"></svg></button>
+              <input ref="draftEl" v-model="draft" placeholder="发给所有人" maxlength="500" autocomplete="off" aria-label="消息">
+              <button class="x pri" aria-label="发送" :disabled="!draft.trim()"><svg class="ic" viewBox="0 0 24 24" v-html="IC.send"></svg></button>
+            </form>
+          </footer>
+        </template>
+      </aside>
 
       <!-- 共享期间点击窗口关闭按钮的二次确认弹窗 -->
       <div v-if="closeAskOpen" class="modal-mask" @click.self="closeAskOpen = false">
@@ -1685,7 +1783,8 @@ onBeforeUnmount(() => {
 .player video{width:100%;max-height:80vh;background:#000;border-radius:8px}
 
 /* ---------- 会议中：跟随系统明暗主题 ---------- */
-.meet{--m-bg:#0d0f13;--m-panel:#16191f;--m-raise:#1e222a;--m-line:#2a2f38;--m-fg:#e9ecf1;--m-muted:#8b93a1;height:100%;display:flex;flex-direction:column;background:var(--m-bg);color:var(--m-fg);position:relative}
+.meet{--m-bg:#0d0f13;--m-panel:#16191f;--m-raise:#1e222a;--m-line:#2a2f38;--m-fg:#e9ecf1;--m-muted:#8b93a1;height:100%;display:flex;flex-direction:row;background:var(--m-bg);color:var(--m-fg);position:relative;overflow:hidden}
+.meet-main{flex:1;min-width:0;height:100%;display:flex;flex-direction:column;position:relative}
 :root[data-theme="light"] .meet{--m-bg:#f3f5f9;--m-panel:#ffffff;--m-raise:#ffffff;--m-line:#dde2e8;--m-fg:#181c24;--m-muted:#5c6573}
 :root[data-theme="light"] .meet .btn:hover{background:#eef1f6}
 :root[data-theme="light"] .top{background:#ffffff;border-bottom-color:#e5e9f0}
@@ -1732,8 +1831,26 @@ onBeforeUnmount(() => {
 :root[data-theme="light"] .tip{background:rgba(255,251,235,.96);border-color:rgba(217,119,6,.3);color:#92400e;box-shadow:0 8px 24px rgba(15,23,42,.12)}
 :root[data-theme="light"] .tip.info{background:rgba(239,246,255,.96);border-color:rgba(37,99,235,.28);color:#1e40af}
 :root[data-theme="light"] .scr-ctls .btn,
-:root[data-theme="light"] .ltools .btn{background:rgba(255,255,255,.88);color:#181c24;border-color:rgba(15,23,42,.14)}
+:root[data-theme="light"] .ltools .btn{background:rgba(255,255,255,.92);color:#181c24;border-color:rgba(15,23,42,.14)}
 :root[data-theme="light"] .menu-line{color:#1d4ed8}
+:root[data-theme="light"] .send input,
+:root[data-theme="light"] .obs-prop textarea,
+:root[data-theme="light"] .obs-sel{background:#f8fafc;color:#181c24;border-color:#d5dce6}
+:root[data-theme="light"] .send input:focus{border-color:#94a3b8;background:#ffffff}
+:root[data-theme="light"] .obs-tag{background:rgba(15,23,42,.08);color:#9a6b24}
+:root[data-theme="light"] .obs-ic:hover{background:rgba(15,23,42,.08);color:#181c24}
+:root[data-theme="light"] .obs-add-menu,
+:root[data-theme="light"] .emo{box-shadow:0 12px 28px rgba(15,23,42,.15)}
+:root[data-theme="light"] .side-quick{background:#f8fafc}
+:root[data-theme="light"] .side .nm small{background:rgba(180,120,20,.14);color:#9a6b24}
+:root[data-theme="light"] .ctl.on .ic,
+:root[data-theme="light"] .dev-menu .dev-opt .ic{color:#b45309}
+:root[data-theme="light"] .tile{box-shadow:inset 0 0 0 1px rgba(15,23,42,.08)}
+:root[data-theme="light"] .noico,
+:root[data-theme="light"] .qr-old{background:#e2e8f0;color:#334155}
+:root[data-theme="light"] .pk-app .box{border-color:#94a3b8}
+:root[data-theme="light"] .player{background:#ffffff;color:#181c24;border:1px solid #dde2e8}
+:root[data-theme="light"] .modal-card{box-shadow:0 18px 48px rgba(15,23,42,.18)}
 .meet .btn{background:var(--m-raise);border-color:var(--m-line);color:var(--m-fg)}
 .meet .btn:hover{background:#272c35}
 .meet .btn.pri{background:var(--brand);border-color:var(--brand);color:#fff}
@@ -1744,8 +1861,25 @@ onBeforeUnmount(() => {
 .x.pri{background:var(--brand);color:#fff;width:36px;height:36px;border-radius:10px}
 .x.pri:disabled{opacity:.4}
 
-.top{display:flex;align-items:center;gap:10px;height:48px;padding:0 12px 0 16px;flex:none;border-bottom:1px solid rgba(255,255,255,.04)}
-.mac .top{height:36px;padding-left:78px}
+.top{display:flex;align-items:center;gap:8px;height:38px;padding:0 10px 0 14px;flex:none;border-bottom:1px solid var(--m-line)}
+.mac .top{height:38px;padding-left:78px}
+.meet.stage-full .body{padding:0}
+.meet.stage-full .main,
+.meet.stage-full .tile{border-radius:0}
+.fs-hot-b{position:fixed;left:0;right:0;bottom:0;height:22px;z-index:40}
+.fs-hot-r{position:fixed;top:48px;right:0;bottom:24px;width:20px;z-index:40}
+.bar.fs-float{position:fixed;left:50%;bottom:14px;transform:translateX(-50%);z-index:55;width:max-content;max-width:calc(100vw - 28px);margin-top:0;padding:6px 12px;border-radius:16px;border:1px solid var(--m-line);box-shadow:0 12px 32px rgba(0,0,0,.42);animation:fsUp .18s ease-out}
+:root[data-theme="light"] .bar.fs-float{box-shadow:0 10px 28px rgba(15,23,42,.18)}
+.bar.fs-float .bar-l,.bar.fs-float .bar-r{flex:none}
+.side.fs-float{position:fixed;top:12px;right:12px;bottom:12px;height:auto;z-index:58;border-radius:14px;border:1px solid var(--m-line);box-shadow:0 14px 38px rgba(0,0,0,.45);animation:fsRight .18s ease-out}
+:root[data-theme="light"] .side.fs-float{box-shadow:0 12px 32px rgba(15,23,42,.18)}
+.side.fs-float .sh{height:44px}
+@keyframes fsUp{from{opacity:0;transform:translate(-50%,10px)}to{opacity:1;transform:translate(-50%,0)}}
+@keyframes fsRight{from{opacity:0;transform:translateX(14px)}to{opacity:1;transform:translateX(0)}}
+.stage-exit{position:fixed;top:12px;right:14px;z-index:60;background:rgba(20,23,30,.88)!important;color:#fff!important;border-color:rgba(255,255,255,.18)!important;box-shadow:0 6px 18px rgba(0,0,0,.35);transition:opacity .24s ease,right .2s ease}
+.stage-exit.shifted{right:364px}
+.stage-exit.hidden{opacity:0;pointer-events:none}
+:root[data-theme="light"] .stage-exit{background:rgba(255,255,255,.94)!important;color:#181c24!important;border-color:rgba(15,23,42,.15)!important;box-shadow:0 6px 18px rgba(15,23,42,.16)}
 .t-l{flex:1;min-width:0;display:flex;align-items:center;gap:10px}
 .t-r{display:flex;align-items:center;gap:8px}
 .ttl{font-size:14.5px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
@@ -1757,8 +1891,11 @@ onBeforeUnmount(() => {
 .recbadge:disabled{cursor:default}
 .recbadge .dot{animation:recblink 1.6s infinite}
 @keyframes recblink{50%{opacity:.25}}
-.icon-btn{display:inline-flex;align-items:center;justify-content:center;width:32px;height:30px;border-radius:8px;border:1px solid var(--m-line);background:transparent;color:var(--m-muted);cursor:pointer}
+.icon-btn{display:inline-flex;align-items:center;justify-content:center;width:28px;height:28px;border-radius:6px;border:0;background:transparent;color:var(--m-muted);cursor:pointer;transition:background .15s,color .15s}
+.icon-btn:hover{color:var(--m-fg);background:rgba(255,255,255,.08)}
 .icon-btn.on{color:var(--m-fg);background:var(--m-raise)}
+:root[data-theme="light"] .icon-btn:hover{background:rgba(15,23,42,.07)}
+:root[data-theme="light"] .icon-btn.on{background:rgba(15,23,42,.09)}
 .side-tgl{position:relative}
 .s-dot{position:absolute;top:-5px;right:-6px;min-width:16px;height:16px;padding:0 4px;border-radius:999px;background:#f0525a;color:#fff;font-size:10px;line-height:16px;text-align:center}
 .side-tabs{flex:1;display:flex;gap:4px}
@@ -1782,8 +1919,8 @@ onBeforeUnmount(() => {
 .wb-sep{width:1px;height:18px;background:var(--m-line);margin:0 2px}
 .wb-dot{width:18px;height:18px;border-radius:50%;border:2px solid rgba(255,255,255,.25);cursor:pointer;padding:0;flex:none}
 .wb-dot.on{border-color:#fff;transform:scale(1.18)}
-.seg{display:flex;border:1px solid var(--m-line);border-radius:9px;overflow:hidden;flex:none;padding:2px;gap:2px;background:#12151a}
-.seg button{display:flex;align-items:center;gap:6px;height:26px;padding:0 9px;border:0;border-radius:7px;background:transparent;color:var(--m-muted);font:inherit;font-size:12.5px;cursor:pointer}
+.seg{display:flex;border:0;border-radius:7px;overflow:hidden;flex:none;padding:2px;gap:2px;background:#12151a}
+.seg button{display:flex;align-items:center;gap:6px;height:24px;padding:0 7px;border:0;border-radius:5px;background:transparent;color:var(--m-muted);font:inherit;font-size:12px;cursor:pointer}
 .seg button.on{background:#2a2f38;color:#fff}
 .seg .ic{width:16px;height:16px}
 
@@ -1888,9 +2025,13 @@ video.mirror{transform:scaleX(-1)}
 .dm img{width:40px;height:40px;margin:-4px 0}
 @keyframes dmfly{from{transform:translateX(0)}to{transform:translateX(calc(-100vw - 100%))}}
 
-/* 侧栏 */
-.side{flex:none;width:330px;background:var(--m-panel);border:1px solid var(--m-line);border-radius:14px;display:flex;flex-direction:column;min-height:0;overflow:hidden}
-.sh{display:flex;align-items:center;gap:8px;padding:10px 8px 10px 16px;border-bottom:1px solid var(--m-line)}
+/* 独立外扩右侧栏（整高，拥有独立 header 和 footer） */
+.side{flex:none;width:340px;height:100%;background:var(--m-panel);border-left:1px solid var(--m-line);border-radius:0;display:flex;flex-direction:column;min-height:0;overflow:hidden}
+.sh{display:flex;align-items:center;gap:8px;height:38px;padding:0 10px 0 14px;flex:none;border-bottom:1px solid var(--m-line);background:var(--m-panel)}
+.mac .sh{height:38px}
+.side-ft{flex:none;border-top:1px solid var(--m-line);background:var(--m-panel)}
+.side-ft.composer{min-height:72px;padding:12px 10px calc(12px + env(safe-area-inset-bottom));display:flex;align-items:center;position:relative}
+.side-ft.composer .send{width:100%;padding:0;border-top:0}
 .sh strong{flex:1;font-size:14px}
 .chk.mini{font-size:12.5px;color:var(--m-muted)}
 .scroll{flex:1;min-height:0;overflow-y:auto}
@@ -2026,7 +2167,7 @@ video.mirror{transform:scaleX(-1)}
   .strip{width:auto;flex-direction:row;height:86px}
   .strip .tile{width:auto;height:100%;aspect-ratio:4/3}
   .more{height:auto;padding:0 10px}
-  .side{position:absolute;inset:56px 8px 84px;width:auto;z-index:8}
+  .side{position:absolute;inset:0;width:auto;border-left:0;z-index:8}
   .bar{padding-left:6px;padding-right:6px;gap:2px}
   .bar-l,.bar-r{flex:none}
   .bar-c{flex:1;overflow-x:auto;justify-content:flex-start}

@@ -160,8 +160,14 @@ html.extend #bar, html.extend #bar-handle { display: none !important; }
 .bar .tb-pop.right { left: auto; right: 0; min-width: 240px; max-width: 320px; }
 /* 分组都在标题栏右半边，下拉对齐按钮右边往左展开；再窄也不超出窗口 */
 .bar .tb-pop.set.right { min-width: 250px; max-width: min(340px, calc(100vw - 16px)); }
-/* 只有图标的按钮 */
-.bar button.ico { width: 30px; padding: 0; display: grid; place-items: center; }
+/* 只有图标的按钮：与统一 38px 标题栏对齐，轻量化无框悬停风格 */
+.bar > button:not(.primary),
+.bar .tb-more > button:not(.primary) { border-color: transparent; background: transparent; height: 28px; padding: 0 8px; border-radius: 6px; font-size: 12.5px; }
+.bar > button:not(.primary):hover,
+.bar .tb-more > button:not(.primary):hover { background: rgba(255,255,255,.09); }
+:root[data-theme="light"] .bar > button:not(.primary):hover,
+:root[data-theme="light"] .bar .tb-more > button:not(.primary):hover { background: rgba(15,23,42,.07); }
+.bar button.ico { width: 28px; height: 28px; padding: 0; display: grid; place-items: center; }
 .bar button.ico svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
 .clip-cap { margin-top: 4px; padding: 5px 4px 0; border-top: 1px solid var(--line); color: var(--muted); font-size: 11.5px; }
 .clip-empty { padding: 4px; color: var(--muted); font-size: 12px; }
@@ -659,3 +665,32 @@ html:not(.mobile) .bar:has(#r-tabs:not([hidden])) { border-bottom: 2px solid var
 :root[data-theme="light"] .bar .prof-tip[data-p=game] b,
 :root[data-theme="light"] .bar .prof-tip .chg,
 :root[data-theme="light"] .bar .tier-why { color: #b45309; }
+:root[data-theme="light"] { --tab: #e6ebf2; }
+:root[data-theme="light"] #r-tabs button:not(.add):not(.on) { background: rgba(15, 23, 42, .05); color: var(--muted); }
+:root[data-theme="light"] #r-tabs button:not(.on):not(.add):hover,
+:root[data-theme="light"] #r-tabs button.add:hover,
+:root[data-theme="light"] #r-tabs .res.pick:hover { background: rgba(15, 23, 42, .1); color: var(--text); }
+:root[data-theme="light"] #r-tabs button.on,
+:root[data-theme="light"] .mobile #r-tabs button.on { background: var(--tab); color: var(--text); box-shadow: inset 0 1px 0 rgba(255, 255, 255, .8); }
+:root[data-theme="light"] #r-tabs button .x:hover { background: rgba(15, 23, 42, .12); color: var(--text); }
+:root[data-theme="light"] .bar .res-pop,
+:root[data-theme="light"] .bar .clip-pop { background: #ffffff; color: var(--text); border-color: var(--line); box-shadow: 0 10px 28px rgba(15, 23, 42, .14); }
+:root[data-theme="light"] .bar .res-pop button:hover,
+:root[data-theme="light"] .clip-it:hover,
+:root[data-theme="light"] .apps-grid .app:hover { background: #eef2f7; }
+:root[data-theme="light"] .clip-it .th,
+:root[data-theme="light"] .apps-grid .app .noico { background: #e2e8f0; color: #334155; }
+:root[data-theme="light"] #ext-bar,
+:root[data-theme="light"] .overlay-msg,
+:root[data-theme="light"] .toast { background: rgba(255, 255, 255, .95); color: var(--text); border-color: var(--line); box-shadow: 0 8px 24px rgba(15, 23, 42, .14); }
+:root[data-theme="light"] .xw-wrap { background: radial-gradient(ellipse 70% 60% at 50% 38%, #e2e8f0 0%, var(--bg) 70%); }
+:root[data-theme="light"] .xw-steps li::before { background: #e2e8f0; color: var(--text); }
+:root[data-theme="light"] .xw-ft button:hover,
+:root[data-theme="light"] .xw-ft a:hover { background: #eef2f7; }
+:root[data-theme="light"] .bar #r-set.q-max {
+  background:
+    linear-gradient(#ffffff, #ffffff) padding-box,
+    conic-gradient(from var(--qa), rgba(180, 120, 20, .3) 0deg, rgba(180, 120, 20, .3) 200deg, #d97706 262deg, #f59e0b 276deg, #b45309 300deg, rgba(180, 120, 20, .3) 340deg) border-box;
+}
+:root[data-theme="light"] .bar .tb-pop.set select.q-max { border-color: rgba(180, 120, 20, .55); color: #9a6b24; }
+:root[data-theme="light"] .tb-seg label.off input:checked + span { background: rgba(217, 119, 6, .12); color: #b45309; }

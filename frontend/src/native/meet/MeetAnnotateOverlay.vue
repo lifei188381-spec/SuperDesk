@@ -1,12 +1,15 @@
 <script setup>
 // Phase 3 全屏透明桌面批注层（防截屏隔离；平时鼠标穿透只看全员笔迹，开启画笔后可直接在桌面圈画）
-import { ref, onMounted, onBeforeUnmount } from 'vue';
+import { ref, computed, onMounted, onBeforeUnmount } from 'vue';
 
 const invoke = (cmd, args) => window.__TAURI__?.core?.invoke(cmd, args);
 const listen = (ev, fn) => window.__TAURI__?.event?.listen(ev, fn);
 
 const cv = ref(null);
 const drawMode = ref(false);
+const theme = ref('system');
+const sysDark = ref(window.matchMedia?.('(prefers-color-scheme: dark)').matches ?? true);
+const isDark = computed(() => theme.value === 'dark' || ((theme.value === 'system' || theme.value === 'auto') && sysDark.value));
 const tool = ref('pen');
 const color = ref('#f0525a');
 const colors = ['#f0525a', '#f5c46a', '#3b82f6', '#22c55e', '#ffffff', '#14171c'];
@@ -113,15 +116,21 @@ function act(type, extra = {}) {
 let unState = null;
 let unMode = null;
 let raf = 0;
+let mq = null;
+const onMq = (e) => { sysDark.value = e.matches; };
 onMounted(async () => {
+  mq = window.matchMedia?.('(prefers-color-scheme: dark)');
+  mq?.addEventListener?.('change', onMq);
   window.addEventListener('resize', redraw);
   try {
     const s = await invoke('meet_float_get_state');
+    if (s?.theme) theme.value = s.theme;
     if (s?.wbItems) items.value = s.wbItems;
     if (typeof s?.annotateDraw === 'boolean') drawMode.value = s.annotateDraw;
   } catch {}
   unState = await listen('meet-float-state', (ev) => {
     const s = ev.payload || {};
+    if (s.theme) theme.value = s.theme;
     if (Array.isArray(s.wbItems)) items.value = s.wbItems;
     if (Array.isArray(s.lasers)) lasers.value = s.lasers;
     if (typeof s.annotateDraw === 'boolean') drawMode.value = s.annotateDraw;
@@ -131,6 +140,7 @@ onMounted(async () => {
   redraw();
 });
 onBeforeUnmount(() => {
+  mq?.removeEventListener?.('change', onMq);
   window.removeEventListener('resize', redraw);
   cancelAnimationFrame(raf);
   if (typeof unState === 'function') unState();
@@ -141,7 +151,7 @@ onBeforeUnmount(() => {
 <template>
   <div class="ann" :class="{ draw: drawMode }" @pointerdown="onDown" @pointermove="onMove" @pointerup="onUp">
     <canvas ref="cv" class="cv"></canvas>
-    <div v-if="drawMode" class="dock" @pointerdown.stop>
+    <div v-if="drawMode" class="dock" :class="{ light: !isDark }" @pointerdown.stop>
       <button v-for="[k, l] in [['pen','画笔'],['hl','荧光'],['arrow','箭头'],['rect','方框'],['laser','激光']]" :key="k" class="db" :class="{ on: tool === k }" @click="tool = k">{{ l }}</button>
       <span class="sp"></span>
       <button v-for="c in colors" :key="c" class="clr" :class="{ on: color === c }" :style="{ background: c }" @click="color = c"></button>
@@ -167,13 +177,23 @@ onBeforeUnmount(() => {
   gap: 5px;
   padding: 6px 10px;
   border-radius: 999px;
-  background: rgba(20, 23, 30, 0.9);
+  background: rgba(24, 27, 34, 0.95);
   border: 1px solid rgba(255, 255, 255, 0.16);
-  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.4);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.36);
   color: #eef1f7;
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif;
   font-size: 12px;
 }
+.dock.light {
+  background: rgba(255, 255, 255, 0.97);
+  border-color: rgba(15, 23, 42, 0.14);
+  box-shadow: 0 8px 24px rgba(15, 23, 42, 0.16);
+  color: #141820;
+}
+.dock.light .db:hover { background: rgba(15, 23, 42, 0.08); }
+.dock.light .db.on { background: rgba(37, 99, 235, 0.14); color: #2563eb; }
+.dock.light .sp { background: rgba(15, 23, 42, 0.14); }
+.dock.light .clr.on { border-color: #141820; }
 .db { border: 0; background: transparent; color: inherit; padding: 4px 8px; border-radius: 999px; cursor: pointer; font-size: 12px; }
 .db:hover { background: rgba(255, 255, 255, 0.12); }
 .db.on { background: rgba(59, 130, 246, 0.28); color: #93c5fd; }

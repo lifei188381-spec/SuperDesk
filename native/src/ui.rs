@@ -766,7 +766,11 @@ async fn open_remote(app: tauri::AppHandle, device: String, name: String, mode: 
     // macOS：系统标题栏透明、不显示文字，页面最上面那一条就是标题栏（红黄绿按钮浮在它左端）
     #[cfg(target_os = "macos")]
     let builder = builder.title_bar_style(tauri::TitleBarStyle::Overlay).hidden_title(true);
-    builder.build().map_err(es)?;
+    let w = builder.build().map_err(es)?;
+    #[cfg(target_os = "macos")]
+    apply_mac_unified_header(&w);
+    #[cfg(not(target_os = "macos"))]
+    let _ = w;
     Ok(())
 }
 
@@ -909,7 +913,11 @@ async fn open_meet(app: tauri::AppHandle, room: Option<String>, pass: Option<Str
     {
         b = b.title_bar_style(tauri::TitleBarStyle::Overlay).hidden_title(true);
     }
-    b.build().map_err(es)?;
+    let w = b.build().map_err(es)?;
+    #[cfg(target_os = "macos")]
+    apply_mac_unified_header(&w);
+    #[cfg(not(target_os = "macos"))]
+    let _ = w;
     Ok(())
 }
 
@@ -1431,6 +1439,33 @@ fn meet_share(app: tauri::AppHandle, token: String, title: String, sel: Value) -
         let _ = (app, token, title, sel);
         Err("这个系统不支持共享屏幕".into())
     }
+}
+
+/// macOS：挂一个空的 UnifiedCompact NSToolbar（38px），让红绿灯原生垂直居中在 38px 标题栏内
+#[cfg(target_os = "macos")]
+fn apply_mac_unified_header(w: &tauri::WebviewWindow) {
+    let w2 = w.clone();
+    let _ = w.run_on_main_thread(move || {
+        if let Ok(ptr) = w2.ns_window() {
+            if !ptr.is_null() {
+                use objc2::msg_send;
+                use objc2::runtime::{AnyClass, AnyObject};
+                unsafe {
+                    let win = ptr as *mut AnyObject;
+                    if let (Some(tb_cls), Some(str_cls)) = (AnyClass::get(c"NSToolbar"), AnyClass::get(c"NSString")) {
+                        let id: *mut AnyObject = msg_send![str_cls, stringWithUTF8String: c"sd-unified-tb".as_ptr()];
+                        let alloc: *mut AnyObject = msg_send![tb_cls, alloc];
+                        let tb: *mut AnyObject = msg_send![alloc, initWithIdentifier: id];
+                        let _: () = msg_send![tb, setShowsBaselineSeparator: false];
+                        let _: () = msg_send![win, setToolbar: tb];
+                        // NSWindowToolbarStyleUnifiedCompact = 5（标准 38px 顶栏，红绿灯垂直居中）
+                        let style: isize = 5;
+                        let _: () = msg_send![win, setToolbarStyle: style];
+                    }
+                }
+            }
+        }
+    });
 }
 
 /// 指定窗口进不进截屏（Windows: SetWindowDisplayAffinity；macOS: NSWindow.setSharingType）

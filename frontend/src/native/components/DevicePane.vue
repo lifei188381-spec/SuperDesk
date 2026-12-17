@@ -328,16 +328,16 @@ watch(() => wallCache.get(d.value.id), () => loadBg());
 .ext-box{margin-top:16px;padding:14px 16px;border-radius:12px;border:1px solid var(--line);background:var(--card, rgba(255,255,255,.03));display:flex;flex-direction:column;gap:8px}
 .ext-hd{display:flex;align-items:center;gap:8px;font-size:14px}
 .ext-ask{position:fixed;inset:0;z-index:50;display:grid;place-items:center;background:rgba(0,0,0,.5);padding:16px}
-.ext-ask-card{width:min(340px,100%);display:flex;flex-direction:column;gap:10px;padding:18px;border-radius:14px;border:1px solid var(--line);background:var(--bg2, #1b1f27);box-shadow:0 14px 40px rgba(0,0,0,.6)}
+.ext-ask-card{width:min(340px,100%);display:flex;flex-direction:column;gap:10px;padding:18px;border-radius:14px;border:1px solid var(--line);background:var(--card);color:var(--fg);box-shadow:0 14px 40px rgba(0,0,0,.35)}
 .ext-ask-card b{font-size:15px}
 .ext-ask-card p{margin:0;font-size:12.5px;line-height:1.6}
-.ext-code{width:100%;box-sizing:border-box;padding:10px 12px;border-radius:10px;border:1px solid var(--line);background:rgba(0,0,0,.25);color:inherit;font:600 24px var(--mono);letter-spacing:8px;text-align:center;outline:none}
+.ext-code{width:100%;box-sizing:border-box;padding:10px 12px;border-radius:10px;border:1px solid var(--line);background:var(--input);color:inherit;font:600 24px var(--mono);letter-spacing:8px;text-align:center;outline:none}
 .ext-code:focus{border-color:var(--brand, #A32931)}
 .ext-err{color:#ff8a8a}
 .ext-ask-bt{display:flex;justify-content:flex-end;gap:8px;margin-top:2px}
-.ext-sel{padding:3px 8px;border-radius:6px;border:1px solid var(--line);background:rgba(0,0,0,.22);color:inherit;font-size:12px}
+.ext-sel{padding:3px 8px;border-radius:6px;border:1px solid var(--line);background:var(--input);color:inherit;font-size:12px}
 .ext-list{display:flex;flex-direction:column;gap:8px}
-.ext-item{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:9px 12px;border-radius:9px;border:1px solid var(--line);background:rgba(255,255,255,.03)}
+.ext-item{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:9px 12px;border-radius:9px;border:1px solid var(--line);background:var(--card2)}
 .ext-info{display:flex;flex-direction:column;gap:2px;min-width:0}
 .ext-info b{font-size:13px;display:flex;align-items:center;gap:7px;min-width:0}
 .ext-dot{flex:none;width:8px;height:8px;border-radius:50%;background:#adb5bd}

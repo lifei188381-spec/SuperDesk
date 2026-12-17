@@ -422,18 +422,20 @@ const IC = {
 </template>
 
 <style>
-html,body,#app{height:100%;margin:0;background:#0e1116;color:#e8ebef}
+html,body,#app{height:100%;margin:0;background:var(--bg,#0e1116);color:var(--fg,#e8ebef)}
 .ph{position:relative;height:100%;overflow:hidden;font:15px/1.6 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif}
 .center{max-width:420px;margin:0 auto;padding:max(28px,env(safe-area-inset-top)) 22px 28px;display:flex;flex-direction:column;gap:12px}
 .center h2{margin:8px 0 0;font-size:20px}
-.muted{color:#8d96a3;margin:0}
+.muted{color:var(--muted,#8d96a3);margin:0}
 .small{font-size:12.5px}
 .err{margin:0;padding:9px 12px;border-radius:9px;background:#3a1c1c;color:#ff9b9b;font-size:13.5px}
+:root[data-theme="light"] .err{background:#fee2e2;color:#b91c1c}
 .row{display:flex;align-items:center;gap:10px;font-size:16px;padding:6px 0}
 .row input{width:20px;height:20px;accent-color:#3b82f6}
 .seg{display:flex;gap:6px}
-.seg button{flex:1;height:40px;border-radius:9px;border:1px solid #2a313b;background:#1d222a;color:#e8ebef;font:inherit}
-.seg button.on{background:#1f3a63;border-color:#3b82f6}
+.seg button{flex:1;height:40px;border-radius:9px;border:1px solid var(--line,#2a313b);background:var(--card2,#1d222a);color:var(--fg,#e8ebef);font:inherit}
+.seg button.on{background:#1f3a63;border-color:#3b82f6;color:#fff}
+:root[data-theme="light"] .seg button.on{background:#2563eb;border-color:#2563eb;color:#fff}
 .go{height:50px;border:0;border-radius:12px;background:#3b82f6;color:#fff;font:inherit;font-size:17px;font-weight:600;margin-top:6px}
 .go:disabled{opacity:.6}
 .pv{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;background:#000}
