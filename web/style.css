@@ -221,9 +221,18 @@ html.extend #bar, html.extend #bar-handle { display: none !important; }
 .tkeys button.on { border-color: var(--accent); color: var(--accent); }
 #v-term { display: flex; }
 
+/* 统一全站提示气泡：顶部居中（紧贴 38px 顶栏下方），与主窗口/会议窗完全同一套胶囊风格 */
 #toast {
-  position: fixed; bottom: calc(24px + env(safe-area-inset-bottom)); left: 50%; transform: translateX(-50%); z-index: 20;
-  background: #232a34; border: 1px solid var(--line); padding: 9px 16px; border-radius: 10px; max-width: 90%;
+  position: fixed; top: calc(var(--tb) + 12px); left: 50%; transform: translateX(-50%); z-index: 30;
+  display: inline-flex; align-items: center; gap: 8px;
+  background: #1e232c; color: #eef1f7; border: 1px solid #2e3542;
+  padding: 8px 14px; border-radius: 10px; max-width: min(460px, calc(100vw - 24px));
+  font-size: 13px; line-height: 1.45; box-shadow: 0 8px 24px rgba(0, 0, 0, .38);
+}
+#toast::before { content: ''; width: 7px; height: 7px; border-radius: 50%; background: #3b82f6; flex: none; }
+:root[data-theme="light"] #toast {
+  background: #ffffff; color: #181c24; border-color: #dde2e8;
+  box-shadow: 0 8px 24px rgba(15, 23, 42, .14);
 }
 
 /* 首页的客户端下载 */
@@ -276,8 +285,8 @@ html.extend #bar, html.extend #bar-handle { display: none !important; }
 #hud .hud-i { display: inline-grid; place-items: center; width: 18px; height: 18px; margin-left: 5px; vertical-align: -4px; border-radius: 50%; color: #ffb340; cursor: help; }
 #hud .hud-i svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; pointer-events: none; }
 #hud .has-tip.show .hud-i { background: rgba(255,179,64,.16); }
-#hud .hud-why { display: none; position: absolute; right: 0; top: calc(100% + 2px); z-index: 2; box-sizing: border-box; max-width: 100%; padding: 6px 10px; border-radius: 8px;
-  background: #232a34; border: 1px solid rgba(255,179,64,.4); color: #e6edf3; font-size: 12px; line-height: 1.5; white-space: normal; text-align: left; box-shadow: 0 6px 18px rgba(0,0,0,.45); }
+#hud .hud-why { display: none; position: absolute; right: 0; top: calc(100% + 4px); z-index: 2; box-sizing: border-box; max-width: 100%; padding: 8px 12px; border-radius: 10px;
+  background: #1b2028; border: 1px solid #2e3542; color: #eef1f7; font-size: 12px; line-height: 1.55; white-space: normal; text-align: left; box-shadow: 0 8px 24px rgba(0,0,0,.42); }
 #hud .has-tip.show .hud-why { display: block; }
 /* 连接信息面板：顶上一行网络延时，下面按“画面 / 连接 / 编码”分段，段之间一条细线 */
 #hud .head { justify-content: flex-start; align-items: center; gap: 8px; padding: 2px 0 6px; font: 600 14px/1.4 system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; }
@@ -560,8 +569,8 @@ html:not(.mobile) .bar:has(#r-tabs:not([hidden])) { border-bottom: 2px solid var
 .bar .prof-seg svg { vertical-align: -3px; margin-right: 5px; }
 .bar .prof-seg input:not(:checked) + span svg { opacity: .55; }
 .bar #r-set.office { border-color: rgba(106,176,255,.5); box-shadow: 0 0 7px 0 rgba(106,176,255,.16); }
-/* 鼠标停在模式上弹出的说明卡：这个模式的限制和默认档位，盖在面板上、不挡点击 */
-.bar .prof-tip { position: absolute; left: 8px; right: 8px; z-index: 3; padding: 10px 12px; border-radius: 10px; background: #14181f; border: 1px solid var(--line); box-shadow: 0 8px 24px rgba(0,0,0,.5); font-size: 12px; line-height: 1.6; white-space: normal; pointer-events: none; }
+/* 统一悬停说明卡样式：与全站 Tooltip 保持一致的圆角、边框与阴影 */
+.bar .prof-tip { position: absolute; left: 8px; right: 8px; z-index: 3; padding: 9px 12px; border-radius: 10px; background: #1b2028; color: #eef1f7; border: 1px solid #2e3542; box-shadow: 0 8px 24px rgba(0,0,0,.42); font-size: 12px; line-height: 1.55; white-space: normal; pointer-events: none; }
 .bar .prof-tip[hidden] { display: none; }
 .bar .prof-tip b { display: block; margin-bottom: 4px; font-size: 12.5px; }
 .bar .prof-tip[data-p=office] b { color: #9ccbff; }
@@ -720,5 +729,5 @@ html:not(.mobile) .bar:has(#r-tabs:not([hidden])) { border-bottom: 2px solid var
 :root[data-theme="light"] #hud .warn { color: #b45309; }
 :root[data-theme="light"] #hud .bad { color: #dc2626; }
 :root[data-theme="light"] #hud .ok { color: #15803d; }
-:root[data-theme="light"] #hud .hud-why { background: #ffffff; color: #181c24; border-color: rgba(217, 119, 6, .45); box-shadow: 0 6px 18px rgba(15, 23, 42, .14); }
+:root[data-theme="light"] #hud .hud-why { background: #ffffff; color: #181c24; border-color: #dde2e8; box-shadow: 0 8px 24px rgba(15, 23, 42, .14); }
 :root[data-theme="light"] #hud .diag:hover span { color: #0f172a; }

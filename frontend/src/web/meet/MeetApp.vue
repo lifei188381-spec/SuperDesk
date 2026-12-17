@@ -1718,7 +1718,7 @@ onBeforeUnmount(() => {
 .btn.danger-fill{background:#d93a3a;border-color:#d93a3a;color:#fff}
 .btn.danger-fill:hover{background:#e54848}
 .modal-mask{position:fixed;inset:0;z-index:200;background:rgba(0,0,0,.55);backdrop-filter:blur(4px);display:flex;align-items:center;justify-content:center;padding:16px}
-.modal-card{width:100%;max-width:420px;background:var(--card);border:1px solid var(--line);border-radius:16px;padding:20px;display:flex;flex-direction:column;gap:12px;box-shadow:0 18px 48px rgba(0,0,0,.45)}
+.modal-card{width:100%;max-width:420px;background:var(--card);border:1px solid var(--line);border-radius:16px;padding:20px;display:flex;flex-direction:column;gap:12px;box-shadow:var(--sd-shadow-lg)}
 .modal-card h3{margin:0;font-size:16px;font-weight:650}
 .modal-acts{display:flex;justify-content:flex-end;gap:8px;margin-top:4px;flex-wrap:wrap}
 .scr-ctls{transition:opacity .24s ease}
@@ -1782,10 +1782,9 @@ onBeforeUnmount(() => {
 .player .mh strong{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .player video{width:100%;max-height:80vh;background:#000;border-radius:8px}
 
-/* ---------- 会议中：跟随系统明暗主题 ---------- */
-.meet{--m-bg:#0d0f13;--m-panel:#16191f;--m-raise:#1e222a;--m-line:#2a2f38;--m-fg:#e9ecf1;--m-muted:#8b93a1;height:100%;display:flex;flex-direction:row;background:var(--m-bg);color:var(--m-fg);position:relative;overflow:hidden}
+/* ---------- 会议中：直接映射 base.css 全端统一语义变量 ---------- */
+.meet{--m-bg:var(--bg);--m-panel:var(--card);--m-raise:var(--card2);--m-line:var(--line);--m-fg:var(--fg);--m-muted:var(--muted);height:100%;display:flex;flex-direction:row;background:var(--m-bg);color:var(--m-fg);position:relative;overflow:hidden}
 .meet-main{flex:1;min-width:0;height:100%;display:flex;flex-direction:column;position:relative}
-:root[data-theme="light"] .meet{--m-bg:#f3f5f9;--m-panel:#ffffff;--m-raise:#ffffff;--m-line:#dde2e8;--m-fg:#181c24;--m-muted:#5c6573}
 :root[data-theme="light"] .meet .btn:hover{background:#eef1f6}
 :root[data-theme="light"] .top{background:#ffffff;border-bottom-color:#e5e9f0}
 :root[data-theme="light"] .bar{background:#ffffff;border-top-color:#e5e9f0}
@@ -1828,8 +1827,8 @@ onBeforeUnmount(() => {
 :root[data-theme="light"] .scr-art{background:linear-gradient(135deg,#e2e8f0,#cbd5e1);color:#64748b}
 :root[data-theme="light"] .qr-warn{background:#fef3c7;color:#92400e}
 :root[data-theme="light"] .qr-url{color:#475569}
-:root[data-theme="light"] .tip{background:rgba(255,251,235,.96);border-color:rgba(217,119,6,.3);color:#92400e;box-shadow:0 8px 24px rgba(15,23,42,.12)}
-:root[data-theme="light"] .tip.info{background:rgba(239,246,255,.96);border-color:rgba(37,99,235,.28);color:#1e40af}
+:root[data-theme="light"] .tip{background:#ffffff;border-color:#dde2e8;color:#181c24;box-shadow:0 8px 24px rgba(15,23,42,.14)}
+:root[data-theme="light"] .tip.info{background:#ffffff;border-color:#dde2e8;color:#181c24}
 :root[data-theme="light"] .scr-ctls .btn,
 :root[data-theme="light"] .ltools .btn{background:rgba(255,255,255,.92);color:#181c24;border-color:rgba(15,23,42,.14)}
 :root[data-theme="light"] .menu-line{color:#1d4ed8}
@@ -1924,11 +1923,14 @@ onBeforeUnmount(() => {
 .seg button.on{background:#2a2f38;color:#fff}
 .seg .ic{width:16px;height:16px}
 
-.notes{position:absolute;top:56px;left:50%;transform:translateX(-50%);z-index:12;width:min(560px,calc(100% - 24px));display:flex;flex-direction:column;gap:6px;pointer-events:none}
+/* 统一全站提示气泡：顶部居中自适应胶囊，不再宽通栏/刺眼黄蓝底 */
+.notes{position:absolute;top:50px;left:50%;transform:translateX(-50%);z-index:12;max-width:min(460px,calc(100% - 24px));display:flex;flex-direction:column;align-items:center;gap:6px;pointer-events:none}
 .notes:empty{display:none}
-.tip{pointer-events:auto;margin:0;padding:8px 10px 8px 14px;min-height:40px;border-radius:10px;background:rgba(51,40,15,.94);border:1px solid rgba(245,196,106,.25);backdrop-filter:blur(8px);box-shadow:0 8px 24px rgba(0,0,0,.45);color:#f5c46a;font-size:13px;display:flex;align-items:center;gap:8px}
-.tip>span:first-child{flex:1}
-.tip.info{background:rgba(20,35,56,.94);border-color:rgba(156,196,255,.25);color:#9cc4ff}
+.tip{pointer-events:auto;margin:0;padding:8px 12px 8px 14px;min-height:36px;border-radius:10px;background:#1e232c;border:1px solid #2e3542;box-shadow:0 8px 24px rgba(0,0,0,.38);color:#eef1f7;font-size:13px;line-height:1.45;display:inline-flex;align-items:center;gap:8px;max-width:100%}
+.tip::before{content:'';width:7px;height:7px;border-radius:50%;background:#f59f00;flex:none}
+.tip>span:first-child{flex:1;min-width:0}
+.tip.info{background:#1e232c;border-color:#2e3542;color:#eef1f7}
+.tip.info::before{background:#3b82f6}
 
 .body{flex:1;min-height:0;display:flex;gap:10px;padding:10px 12px 0}
 .stage{flex:1;min-width:0;min-height:0;display:flex;flex-direction:column;gap:10px;position:relative}
@@ -2121,8 +2123,8 @@ video.mirror{transform:scaleX(-1)}
 .menu.react img{width:42px;height:42px}
 .menu-line{margin:4px 10px 6px;font-size:12.5px;color:#9cc4ff;line-height:1.5}
 
-/* 弹窗（二维码、共享选择） */
-.modal{position:relative;background:var(--m-raise);border:1px solid var(--m-line);border-radius:18px;color:var(--m-fg);box-shadow:0 24px 60px rgba(0,0,0,.55)}
+/* 弹窗（二维码、共享选择）：与 .modal-card 统一语义底色与阴影 */
+.modal{position:relative;background:var(--card);border:1px solid var(--line);border-radius:16px;color:var(--fg);box-shadow:var(--sd-shadow-lg)}
 .m-x{position:absolute;top:12px;right:12px}
 .qr-box{width:100%;max-width:380px;max-height:100%;overflow:auto;padding:24px 24px 18px;display:flex;flex-direction:column;gap:10px}
 .qr-box h3{margin:0;font-size:17px}

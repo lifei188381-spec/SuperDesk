@@ -249,13 +249,13 @@ onBeforeUnmount(() => { clearInterval(tick); });
 </template>
 
 <style scoped>
-.rm { position: fixed; inset: 0; color: #e8ebf0; background: #0b0d11; font-family: system-ui, -apple-system, 'PingFang SC', 'Microsoft YaHei', sans-serif; user-select: none; }
-.muted { color: #8d96a3; }
+.rm { position: fixed; inset: 0; color: var(--fg); background: var(--bg); font-family: system-ui, -apple-system, 'PingFang SC', 'Microsoft YaHei', sans-serif; user-select: none; }
+.muted { color: var(--muted); }
 .small { font-size: 15px; }
-.btn { font: inherit; font-size: 18px; padding: 10px 20px; border-radius: 10px; border: 1px solid #2c3340; background: #1a1f28; color: #e8ebf0; cursor: pointer; }
+.btn { font: inherit; font-size: 18px; padding: 10px 20px; border-radius: 10px; border: 1px solid var(--line); background: var(--card2); color: var(--fg); cursor: pointer; }
 .btn:disabled { opacity: .5; }
-.btn.primary { background: #2f6fed; border-color: #2f6fed; }
-.btn.danger { background: #5a1f24; border-color: #7a2a31; }
+.btn.primary { background: #2f6fed; border-color: #2f6fed; color: #fff; }
+.btn.danger { background: #5a1f24; border-color: #7a2a31; color: #fff; }
 .btn.off { color: #f08a8a; }
 
 .claim { display: flex; flex-direction: column; align-items: center; justify-content: center; height: 100%; text-align: center; gap: 12px; }
@@ -313,7 +313,7 @@ onBeforeUnmount(() => { clearInterval(tick); });
 .cast-bar:hover { opacity: 1; }
 
 .offline { position: absolute; top: 0; left: 50%; transform: translateX(-50%); background: #5a1f24; padding: 6px 16px; border-radius: 0 0 10px 10px; font-size: 16px; }
-.note { position: absolute; top: 40px; left: 50%; transform: translateX(-50%); background: #1c2636; padding: 12px 24px; border-radius: 12px; font-size: 20px; max-width: 80vw; }
+.note { position: absolute; top: 20px; left: 50%; transform: translateX(-50%); background: #1e232c; color: #eef1f7; border: 1px solid #2e3542; box-shadow: 0 8px 24px rgba(0,0,0,.38); padding: 10px 20px; border-radius: 10px; font-size: 16px; max-width: 80vw; }
 .exit-hot { position: absolute; right: 0; bottom: 0; width: 60px; height: 60px; }
 .mask { position: absolute; inset: 0; background: rgba(0,0,0,.6); display: flex; align-items: center; justify-content: center; }
 .dlg { background: #161b24; border-radius: 14px; padding: 24px 28px; max-width: 520px; font-size: 18px; }

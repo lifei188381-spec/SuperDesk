@@ -28,6 +28,30 @@ export const themeOverrides = {
   },
   Card: { borderRadius: '12px', paddingMedium: '18px 20px' },
   Button: { fontWeight: '500' },
+  Message: {
+    borderRadius: '10px',
+    padding: '8px 14px',
+    fontSize: '13px',
+    colorInfo: '#1e232c',
+    colorSuccess: '#1e232c',
+    colorWarning: '#1e232c',
+    colorError: '#1e232c',
+    textColorInfo: '#eef1f7',
+    textColorSuccess: '#eef1f7',
+    textColorWarning: '#eef1f7',
+    textColorError: '#eef1f7',
+    boxShadowInfo: '0 8px 24px rgba(0,0,0,.38), 0 0 0 1px #2e3542',
+    boxShadowSuccess: '0 8px 24px rgba(0,0,0,.38), 0 0 0 1px #2e3542',
+    boxShadowWarning: '0 8px 24px rgba(0,0,0,.38), 0 0 0 1px #2e3542',
+    boxShadowError: '0 8px 24px rgba(0,0,0,.38), 0 0 0 1px #2e3542',
+  },
+  Tooltip: {
+    borderRadius: '10px',
+    padding: '8px 12px',
+    color: '#1b2028',
+    textColor: '#eef1f7',
+    boxShadow: '0 8px 24px rgba(0,0,0,.42), 0 0 0 1px #2e3542',
+  },
 };
 
 const common = { ...themeOverrides.common };
@@ -35,6 +59,30 @@ for (const k of ['bodyColor', 'cardColor', 'modalColor', 'popoverColor', 'tableC
 export const lightOverrides = {
   ...themeOverrides,
   common: { ...common, bodyColor: '#f4f6f9', cardColor: '#ffffff', modalColor: '#ffffff', popoverColor: '#ffffff', tableColor: '#ffffff', inputColor: '#ffffff', borderColor: '#dde2e8', dividerColor: '#e6e9ee' },
+  Message: {
+    borderRadius: '10px',
+    padding: '8px 14px',
+    fontSize: '13px',
+    colorInfo: '#ffffff',
+    colorSuccess: '#ffffff',
+    colorWarning: '#ffffff',
+    colorError: '#ffffff',
+    textColorInfo: '#181c24',
+    textColorSuccess: '#181c24',
+    textColorWarning: '#181c24',
+    textColorError: '#181c24',
+    boxShadowInfo: '0 8px 24px rgba(15,23,42,.14), 0 0 0 1px #dde2e8',
+    boxShadowSuccess: '0 8px 24px rgba(15,23,42,.14), 0 0 0 1px #dde2e8',
+    boxShadowWarning: '0 8px 24px rgba(15,23,42,.14), 0 0 0 1px #dde2e8',
+    boxShadowError: '0 8px 24px rgba(15,23,42,.14), 0 0 0 1px #dde2e8',
+  },
+  Tooltip: {
+    borderRadius: '10px',
+    padding: '8px 12px',
+    color: '#ffffff',
+    textColor: '#181c24',
+    boxShadow: '0 8px 24px rgba(15,23,42,.14), 0 0 0 1px #dde2e8',
+  },
 };
 
 // ---------- 深色 / 浅色 / 跟随系统 ----------

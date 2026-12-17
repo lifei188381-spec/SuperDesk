@@ -354,6 +354,7 @@ watch(() => wallCache.get(d.value.id), () => loadBg());
 .more{position:relative;flex:none;outline:none;width:28px;height:28px;border-radius:50%;display:flex;align-items:center;justify-content:center;font-size:18px;color:#fff;background:rgba(0,0,0,.35);cursor:default}
 .more:hover{background:rgba(0,0,0,.6)}
 .pop{display:none;position:absolute;right:0;top:calc(100% + 6px);z-index:7;background:var(--card);border:1px solid var(--line);border-radius:10px;box-shadow:0 8px 24px rgba(0,0,0,.4);padding:10px 14px;min-width:270px;font-size:12.5px;color:var(--fg);cursor:auto}
+:global(:root[data-theme="light"]) .pop{box-shadow:0 8px 24px rgba(15,23,42,.14)}
 .more:hover .pop,.more:focus-within .pop{display:block}
 .pop.acts{min-width:200px;padding:8px;display:none;flex-direction:column;gap:6px}
 .more:hover .pop.acts,.more:focus-within .pop.acts{display:flex}

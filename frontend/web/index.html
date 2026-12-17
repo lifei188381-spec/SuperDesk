@@ -21,16 +21,7 @@
 <link rel="apple-touch-icon" href="../apple-touch-icon.png" vite-ignore>
 <title>SuperDesk 控制台</title>
 <!-- 脚本还没到的这一小会儿：先按上次选的主题把底色铺好，免得白闪一下 -->
-<script>
-(function () {
-  var m = 'system';
-  try { m = localStorage.getItem('sd_theme') || 'system'; } catch (e) {}
-  var dark = m === 'system' ? !(window.matchMedia && matchMedia('(prefers-color-scheme: light)').matches) : m !== 'light';
-  var r = document.documentElement;
-  r.setAttribute('data-theme', dark ? 'dark' : 'light');
-  r.style.colorScheme = dark ? 'dark' : 'light';
-})();
-</script>
+<script src="../theme-init.js" vite-ignore></script>
 </head>
 <body>
 <div id="app"></div>

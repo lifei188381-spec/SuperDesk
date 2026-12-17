@@ -9,6 +9,7 @@
     "host": "electron .",
     "set-password": "node server/index.js --set-password",
     "sdlog": "node server/sdlog.js",
+    "check:ui": "node scripts/check-ui.mjs",
     "test": "node --test \"server/test/*.test.js\"",
     "dist:win": "electron-builder --win nsis --x64",
     "dist:mac": "electron-builder --mac"

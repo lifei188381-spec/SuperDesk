@@ -334,8 +334,15 @@ function finish(reason) {
   if (ws) { try { ws.close(); } catch (e) {} }
   log('end', { reason });
 }
+let byeArmedAt = 0;
 function bye() {
-  if (!confirm('结束？电脑上会改回不用手机。')) return;
+  const now = Date.now();
+  if (now - byeArmedAt > 4000) {
+    byeArmedAt = now;
+    st.tip = '再点一次「结束」确认断开，电脑上会改回不用手机';
+    return;
+  }
+  byeArmedAt = 0;
   try { ws && ws.readyState === 1 && ws.send(JSON.stringify({ type: 'phone-bye' })); } catch (e) {}
   finish('已结束，可以关掉这个页面了');
 }
@@ -445,8 +452,13 @@ html,body,#app{height:100%;margin:0;background:var(--bg,#0e1116);color:var(--fg,
 .top{position:absolute;left:0;right:0;top:0;padding:max(12px,env(safe-area-inset-top)) 16px 26px;background:linear-gradient(rgba(0,0,0,.65),transparent);display:flex;flex-direction:column;gap:2px;font-size:13px}
 .top b{font-size:15px}
 .recbadge{margin-left:8px;padding:1px 8px;border-radius:999px;background:#e53935;color:#fff;font-size:12px;font-weight:600;vertical-align:2px}
-.tip{position:absolute;left:12px;right:12px;top:calc(max(12px,env(safe-area-inset-top)) + 56px);margin:0;padding:9px 12px;border-radius:10px;background:rgba(58,45,16,.92);color:#f5c46a;font-size:13.5px}
-.tip.info{top:auto;bottom:calc(max(14px,env(safe-area-inset-bottom)) + 84px);background:rgba(22,40,63,.92);color:#9cc4ff;text-align:center}
+/* 统一顶部居中胶囊提示，不再一个在顶一个在底 */
+.tip{position:absolute;left:50%;transform:translateX(-50%);top:calc(max(12px,env(safe-area-inset-top)) + 52px);max-width:calc(100% - 24px);margin:0;padding:8px 14px;border-radius:10px;background:#1e232c;border:1px solid #2e3542;box-shadow:0 8px 24px rgba(0,0,0,.38);color:#eef1f7;font-size:13px;line-height:1.45;display:inline-flex;align-items:center;gap:8px;white-space:nowrap}
+.tip::before{content:'';width:7px;height:7px;border-radius:50%;background:#f59f00;flex:none}
+.tip.info{top:calc(max(12px,env(safe-area-inset-top)) + 96px);bottom:auto;background:#1e232c;color:#eef1f7}
+.tip.info::before{background:#3b82f6}
+:root[data-theme="light"] .tip,
+:root[data-theme="light"] .tip.info{background:#ffffff;border-color:#dde2e8;color:#181c24;box-shadow:0 8px 24px rgba(15,23,42,.14)}
 .tap{position:absolute;inset:0;z-index:5;background:rgba(0,0,0,.75);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;padding:24px}
 .tap .go{padding:0 28px}
 .bar{position:absolute;left:0;right:0;bottom:0;padding:18px 10px max(14px,env(safe-area-inset-bottom));background:linear-gradient(transparent,rgba(0,0,0,.7));display:flex;justify-content:space-around}
