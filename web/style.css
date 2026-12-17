@@ -338,26 +338,19 @@ html.extend #bar, html.extend #bar-handle { display: none !important; }
 
 /* 屏幕标签页：标题栏左边，像 Chrome 的标签页——标签贴着标题栏底边，选中的那页和底下的横线连成一片（底角有向外的弧），
    没选中的是淡底色的一页页，悬停时亮一点；标题是屏幕名称 + 分辨率，虚拟屏的标签有 ×，末尾的圆形 ＋ 新建虚拟屏 */
-.bar #r-scr { position: relative; display: flex; align-items: flex-end; align-self: stretch; flex: 0 1 auto; min-width: 0; }
-/* 选中的标签页比标题栏亮一档，底下一条同色的线把它接住（像 Chrome 的标签页和下面的地址栏连成一体），一眼看得出是标签页 */
+.bar #r-scr { position: relative; display: flex; align-items: center; align-self: stretch; flex: 0 1 auto; min-width: 0; }
 :root { --tab: #2e3542; }
-html:not(.mobile) .bar:has(#r-tabs:not([hidden])) { border-bottom: 2px solid var(--tab); }
-#r-tabs { display: flex; align-items: flex-end; align-self: stretch; min-width: 0; margin-bottom: -2px; padding: 0 8px; }
+#r-tabs { display: flex; align-items: center; align-self: stretch; min-width: 0; padding: 0 4px; }
 #r-tabs[hidden] { display: none; }
 #r-tabs button {
   position: relative; display: flex; align-items: center; gap: 6px; flex: 0 1 auto; min-width: 64px; max-width: 240px;
-  height: 31px; padding: 0 12px; margin: 0; border: 0; border-radius: 9px 9px 0 0; background: transparent;
+  height: 28px; padding: 0 10px; margin: 0; border: 0; border-radius: 7px; background: transparent;
   color: var(--muted); font-size: 12.5px; line-height: 1; cursor: pointer; transition: background-color .12s, color .12s;
 }
-/* 没选中的标签之间的细竖线；挨着选中 / 悬停的那页就不画 */
-/* 没选中的标签：淡淡的底色、之间留一道缝，看得出是一页一页的 */
 #r-tabs button:not(.add):not(.on) { background: rgba(255,255,255,.045); }
-#r-tabs button:not(.add) + button:not(.add) { margin-left: 3px; }
+#r-tabs button:not(.add) + button:not(.add) { margin-left: 4px; }
 #r-tabs button:not(.on):not(.add):hover { background: rgba(255,255,255,.09); color: var(--text); }
 #r-tabs button.on { z-index: 1; background: var(--tab); color: #fff; box-shadow: inset 0 1px 0 rgba(255,255,255,.08); }
-#r-tabs button.on::before, #r-tabs button.on::after { content: ''; position: absolute; bottom: 0; width: 9px; height: 9px; pointer-events: none; }
-#r-tabs button.on::before { left: -9px; background: radial-gradient(circle at 0 0, transparent 8.5px, var(--tab) 9px); }
-#r-tabs button.on::after { right: -9px; background: radial-gradient(circle at 100% 0, transparent 8.5px, var(--tab) 9px); }
 #r-tabs .in { display: flex; align-items: center; gap: 7px; min-width: 0; overflow: hidden; }
 #r-tabs .ic { flex: none; width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; opacity: .8; }
 #r-tabs button.on .ic { color: #e8c98e; opacity: 1; }
@@ -368,7 +361,7 @@ html:not(.mobile) .bar:has(#r-tabs:not([hidden])) { border-bottom: 2px solid var
 #r-tabs button .x { flex: none; display: grid; place-items: center; width: 18px; height: 18px; margin: 0 -6px 0 0; border-radius: 50%; font-size: 14px; line-height: 1; color: var(--muted); }
 #r-tabs button .x:hover { background: rgba(255,255,255,.14); color: var(--text); }
 /* 新建虚拟屏：标签后面的圆形 ＋（要先确认安装、安装中时变成文字） */
-#r-tabs button.add { align-self: center; flex: none; min-width: 0; width: 26px; height: 26px; padding: 0; margin: 0 0 1px 6px; justify-content: center; border-radius: 13px; background: transparent; font-size: 16px; font-weight: 400; }
+#r-tabs button.add { align-self: center; flex: none; min-width: 0; width: 26px; height: 26px; padding: 0; margin: 0 0 0 6px; justify-content: center; border-radius: 13px; background: transparent; font-size: 16px; font-weight: 400; }
 #r-tabs button.add:hover { background: rgba(255,255,255,.08); }
 #r-tabs button.add.armed, #r-tabs button.add.busy { width: auto; padding: 0 10px; font-size: 12px; }
 #r-tabs button.add.armed { color: var(--gold); }
@@ -694,13 +687,26 @@ html:not(.mobile) .bar:has(#r-tabs:not([hidden])) { border-bottom: 2px solid var
 }
 :root[data-theme="light"] .bar .tb-pop.set select.q-max { border-color: rgba(180, 120, 20, .55); color: #9a6b24; }
 :root[data-theme="light"] .tb-seg label.off input:checked + span { background: rgba(217, 119, 6, .12); color: #b45309; }
-:root[data-theme="light"] .bar #hud-ico { color: #334155; opacity: .9; }
+:root[data-theme="light"] .bar #hud-ico { color: #334155; opacity: .92; }
 :root[data-theme="light"] .bar #hud-ico:hover,
 :root[data-theme="light"] .bar #hudw.open #hud-ico { color: #0f172a; opacity: 1; }
 :root[data-theme="light"] #hud-ico rect,
-:root[data-theme="light"] #hud .head rect { fill: rgba(15, 23, 42, .2); }
+:root[data-theme="light"] #hud .head rect { fill: rgba(15, 23, 42, .18); }
+:root[data-theme="light"] #hud-ico[data-l="4"] rect,
+:root[data-theme="light"] #hudw:has(#hud-ico[data-l="4"]) #hud .head rect { fill: #16a34a; }
+:root[data-theme="light"] #hud-ico[data-l="3"] rect:nth-child(-n+3),
+:root[data-theme="light"] #hudw:has(#hud-ico[data-l="3"]) #hud .head rect:nth-child(-n+3) { fill: #65a30d; }
+:root[data-theme="light"] #hud-ico[data-l="2"] rect:nth-child(-n+2),
+:root[data-theme="light"] #hudw:has(#hud-ico[data-l="2"]) #hud .head rect:nth-child(-n+2) { fill: #d97706; }
+:root[data-theme="light"] #hud-ico[data-l="1"] rect:nth-child(-n+1),
+:root[data-theme="light"] #hudw:has(#hud-ico[data-l="1"]) #hud .head rect:nth-child(-n+1) { fill: #dc2626; }
 :root[data-theme="light"] #hud-ico .lan { color: #15803d; }
 :root[data-theme="light"] #hud-ico .relay { color: #b45309; }
+:root[data-theme="light"] .bar .tb-pop.menu .tb-sec > button:hover { background: #eef2f7; }
+:root[data-theme="light"] .bar #r-clip-pop > #r-ft { background: #f1f5f9; border-color: var(--line); color: var(--text); }
+:root[data-theme="light"] .bar #r-clip-pop > #r-ft:hover { background: #e2e8f0; }
+:root[data-theme="light"] #r-tabs button.on .ic { color: #b45309; }
+:root[data-theme="light"] #r-tabs button.on .res { color: #64748b; }
 :root[data-theme="light"] #hud { background: #ffffff; color: #181c24; border: 1px solid var(--line); box-shadow: 0 12px 30px rgba(15, 23, 42, .15); }
 :root[data-theme="light"] #hud .sec,
 :root[data-theme="light"] #hud .diag,

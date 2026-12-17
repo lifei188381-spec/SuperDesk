@@ -290,7 +290,7 @@
     </span>
     <!-- 剪贴板：发送 / 取回，以及最近传过的内容（点一条可以再发一次）；客户端里还有文件传输 -->
     <span class="tb-more">
-      <button id="r-clip" class="ico" data-pop="r-clip-pop" aria-haspopup="true" aria-expanded="false" title="剪贴板、文件传输"><svg viewBox="0 0 24 24"><rect x="6" y="4.5" width="12" height="16" rx="2"/><path d="M9.5 4.5V4a1.5 1.5 0 0 1 1.5-1.5h2A1.5 1.5 0 0 1 14.5 4v.5M9 10h6M9 13.5h6M9 17h3.5"/></svg></button>
+      <button id="r-clip" data-pop="r-clip-pop" aria-haspopup="true" aria-expanded="false" title="剪贴板、文件传输"><svg class="tb-i" viewBox="0 0 24 24"><rect x="6" y="4.5" width="12" height="16" rx="2"/><path d="M9.5 4.5V4a1.5 1.5 0 0 1 1.5-1.5h2A1.5 1.5 0 0 1 14.5 4v.5M9 10h6M9 13.5h6M9 17h3.5"/></svg>剪贴板 ▾</button>
       <div id="r-clip-pop" class="tb-pop right" hidden>
         <button id="r-ft" type="button" data-shut title="文件传输（本机和远端各一栏，可传文件和文件夹）" hidden><svg class="mi" viewBox="0 0 24 24"><path d="M3 7.5a2 2 0 0 1 2-2h4l2 2.2h8a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><path d="M12 16v-5M9.8 13l2.2-2.2 2.2 2.2"/></svg>文件传输…</button>
         <button id="r-paste" title="把本机剪贴板里的内容（文字、图片、文件）放进远端的剪贴板，然后在远端粘贴">本机剪贴板 → 远端</button>
