@@ -310,11 +310,12 @@ onBeforeUnmount(() => {
 }
 
 .pill {
+  box-sizing: border-box;
   height: 36px;
-  max-width: 218px;
-  display: flex;
+  max-width: 100%;
+  display: inline-flex;
   align-items: center;
-  padding: 0 13px;
+  padding: 0 14px;
   border-radius: 999px;
   background: var(--bg);
   color: var(--fg);
@@ -325,14 +326,12 @@ onBeforeUnmount(() => {
   overflow: hidden;
   cursor: grab;
   transition:
-    max-width 0.26s cubic-bezier(0.22, 1, 0.36, 1),
     height 0.22s cubic-bezier(0.22, 1, 0.36, 1),
     padding 0.22s ease;
 }
 .pill:active { cursor: grabbing; }
 .pill.expanded {
   height: 42px;
-  max-width: 554px;
   padding: 0 8px 0 14px;
 }
 
@@ -431,16 +430,24 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   gap: 3px;
+  max-width: 0;
+  overflow: hidden;
   opacity: 0;
   transform: translateX(6px);
   pointer-events: none;
-  transition: opacity 0.18s ease, transform 0.24s cubic-bezier(0.22, 1, 0.36, 1);
-  margin-left: 4px;
+  margin-left: 0;
+  transition:
+    max-width 0.26s cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 0.18s ease,
+    transform 0.24s cubic-bezier(0.22, 1, 0.36, 1),
+    margin-left 0.22s ease;
 }
 .tools.show {
+  max-width: 420px;
   opacity: 1;
   transform: translateX(0);
   pointer-events: auto;
+  margin-left: 4px;
 }
 .vdiv {
   width: 1px;
