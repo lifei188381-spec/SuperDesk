@@ -49,6 +49,8 @@ const IC = {
   stop: '<rect x="6" y="6" width="12" height="12" rx="2" fill="currentColor"/>',
   sound: '<path d="M4 9h4l5-4v14l-5-4H4z"/><path d="M16.5 8.5a5 5 0 0 1 0 7M19 6a8.5 8.5 0 0 1 0 12"/>',
   chev: '<path d="M6 15l6-6 6 6"/>',
+  full: '<path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/>',
+  unfull: '<path d="M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5"/>',
 };
 const isMac = !!(EMB && EMB.tb === 'mac');
 const closeWin = () => { try { window.__TAURI__.window.getCurrentWindow().close(); } catch (e) { window.close(); } };
@@ -335,6 +337,91 @@ watch([gallery, strip, mainTile], () => {
   setVisible(m);
 }, { flush: 'post', immediate: true });
 
+// 共享画面手势缩放 / 拖动与手机横屏全屏（支持 Android 原生横屏锁 + iOS 90° 旋转全屏）
+const scrScale = ref(1), scrX = ref(0), scrY = ref(0);
+const scrFull = ref(false), scrRot = ref(false);
+const scrStyle = computed(() => (scrScale.value > 1 || scrX.value || scrY.value ? { transform: `translate3d(${scrX.value}px, ${scrY.value}px, 0) scale(${scrScale.value})` } : {}));
+function clampPan(s, x, y) {
+  const el = mainEl.value;
+  if (!el || s <= 1) return { x: 0, y: 0 };
+  const w = scrRot.value ? el.clientHeight : el.clientWidth;
+  const h = scrRot.value ? el.clientWidth : el.clientHeight;
+  const mx = (w * (s - 1)) / 2, my = (h * (s - 1)) / 2;
+  return { x: clamp(x, -mx, mx), y: clamp(y, -my, my) };
+}
+function setScrZoom(s, x = scrX.value, y = scrY.value) {
+  s = clamp(s, 1, 4);
+  const p = clampPan(s, x, y);
+  scrScale.value = s; scrX.value = p.x; scrY.value = p.y;
+}
+function resetScrZoom() { scrScale.value = 1; scrX.value = 0; scrY.value = 0; }
+watch(screenStream, (s) => { if (!s) { exitScreenFull(); resetScrZoom(); } });
+let touchG = null, lastTap = 0;
+const tDist = (a, b) => Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY);
+function onScrTouchStart(e) {
+  if (!screenStream.value) return;
+  if (e.touches.length === 2) {
+    touchG = { mode: 'pinch', d0: tDist(e.touches[0], e.touches[1]), s0: scrScale.value, x0: scrX.value, y0: scrY.value };
+  } else if (e.touches.length === 1) {
+    const now = Date.now();
+    if (now - lastTap < 280) {
+      lastTap = 0;
+      if (scrScale.value > 1.05) resetScrZoom(); else setScrZoom(2.2, 0, 0);
+      return;
+    }
+    lastTap = now;
+    if (scrScale.value > 1) touchG = { mode: 'pan', cx: e.touches[0].clientX, cy: e.touches[0].clientY, x0: scrX.value, y0: scrY.value };
+  }
+}
+function onScrTouchMove(e) {
+  if (!screenStream.value || !touchG) return;
+  if (touchG.mode === 'pinch' && e.touches.length === 2) {
+    e.preventDefault();
+    const s = touchG.s0 * (tDist(e.touches[0], e.touches[1]) / Math.max(10, touchG.d0));
+    setScrZoom(s, touchG.x0, touchG.y0);
+  } else if (touchG.mode === 'pan' && e.touches.length === 1 && scrScale.value > 1) {
+    e.preventDefault();
+    const rdx = e.touches[0].clientX - touchG.cx, rdy = e.touches[0].clientY - touchG.cy;
+    // iOS 旋转 90° 全屏时把手指位移映射到视频坐标系
+    const dx = scrRot.value ? rdy : rdx, dy = scrRot.value ? -rdx : rdy;
+    setScrZoom(scrScale.value, touchG.x0 + dx, touchG.y0 + dy);
+  }
+}
+function onScrTouchEnd(e) { if (e.touches.length === 0) touchG = null; }
+function onScrWheel(e) {
+  if (!screenStream.value || (!e.ctrlKey && !e.metaKey)) return;
+  e.preventDefault();
+  setScrZoom(scrScale.value * (e.deltaY < 0 ? 1.15 : 0.87));
+}
+async function toggleScreenFull() {
+  if (scrFull.value) { exitScreenFull(); return; }
+  scrFull.value = true;
+  const el = mainEl.value;
+  let locked = false;
+  if (el && el.requestFullscreen) {
+    try {
+      await el.requestFullscreen();
+      if (screen.orientation && screen.orientation.lock) {
+        await screen.orientation.lock('landscape').then(() => { locked = true; }).catch(() => {});
+      }
+    } catch (e) {}
+  }
+  // 竖屏且无法调用系统横屏锁（例如 iOS Safari）：启用 90° CSS 旋转全屏
+  scrRot.value = !locked && window.innerWidth < window.innerHeight;
+  nextTick(fitBox);
+}
+function exitScreenFull() {
+  scrFull.value = false; scrRot.value = false;
+  try { if (document.fullscreenElement) document.exitFullscreen().catch(() => {}); } catch (e) {}
+  try { if (screen.orientation && screen.orientation.unlock) screen.orientation.unlock(); } catch (e) {}
+  nextTick(fitBox);
+}
+const onFsChange = () => { if (!document.fullscreenElement && !scrRot.value) scrFull.value = false; };
+watch([vw, vh], () => {
+  if (scrFull.value && scrRot.value && vw.value > vh.value) scrRot.value = false;
+  if (scrScale.value > 1) setScrZoom(scrScale.value);
+});
+
 // 共享画面卡顿自愈：画面可见时定期检查解码帧数，停住就向服务器要一个关键帧
 const screenVid = ref(null);
 let stallTimer = null, lastFrames = -1, stallHits = 0;
@@ -454,6 +541,7 @@ onMounted(() => {
   window.addEventListener('hashchange', onHash);
   window.addEventListener('resize', onResize);
   window.addEventListener('beforeunload', warnLeave);
+  document.addEventListener('fullscreenchange', onFsChange);
   // 客户端打开窗口时带了要做的事：发起一场新的，或者进某个会议号
   if (EMB && EMB.create && !roomOfHash()) {
     st.phase = 'starting';
@@ -465,6 +553,8 @@ onBeforeUnmount(() => {
   window.removeEventListener('hashchange', onHash);
   window.removeEventListener('resize', onResize);
   window.removeEventListener('beforeunload', warnLeave);
+  document.removeEventListener('fullscreenchange', onFsChange);
+  exitScreenFull();
   endDrag();
   stopStallWatch();
   clearTimeout(tipTimer);
@@ -651,8 +741,8 @@ onBeforeUnmount(() => {
       <div class="body">
         <section class="stage" :class="{ staged }">
           <!-- 主区域：别人共享的屏幕 / 自己共享时的预览和状态 / 演讲者视图里放大的那个人 -->
-          <div v-if="screenStream || sharingSelf" ref="mainEl" class="main" @pointerdown="selLayer = ''">
-            <video v-if="screenStream" ref="screenVid" v-stream="screenStream" class="fit" autoplay playsinline muted @loadedmetadata="onVidSize" @resize="onVidSize"></video>
+          <div v-if="screenStream || sharingSelf" ref="mainEl" class="main" :class="{ 'scr-full': scrFull, 'scr-rot': scrRot, zoomed: scrScale > 1 }" @pointerdown="selLayer = ''" @touchstart="onScrTouchStart" @touchmove="onScrTouchMove" @touchend="onScrTouchEnd" @wheel="onScrWheel">
+            <video v-if="screenStream" ref="screenVid" v-stream="screenStream" class="fit" :style="scrStyle" autoplay playsinline muted @loadedmetadata="onVidSize" @resize="onVidSize"></video>
             <video v-else-if="showBoard && st.ownScreen" ref="screenVid" v-stream="st.ownScreen" class="fit" autoplay playsinline muted @loadedmetadata="onVidSize" @resize="onVidSize"></video>
             <div v-else-if="showBoard" class="board" :style="boxStyle"><span>正在取推出去的画面…</span></div>
             <div v-else class="sharing">
@@ -752,7 +842,11 @@ onBeforeUnmount(() => {
             </div>
             <span v-if="screenStream" class="tag">{{ sharer.name }} 的共享</span>
             <span v-else-if="showBoard" class="tag">推出去的画面（大家看到的就是这样）</span>
-            <button v-if="sharer && sharer.ctl" class="btn sm corner" title="对方在电脑上点了接受后，你就能操作那台电脑" @click.stop="requestControl(sharer)">请求控制</button>
+            <div v-if="screenStream" class="scr-ctls" @click.stop @touchstart.stop>
+              <button v-if="scrScale > 1.05" class="btn sm" title="还原缩放" @click="resetScrZoom">{{ scrScale.toFixed(1) }}×</button>
+              <button v-if="sharer && sharer.ctl" class="btn sm" title="对方在电脑上点了接受后，你就能操作那台电脑" @click="requestControl(sharer)">请求控制</button>
+              <button class="btn sm" :title="scrFull ? '退出全屏' : '横屏全屏'" @click="toggleScreenFull"><svg class="ic" viewBox="0 0 24 24" v-html="scrFull ? IC.unfull : IC.full"></svg><span>{{ scrFull ? '退出' : '横屏' }}</span></button>
+            </div>
           </div>
           <div v-else-if="mainTile" class="main tile" :class="{ speaking: st.speaker === mainTile.id && !mainTile.muted }">
             <video v-if="mainTile.cam" v-stream="mainTile.cam" class="fit" :class="{ mirror: mainTile.mirror }" autoplay playsinline muted></video>
@@ -1186,9 +1280,13 @@ onBeforeUnmount(() => {
 .stage{flex:1;min-width:0;min-height:0;display:flex;flex-direction:column;gap:10px;position:relative}
 .stage.staged{flex-direction:row}
 .grid{flex:1;min-height:0;display:grid;gap:10px}
-.main{flex:1;min-width:0;min-height:0;position:relative;background:#000;border-radius:14px;overflow:hidden}
+.main{flex:1;min-width:0;min-height:0;position:relative;background:#000;border-radius:14px;overflow:hidden;touch-action:none}
 .main.tile{background:var(--m-panel)}
-.main video.fit{object-fit:contain}
+.main video.fit{object-fit:contain;transform-origin:center center;will-change:transform}
+.main.scr-full{position:fixed;inset:0;z-index:45;border-radius:0;width:100vw;height:100dvh}
+.main.scr-full.scr-rot{width:100dvh;height:100vw;left:50%;top:50%;inset:auto;transform:translate(-50%,-50%) rotate(90deg);transform-origin:center center}
+.scr-ctls{position:absolute;right:10px;top:10px;display:flex;align-items:center;gap:6px;z-index:4}
+.scr-ctls .btn{background:rgba(16,21,28,.78);backdrop-filter:blur(6px)}
 .strip{flex:none;width:212px;display:flex;flex-direction:column;gap:10px;overflow:hidden}
 .strip .tile{flex:none;aspect-ratio:16/9;width:100%}
 .more{flex:none;height:34px;border:1px dashed var(--m-line);border-radius:10px;background:transparent;color:var(--m-muted);font:inherit;font-size:12.5px;cursor:pointer}
@@ -1417,6 +1515,19 @@ video.mirror{transform:scaleX(-1)}
   .bar-c{flex:1;overflow-x:auto;justify-content:flex-start}
   .ctl{min-width:56px;font-size:11px;padding:0 4px}
   .leave{min-width:60px;padding:0 12px}
+}
+/* 手机物理横屏：压低顶栏与底栏、侧栏放右侧，把面积留给共享桌面 */
+@media (max-height:520px) and (orientation:landscape){
+  .top{height:34px;padding:0 10px}
+  .body{padding:4px 8px 0;gap:6px}
+  .stage.staged{flex-direction:row}
+  .strip{width:136px;height:auto;flex-direction:column}
+  .strip .tile{width:100%;height:auto;aspect-ratio:16/9}
+  .bar{margin-top:4px;padding:4px 8px calc(4px + env(safe-area-inset-bottom))}
+  .ctl{height:38px;min-width:44px}
+  .ctl>span{display:none}
+  .ctl-up{height:38px}
+  .leave{height:34px}
 }
 @media (prefers-reduced-motion:reduce){.tile,.ctl{transition:none}.dm{animation-duration:14s}}
 </style>
