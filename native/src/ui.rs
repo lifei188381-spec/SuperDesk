@@ -1023,7 +1023,40 @@ async fn meet_targets() -> R<Value> {
 static MEET_SHARING_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static MEET_FORCE_CLOSE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static MEET_CHAT_VISIBLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+static MEET_FLOAT_VISIBLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static MEET_HOVER_TASK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static MEET_FLOAT_STATE: std::sync::OnceLock<std::sync::Mutex<Value>> = std::sync::OnceLock::new();
+
+fn start_float_hover_watcher(app: tauri::AppHandle) {
+    use std::sync::atomic::Ordering;
+    if MEET_HOVER_TASK.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    tauri::async_runtime::spawn(async move {
+        use tauri::Emitter;
+        let mut last = false;
+        while MEET_FLOAT_VISIBLE.load(Ordering::Relaxed) {
+            if let Some(w) = app.get_webview_window("meet-float") {
+                if let (Ok(cur), Ok(pos), Ok(sz)) = (w.cursor_position(), w.outer_position(), w.outer_size()) {
+                    // 扣除透明阴影留白（仅在可见胶囊区域附近触发）
+                    let pad = 6.0;
+                    let inside = cur.x >= pos.x as f64 + pad
+                        && cur.x <= (pos.x as f64 + sz.width as f64) - pad
+                        && cur.y >= pos.y as f64 + pad
+                        && cur.y <= (pos.y as f64 + sz.height as f64) - pad;
+                    if inside != last {
+                        last = inside;
+                        let _ = app.emit_to("meet-float", "meet-float-hover", inside);
+                    }
+                }
+            } else {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        }
+        MEET_HOVER_TASK.store(false, Ordering::SeqCst);
+    });
+}
 
 fn float_state_store() -> &'static std::sync::Mutex<Value> {
     MEET_FLOAT_STATE.get_or_init(|| std::sync::Mutex::new(json!({})))
@@ -1046,6 +1079,8 @@ fn configure_overlay_window(w: &tauri::WebviewWindow) {
                         let behavior: usize = 1 | 16 | 64 | 256;
                         let _: () = msg_send![obj, setCollectionBehavior: behavior];
                         let _: () = msg_send![obj, setHasShadow: false];
+                        let _: () = msg_send![obj, setHidesOnDeactivate: false];
+                        let _: () = msg_send![obj, setAcceptsMouseMovedEvents: true];
                     }
                 }
             }
@@ -1066,6 +1101,7 @@ fn primary_work_rect(app: &tauri::AppHandle) -> (f64, f64, f64, f64) {
 
 /// 关闭所有会议附属浮层窗口（悬浮条、聊天浮层、批注层）
 fn close_meet_overlays(app: &tauri::AppHandle) {
+    MEET_FLOAT_VISIBLE.store(false, std::sync::atomic::Ordering::Relaxed);
     for label in ["meet-float", "meet-chat", "meet-annotate"] {
         if let Some(w) = app.get_webview_window(label) {
             let _ = w.close();
@@ -1086,10 +1122,10 @@ async fn meet_float_enter(app: tauri::AppHandle) -> R<()> {
         let _ = w.set_always_on_top(true);
         configure_overlay_window(&w);
     } else {
-        let bw = 252.0;
-        let bh = 52.0;
-        let x = (mx + mw - bw - 18.0).max(mx + 8.0);
-        let y = my + 42.0;
+        let bw = 248.0;
+        let bh = 64.0;
+        let x = (mx + mw - bw - 14.0).max(mx + 8.0);
+        let y = my + 36.0;
         let w = WebviewWindowBuilder::new(&app, "meet-float", WebviewUrl::App(ui_page(&app, "meet-float.html").into()))
             .additional_browser_args(WV2_ARGS)
             .title("SuperDesk 会议悬浮窗")
@@ -1135,12 +1171,15 @@ async fn meet_float_enter(app: tauri::AppHandle) -> R<()> {
         let _ = w.set_ignore_cursor_events(true);
         configure_overlay_window(&w);
     }
+    MEET_FLOAT_VISIBLE.store(true, std::sync::atomic::Ordering::Relaxed);
+    start_float_hover_watcher(app);
     Ok(())
 }
 
 /// 退出悬浮模式：隐藏悬浮条与聊天浮层，按需恢复会议主窗口（三级全览态）
 #[tauri::command]
 fn meet_float_exit(app: tauri::AppHandle, show_meet: bool) -> R<()> {
+    MEET_FLOAT_VISIBLE.store(false, std::sync::atomic::Ordering::Relaxed);
     for label in ["meet-float", "meet-chat"] {
         if let Some(w) = app.get_webview_window(label) {
             let _ = w.hide();

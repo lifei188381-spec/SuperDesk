@@ -13,8 +13,7 @@ const IC = {
   chat: '<path d="M4 5h16a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1h-8l-5 4v-4H4a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1z"/>',
   shield: '<path d="M12 3l7 3v5c0 4.5-3 8.2-7 10-4-1.8-7-5.5-7-10V6z"/>',
   expand: '<path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/>',
-  stop: '<rect x="6" y="6" width="12" height="12" rx="2" fill="currentColor"/>',
-  grip: '<circle cx="9" cy="7" r="1.3" fill="currentColor"/><circle cx="15" cy="7" r="1.3" fill="currentColor"/><circle cx="9" cy="12" r="1.3" fill="currentColor"/><circle cx="15" cy="12" r="1.3" fill="currentColor"/><circle cx="9" cy="17" r="1.3" fill="currentColor"/><circle cx="15" cy="17" r="1.3" fill="currentColor"/>',
+  stop: '<rect x="6" y="6" width="12" height="12" rx="2.5" fill="currentColor"/>',
 };
 
 const st = reactive({
@@ -34,14 +33,12 @@ const st = reactive({
   locked: false,
   waiting: [],
   hands: [],
-  theme: 'auto',
+  theme: 'system',
 });
 
-// 系统明暗主题监听
 const sysDark = ref(window.matchMedia?.('(prefers-color-scheme: dark)').matches ?? true);
-const isDark = computed(() => st.theme === 'dark' || (st.theme === 'auto' && sysDark.value));
+const isDark = computed(() => st.theme === 'dark' || ((st.theme === 'system' || st.theme === 'auto') && sysDark.value));
 
-// 一级(false) ↔ 二级(true) + 子菜单锁定 + 左右锚定方向
 const expanded = ref(false);
 const anchorRight = ref(true);
 const popover = ref(''); // '' | 'perm' | 'annotate'
@@ -71,9 +68,9 @@ function onPointerEnter() {
   clearTimeout(shrinkTimer);
   if (expanded.value || dragging) return;
   enterTimer = setTimeout(async () => {
-    await resizeWin(576, 56);
+    await resizeWin(584, 68);
     requestAnimationFrame(() => { expanded.value = true; });
-  }, 120);
+  }, 110);
 }
 
 function onPointerLeave() {
@@ -82,26 +79,26 @@ function onPointerLeave() {
   leaveTimer = setTimeout(() => {
     expanded.value = false;
     shrinkTimer = setTimeout(() => {
-      if (!expanded.value && !popover.value) resizeWin(252, 52);
+      if (!expanded.value && !popover.value) resizeWin(248, 64);
     }, 240);
-  }, 340);
+  }, 320);
 }
 
 async function togglePopover(name) {
   if (popover.value === name) {
     popover.value = '';
-    await resizeWin(576, 56);
+    await resizeWin(584, 68);
   } else {
     popover.value = name;
     expanded.value = true;
-    await resizeWin(576, 268);
+    await resizeWin(584, 286);
   }
 }
 
 async function closePopover() {
   if (!popover.value) return;
   popover.value = '';
-  await resizeWin(576, 56);
+  await resizeWin(584, 68);
 }
 
 function act(type, extra = {}) {
@@ -122,6 +119,7 @@ function onDragStart(e) {
 }
 
 let unlisten = null;
+let unHover = null;
 let mq = null;
 const onMq = (e) => { sysDark.value = e.matches; };
 
@@ -133,6 +131,11 @@ onMounted(async () => {
     applyState(cur);
   } catch {}
   unlisten = await listen('meet-float-state', (ev) => applyState(ev.payload));
+  // 全局鼠标命中监听：即使当前焦点在别的软件里，鼠标滑过一级气泡也会立刻展开二级
+  unHover = await listen('meet-float-hover', (ev) => {
+    if (ev.payload) onPointerEnter();
+    else onPointerLeave();
+  });
 });
 
 onBeforeUnmount(() => {
@@ -141,6 +144,7 @@ onBeforeUnmount(() => {
   clearTimeout(shrinkTimer);
   mq?.removeEventListener?.('change', onMq);
   if (typeof unlisten === 'function') unlisten();
+  if (typeof unHover === 'function') unHover();
 });
 </script>
 
@@ -152,17 +156,15 @@ onBeforeUnmount(() => {
     @pointerleave="onPointerLeave"
   >
     <div class="pill" :class="{ expanded }" @pointerdown="onDragStart">
-      <!-- 左侧始终显示的一级核心信息：红点 + 时长 + 发言人 -->
+      <!-- 一级极简灵动岛胶囊：呼吸红点 + 时长 + 当前发言人 -->
       <div class="core">
-        <span class="grip" title="拖动悬浮窗"><svg viewBox="0 0 24 24" v-html="IC.grip"></svg></span>
-        <span class="dot" title="正在共享屏幕"></span>
+        <span class="live-dot" title="正在共享屏幕"></span>
         <span class="time">{{ st.elapsed }}</span>
-        <span class="sep"></span>
+        <span class="dot-sep">·</span>
         <span class="spk" :class="{ active: !!st.speaker }" :title="speakerLabel">
           <i v-if="st.speaker" class="wave"><span></span><span></span><span></span></i>
           <b class="spk-t">{{ speakerLabel }}</b>
         </span>
-        <!-- 仅一级收起时展示的极简状态提醒 -->
         <span v-if="!expanded && !st.mic" class="mini-mute" title="麦克风已静音">
           <svg viewBox="0 0 24 24" v-html="IC.micOff"></svg>
         </span>
@@ -181,7 +183,7 @@ onBeforeUnmount(() => {
         <button class="tbtn" :class="{ on: st.wbMode === 'annotate' || popover === 'annotate' }" title="桌面批注与录制设置" @click.stop="togglePopover('annotate')">
           <svg viewBox="0 0 24 24" v-html="IC.pen"></svg>
         </button>
-        <button class="tbtn" :class="{ on: st.chatVisible }" :title="st.chatVisible ? '隐藏左下角聊天浮层（右键快捷回复）' : '显示左下角聊天浮层'" @click.stop="act('toggleChatFloat')" @contextmenu.prevent="act('replyChat')">
+        <button class="tbtn" :class="{ on: st.chatVisible }" :title="st.chatVisible ? '隐藏左下角聊天浮层' : '显示左下角聊天浮层'" @click.stop="act('toggleChatFloat')">
           <svg viewBox="0 0 24 24" v-html="IC.chat"></svg>
           <i v-if="st.unread > 0" class="bdg">{{ st.unread > 99 ? '99+' : st.unread }}</i>
         </button>
@@ -201,7 +203,7 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <!-- 二级子菜单：批注与录制合成快捷面板 -->
+    <!-- 二级子菜单：桌面批注 -->
     <div v-if="popover === 'annotate'" class="pop" @pointerdown.stop>
       <div class="pop-hd">
         <b>桌面批注</b>
@@ -277,101 +279,101 @@ onBeforeUnmount(() => {
   height: 100%;
   display: flex;
   flex-direction: column;
-  padding: 6px;
+  padding: 12px 14px;
   box-sizing: border-box;
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
-  font-size: 12px;
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Microsoft YaHei", sans-serif;
+  font-size: 12.5px;
+  -webkit-font-smoothing: antialiased;
 }
 .wrap.anchor-r { align-items: flex-end; }
 .wrap.anchor-l { align-items: flex-start; }
 
 .wrap.dark {
-  --bg: rgba(20, 23, 30, 0.88);
+  --bg: rgba(18, 20, 26, 0.86);
   --bd: rgba(255, 255, 255, 0.14);
-  --fg: #eef1f7;
-  --muted: rgba(238, 241, 247, 0.62);
-  --hover: rgba(255, 255, 255, 0.12);
-  --shadow: 0 8px 24px rgba(0, 0, 0, 0.42);
-  --pop-bg: rgba(22, 26, 34, 0.96);
+  --hl: inset 0 0.5px 0 rgba(255, 255, 255, 0.18);
+  --fg: #f4f6fa;
+  --muted: rgba(244, 246, 250, 0.62);
+  --hover: rgba(255, 255, 255, 0.11);
+  --shadow: 0 6px 18px rgba(0, 0, 0, 0.34), 0 1px 3px rgba(0, 0, 0, 0.22);
+  --pop-bg: rgba(22, 25, 33, 0.94);
 }
 .wrap.light {
-  --bg: rgba(255, 255, 255, 0.92);
-  --bd: rgba(15, 23, 42, 0.12);
-  --fg: #181c24;
-  --muted: rgba(24, 28, 36, 0.58);
-  --hover: rgba(15, 23, 42, 0.08);
-  --shadow: 0 8px 24px rgba(15, 23, 42, 0.16);
-  --pop-bg: rgba(255, 255, 255, 0.97);
+  --bg: rgba(255, 255, 255, 0.9);
+  --bd: rgba(15, 23, 42, 0.1);
+  --hl: inset 0 0.5px 0 rgba(255, 255, 255, 0.9);
+  --fg: #141820;
+  --muted: rgba(20, 24, 32, 0.54);
+  --hover: rgba(15, 23, 42, 0.07);
+  --shadow: 0 6px 18px rgba(15, 23, 42, 0.14), 0 1px 3px rgba(15, 23, 42, 0.08);
+  --pop-bg: rgba(255, 255, 255, 0.96);
 }
 
 .pill {
-  height: 40px;
-  max-width: 236px;
+  height: 36px;
+  max-width: 218px;
   display: flex;
   align-items: center;
-  padding: 0 10px 0 8px;
+  padding: 0 13px;
   border-radius: 999px;
   background: var(--bg);
   color: var(--fg);
   border: 1px solid var(--bd);
-  box-shadow: var(--shadow);
-  backdrop-filter: blur(18px);
-  -webkit-backdrop-filter: blur(18px);
+  box-shadow: var(--shadow), var(--hl);
+  backdrop-filter: blur(22px) saturate(160%);
+  -webkit-backdrop-filter: blur(22px) saturate(160%);
   overflow: hidden;
   cursor: grab;
-  transition: max-width 0.24s cubic-bezier(0.22, 1, 0.36, 1), padding 0.22s ease, border-radius 0.22s ease;
+  transition:
+    max-width 0.26s cubic-bezier(0.22, 1, 0.36, 1),
+    height 0.22s cubic-bezier(0.22, 1, 0.36, 1),
+    padding 0.22s ease;
 }
 .pill:active { cursor: grabbing; }
 .pill.expanded {
-  max-width: 560px;
-  padding: 0 8px 0 10px;
+  height: 42px;
+  max-width: 554px;
+  padding: 0 8px 0 14px;
 }
 
 .core {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 7px;
   flex-shrink: 0;
 }
-.grip {
-  width: 14px;
-  height: 14px;
-  display: inline-flex;
-  color: var(--muted);
-  opacity: 0.65;
-}
-.grip svg { width: 14px; height: 14px; }
 
-.dot {
-  width: 8px;
-  height: 8px;
+.live-dot {
+  width: 7px;
+  height: 7px;
   border-radius: 50%;
-  background: #ef4444;
+  background: #22c55e;
   flex-shrink: 0;
-  box-shadow: 0 0 0 0 rgba(239, 68, 68, 0.65);
-  animation: pulse 1.8s infinite;
+  box-shadow: 0 0 0 0 rgba(34, 197, 94, 0.6);
+  animation: breathe 2.2s infinite;
 }
-@keyframes pulse {
-  0% { box-shadow: 0 0 0 0 rgba(239, 68, 68, 0.65); }
-  70% { box-shadow: 0 0 0 6px rgba(239, 68, 68, 0); }
-  100% { box-shadow: 0 0 0 0 rgba(239, 68, 68, 0); }
+@keyframes breathe {
+  0% { box-shadow: 0 0 0 0 rgba(34, 197, 94, 0.55); }
+  70% { box-shadow: 0 0 0 5px rgba(34, 197, 94, 0); }
+  100% { box-shadow: 0 0 0 0 rgba(34, 197, 94, 0); }
 }
 
 .time {
   font-variant-numeric: tabular-nums;
   font-weight: 600;
-  letter-spacing: 0.3px;
+  font-size: 12.5px;
+  letter-spacing: 0.2px;
 }
-.sep {
-  width: 1px;
-  height: 12px;
-  background: var(--bd);
+.dot-sep {
+  color: var(--muted);
+  font-weight: 700;
+  margin: 0 -2px;
 }
 .spk {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  max-width: 88px;
+  gap: 5px;
+  max-width: 92px;
   color: var(--muted);
 }
 .spk.active { color: var(--fg); }
@@ -383,33 +385,34 @@ onBeforeUnmount(() => {
 }
 .wave {
   display: inline-flex;
-  align-items: flex-end;
+  align-items: center;
   gap: 1.5px;
-  height: 10px;
+  height: 11px;
 }
 .wave span {
   width: 2px;
   background: #22c55e;
-  border-radius: 1px;
-  animation: eq 0.9s infinite ease-in-out;
+  border-radius: 99px;
+  animation: eq 0.95s infinite ease-in-out;
 }
 .wave span:nth-child(1) { height: 5px; animation-delay: 0s; }
-.wave span:nth-child(2) { height: 10px; animation-delay: 0.18s; }
-.wave span:nth-child(3) { height: 6px; animation-delay: 0.36s; }
+.wave span:nth-child(2) { height: 10px; animation-delay: 0.16s; }
+.wave span:nth-child(3) { height: 6px; animation-delay: 0.32s; }
 @keyframes eq {
   0%, 100% { transform: scaleY(0.45); }
   50% { transform: scaleY(1); }
 }
 
 .mini-mute {
-  width: 18px;
-  height: 18px;
+  width: 16px;
+  height: 16px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   color: #f87171;
+  margin-left: 1px;
 }
-.mini-mute svg { width: 14px; height: 14px; stroke: currentColor; fill: none; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+.mini-mute svg { width: 13px; height: 13px; stroke: currentColor; fill: none; stroke-width: 2.1; stroke-linecap: round; stroke-linejoin: round; }
 .mini-bdg {
   min-width: 16px;
   height: 16px;
@@ -427,11 +430,11 @@ onBeforeUnmount(() => {
 .tools {
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: 3px;
   opacity: 0;
-  transform: translateX(8px);
+  transform: translateX(6px);
   pointer-events: none;
-  transition: opacity 0.18s ease, transform 0.22s cubic-bezier(0.22, 1, 0.36, 1);
+  transition: opacity 0.18s ease, transform 0.24s cubic-bezier(0.22, 1, 0.36, 1);
   margin-left: 4px;
 }
 .tools.show {
@@ -441,16 +444,16 @@ onBeforeUnmount(() => {
 }
 .vdiv {
   width: 1px;
-  height: 18px;
+  height: 16px;
   background: var(--bd);
-  margin: 0 2px;
+  margin: 0 3px;
   flex-shrink: 0;
 }
 
 .tbtn {
   position: relative;
-  height: 28px;
-  min-width: 28px;
+  height: 29px;
+  min-width: 29px;
   padding: 0 6px;
   border: 0;
   border-radius: 999px;
@@ -466,21 +469,21 @@ onBeforeUnmount(() => {
   transition: background 0.15s ease, color 0.15s ease;
 }
 .tbtn:hover { background: var(--hover); }
-.tbtn svg { width: 15px; height: 15px; stroke: currentColor; fill: none; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+.tbtn svg { width: 15px; height: 15px; stroke: currentColor; fill: none; stroke-width: 1.9; stroke-linecap: round; stroke-linejoin: round; }
 .tbtn.off { color: #f87171; }
 .tbtn.on { background: rgba(59, 130, 246, 0.2); color: #60a5fa; }
-.wrap.light .tbtn.on { background: rgba(37, 99, 235, 0.14); color: #2563eb; }
-.tbtn.pri { background: rgba(59, 130, 246, 0.18); color: #60a5fa; padding: 0 9px; }
+.wrap.light .tbtn.on { background: rgba(37, 99, 235, 0.12); color: #2563eb; }
+.tbtn.pri { background: rgba(59, 130, 246, 0.18); color: #60a5fa; padding: 0 10px; }
 .wrap.light .tbtn.pri { background: rgba(37, 99, 235, 0.12); color: #2563eb; }
-.tbtn.pri:hover { background: rgba(59, 130, 246, 0.3); }
-.tbtn.stop { background: #ef4444; color: #fff; padding: 0 8px; }
+.tbtn.pri:hover { background: rgba(59, 130, 246, 0.28); }
+.tbtn.stop { background: #ef4444; color: #fff; padding: 0 9px; margin-left: 2px; }
 .tbtn.stop:hover { background: #dc2626; }
 .tbtn.txt { padding: 0 8px; }
 
 .bdg {
   position: absolute;
-  top: -2px;
-  right: -2px;
+  top: -1px;
+  right: -1px;
   min-width: 14px;
   height: 14px;
   padding: 0 3px;
@@ -497,76 +500,30 @@ onBeforeUnmount(() => {
 .bdg.warn { background: #f59e0b; color: #111; }
 
 .pop {
-  margin-top: 6px;
-  width: 272px;
-  padding: 10px 12px;
-  border-radius: 14px;
+  margin-top: 8px;
+  width: 274px;
+  padding: 12px 14px;
+  border-radius: 16px;
   background: var(--pop-bg);
   color: var(--fg);
   border: 1px solid var(--bd);
-  box-shadow: var(--shadow);
-  backdrop-filter: blur(18px);
+  box-shadow: var(--shadow), var(--hl);
+  backdrop-filter: blur(22px) saturate(160%);
+  -webkit-backdrop-filter: blur(22px) saturate(160%);
   display: flex;
   flex-direction: column;
   gap: 8px;
 }
-.pop-hd {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  font-size: 12px;
-}
-.pop-x {
-  border: 0;
-  background: var(--hover);
-  color: var(--fg);
-  border-radius: 6px;
-  padding: 2px 8px;
-  font-size: 11px;
-  cursor: pointer;
-}
-.pop-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 4px 2px;
-  cursor: pointer;
-  border-radius: 6px;
-}
+.pop-hd { display: flex; align-items: center; justify-content: space-between; font-size: 12.5px; }
+.pop-x { border: 0; background: var(--hover); color: var(--fg); border-radius: 7px; padding: 3px 9px; font-size: 11px; cursor: pointer; }
+.pop-row { display: flex; align-items: center; justify-content: space-between; padding: 5px 4px; cursor: pointer; border-radius: 8px; }
 .pop-row:hover { background: var(--hover); }
-.sw {
-  width: 30px;
-  height: 17px;
-  border-radius: 999px;
-  background: var(--bd);
-  position: relative;
-  transition: background 0.16s ease;
-}
-.sw::after {
-  content: '';
-  position: absolute;
-  top: 2px;
-  left: 2px;
-  width: 13px;
-  height: 13px;
-  border-radius: 50%;
-  background: #fff;
-  transition: transform 0.16s ease;
-}
+.sw { width: 30px; height: 17px; border-radius: 999px; background: var(--bd); position: relative; transition: background 0.16s ease; }
+.sw::after { content: ''; position: absolute; top: 2px; left: 2px; width: 13px; height: 13px; border-radius: 50%; background: #fff; transition: transform 0.16s ease; }
 .sw.on { background: #3b82f6; }
 .sw.on::after { transform: translateX(13px); }
-
 .pop-acts { display: flex; gap: 6px; }
-.pbtn {
-  flex: 1;
-  height: 26px;
-  border: 1px solid var(--bd);
-  border-radius: 7px;
-  background: var(--hover);
-  color: var(--fg);
-  font-size: 11px;
-  cursor: pointer;
-}
+.pbtn { flex: 1; height: 27px; border: 1px solid var(--bd); border-radius: 8px; background: var(--hover); color: var(--fg); font-size: 11.5px; cursor: pointer; }
 .pbtn.pri { background: #3b82f6; border-color: #3b82f6; color: #fff; }
 .pbtn.danger { color: #f87171; border-color: rgba(248, 113, 113, 0.35); }
 .pop-sec { border-top: 1px solid var(--bd); padding-top: 6px; display: flex; flex-direction: column; gap: 4px; }

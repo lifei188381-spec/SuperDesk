@@ -1680,8 +1680,52 @@ onBeforeUnmount(() => {
 .player .mh strong{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .player video{width:100%;max-height:80vh;background:#000;border-radius:8px}
 
-/* ---------- 会议中：一律深色 ---------- */
+/* ---------- 会议中：跟随系统明暗主题 ---------- */
 .meet{--m-bg:#0d0f13;--m-panel:#16191f;--m-raise:#1e222a;--m-line:#2a2f38;--m-fg:#e9ecf1;--m-muted:#8b93a1;height:100%;display:flex;flex-direction:column;background:var(--m-bg);color:var(--m-fg);position:relative}
+:root[data-theme="light"] .meet{--m-bg:#f3f5f9;--m-panel:#ffffff;--m-raise:#ffffff;--m-line:#dde2e8;--m-fg:#181c24;--m-muted:#5c6573}
+:root[data-theme="light"] .meet .btn:hover{background:#eef1f6}
+:root[data-theme="light"] .top{background:#ffffff;border-bottom-color:#e5e9f0}
+:root[data-theme="light"] .bar{background:#ffffff;border-top-color:#e5e9f0}
+:root[data-theme="light"] .ctl:hover:not(:disabled),
+:root[data-theme="light"] .ctl.on,
+:root[data-theme="light"] .ctl-up:hover,
+:root[data-theme="light"] .ctl-up.on,
+:root[data-theme="light"] .x:hover:not(:disabled),
+:root[data-theme="light"] .x.on,
+:root[data-theme="light"] .sq-stk:hover,
+:root[data-theme="light"] .stk-grid button:hover,
+:root[data-theme="light"] .menu.react>button:hover,
+:root[data-theme="light"] .emoji-grid button:hover,
+:root[data-theme="light"] .obs-row:hover,
+:root[data-theme="light"] .side li:hover,
+:root[data-theme="light"] .dev-menu .dev-opt.cur{background:rgba(15,23,42,.07)}
+:root[data-theme="light"] .menu,
+:root[data-theme="light"] .modal{box-shadow:0 12px 32px rgba(15,23,42,.14)}
+:root[data-theme="light"] .menu>button:hover,
+:root[data-theme="light"] .obs-add-menu button:hover{background:#eef1f6}
+:root[data-theme="light"] .seg button.on,
+:root[data-theme="light"] .emo-tabs button.on{background:#e7ecf3;color:#181c24}
+:root[data-theme="light"] .pill:hover{border-color:#b8c2d0}
+:root[data-theme="light"] .tile{background:#e8edf4}
+:root[data-theme="light"] .avatar,
+:root[data-theme="light"] .av{background:linear-gradient(135deg,#cbd5e1,#94a3b8);color:#1e293b}
+:root[data-theme="light"] .sharing{background:radial-gradient(600px 300px at 50% 35%,rgba(53,196,106,.12),transparent 70%),#f3f5f9}
+:root[data-theme="light"] .msg.mine .mt{background:#fde8ea;color:#181c24}
+:root[data-theme="light"] .mc-row{background:rgba(15,23,42,.04)}
+:root[data-theme="light"] .pk-scr,
+:root[data-theme="light"] .pk-app{background:#f8fafc}
+:root[data-theme="light"] .pk-scr:hover,
+:root[data-theme="light"] .pk-app:hover{border-color:#94a3b8}
+:root[data-theme="light"] .pk-scr.on,
+:root[data-theme="light"] .pk-app.on{background:color-mix(in srgb,var(--brand) 8%,#ffffff)}
+:root[data-theme="light"] .scr-art{background:linear-gradient(135deg,#e2e8f0,#cbd5e1);color:#64748b}
+:root[data-theme="light"] .qr-warn{background:#fef3c7;color:#92400e}
+:root[data-theme="light"] .qr-url{color:#475569}
+:root[data-theme="light"] .tip{background:rgba(255,251,235,.96);border-color:rgba(217,119,6,.3);color:#92400e;box-shadow:0 8px 24px rgba(15,23,42,.12)}
+:root[data-theme="light"] .tip.info{background:rgba(239,246,255,.96);border-color:rgba(37,99,235,.28);color:#1e40af}
+:root[data-theme="light"] .scr-ctls .btn,
+:root[data-theme="light"] .ltools .btn{background:rgba(255,255,255,.88);color:#181c24;border-color:rgba(15,23,42,.14)}
+:root[data-theme="light"] .menu-line{color:#1d4ed8}
 .meet .btn{background:var(--m-raise);border-color:var(--m-line);color:var(--m-fg)}
 .meet .btn:hover{background:#272c35}
 .meet .btn.pri{background:var(--brand);border-color:var(--brand);color:#fff}
