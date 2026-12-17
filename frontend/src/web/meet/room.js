@@ -77,6 +77,8 @@ export const st = reactive({
   // 录制：rec 是会议里的状态 { on, since, by }；recLobby 进门前看到“正在录制”；canRecord 服务器能录（装了 FFmpeg）
   rec: { on: false }, recLobby: false, canRecord: false, recBusy: false,
   recs: null, // 我的录像：{ available, why, maxKeepDays, list }（登录了才有）
+  wb: { mode: 'off', by: '', allowAll: true, items: [] }, // 白板与画面批注
+  lasers: [], // 激光笔：{ by, name, x, y, at }
 });
 
 // ---------- 信令 ----------
@@ -309,6 +311,7 @@ function onEvent(m) {
     st.screenBusy = false;
     if (!m.on) { previewOwn(false); roomCastOff(); st.shareSel = null; }
     else if (EMB && EMB.room) roomCastOn(m.audio);
+    else previewOwn(true);
     if (m.on) st.tip = '';
     else if (m.reason && m.reason !== '已停止共享') st.tip = '共享停了：' + m.reason;
   } else if (m.ev === 'phone') onPhone(m);
@@ -324,6 +327,20 @@ function onEvent(m) {
     st.rec = { on: !!m.on, since: m.since || 0, by: m.by || '' };
     if (m.on && !was) st.tip = `${m.by || '主持人'}开始录制了：屏幕共享和所有人的声音会被录下来`;
     else if (!m.on && was) st.tip = '录制已停止' + (m.reason ? `（${m.reason}）` : '') + '，发起会议的账号会后可以在“我的录像”里看';
+  } else if (m.ev === 'wb-state') {
+    st.wb = m.wb || { mode: 'off', by: '', allowAll: true, items: [] };
+  } else if (m.ev === 'wb-add') {
+    if (m.item && !st.wb.items.some((x) => x.id === m.item.id)) {
+      st.wb.items.push(m.item);
+      if (st.wb.items.length > 400) st.wb.items.splice(0, st.wb.items.length - 400);
+    }
+  } else if (m.ev === 'wb-del') {
+    st.wb.items = st.wb.items.filter((x) => x.id !== m.id);
+  } else if (m.ev === 'wb-laser') {
+    const now = Date.now();
+    const list = st.lasers.filter((x) => x.by !== m.by && now - x.at < 1500);
+    list.push({ by: m.by, name: m.name, x: m.x, y: m.y, at: now });
+    st.lasers = list;
   } else if (m.ev === 'admitted') { if (st.phase === 'waiting') enter(m.data).catch((e) => { st.phase = 'lobby'; st.err = e.message; }); }
   else if (m.ev === 'closed') {
     if (st.phase === 'waiting') { st.phase = 'ended'; st.ended = m.reason || '会议结束了'; quitting = true; }
@@ -339,7 +356,7 @@ async function enter(r) {
   sendT = transportOf(await call('transport', { dir: 'send' }), 'send');
   recvT = transportOf(await call('transport', { dir: 'recv' }), 'recv');
   if (!st.name) st.name = r.name || '';
-  Object.assign(st, { me: r.me, title: r.title, host: r.host, cohost: !!r.cohost, speaker: r.speaker || '', settings: r.settings || st.settings, rec: r.rec || { on: false }, canRecord: !!r.canRecord, phase: 'room', peers: [], waiting: [], reconnecting: false });
+  Object.assign(st, { me: r.me, title: r.title, host: r.host, cohost: !!r.cohost, speaker: r.speaker || '', settings: r.settings || st.settings, rec: r.rec || { on: false }, canRecord: !!r.canRecord, wb: r.wb || { mode: 'off', by: '', allowAll: true, items: [] }, lasers: [], phase: 'room', peers: [], waiting: [], reconnecting: false });
   for (const p of r.peers) addPeer(p);
   log('join', { n: r.peers.length + 1 });
   syncPhoneCam();
@@ -639,6 +656,28 @@ export async function startShare(sel, label) {
 export function stopShare() {
   act('companion-stop');
   if (canShare) TAURI().core.invoke('meet_stop').catch(() => {});
+}
+/** 共享期间无缝切换到另一块屏幕或应用 */
+export async function switchShare(sel, label) {
+  if (!canShare || st.reconnecting) return;
+  if (st.wb.mode === 'board') await setWbMode('off').catch(() => {});
+  if (st.viaClient) {
+    stopShare();
+    for (let i = 0; i < 30 && st.viaClient; i++) await new Promise((r) => setTimeout(r, 100));
+  }
+  await startShare(sel, label);
+}
+// ---------- 白板与画面批注 ----------
+export const setWbMode = (mode, allowAll) => call('wb-mode', { ...(mode !== undefined ? { mode } : {}), ...(typeof allowAll === 'boolean' ? { allowAll } : {}) }).then((wb) => { if (wb) st.wb = wb; return wb; }).catch((e) => { st.tip = e.message; });
+export const wbAdd = (stroke) => call('wb-add', stroke).catch((e) => { st.tip = e.message; });
+export const wbUndo = () => act('wb-undo');
+export const wbClear = () => act('wb-clear');
+let lastLaserAt = 0;
+export function wbLaser(x, y) {
+  const now = Date.now();
+  if (now - lastLaserAt < 60 || !ws || ws.readyState !== 1) return;
+  lastLaserAt = now;
+  try { ws.send(JSON.stringify({ type: 'wb-laser', x, y })); } catch (e) {}
 }
 
 // ---------- OBS 风格多来源场景图层 ----------
@@ -1237,7 +1276,7 @@ function finish(reason) {
   for (const t of phoneLostTimers.values()) clearTimeout(t);
   phoneLostTimers.clear();
   if (st.viaClient && canShare) TAURI().core.invoke('meet_stop').catch(() => {});
-  Object.assign(st, { peers: [], waiting: [], chat: [], danmaku: [], unread: 0, chatOpen: false, hand: false, mic: false, cam: null, viaClient: false, shareCtl: false, shareSel: null, screenBusy: false, compScreen: '', compCam: '', ownScreen: null, scene: [], layerOk: false, layerMatte: false, phones: [], phone: null, phoneCam: null, phoneQr: null, rec: { on: false }, cohost: false, speaker: '', lastSpeaker: '', tip: '', reconnecting: false });
+  Object.assign(st, { peers: [], waiting: [], chat: [], danmaku: [], unread: 0, chatOpen: false, hand: false, mic: false, cam: null, viaClient: false, shareCtl: false, shareSel: null, screenBusy: false, compScreen: '', compCam: '', ownScreen: null, scene: [], layerOk: false, layerMatte: false, phones: [], phone: null, phoneCam: null, phoneQr: null, rec: { on: false }, wb: { mode: 'off', by: '', allowAll: true, items: [] }, lasers: [], cohost: false, speaker: '', lastSpeaker: '', tip: '', reconnecting: false });
   st.phase = 'ended'; st.ended = reason;
   log('end', { reason });
   if (ws) { try { ws.close(); } catch (e) {} }

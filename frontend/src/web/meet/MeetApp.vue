@@ -9,12 +9,13 @@ import {
   st, EMB, inClient, canShare, peek, create, join, leave, endAll, kick, toggleMic, toggleCam, setVisible,
   toggleHand, lowerHand, sendChat, sendSticker, setDanmaku, openChat, mutePeer, muteAll, setSetting, admit, deny,
   setCohost, giveHost, setShareControl, requestControl, loadMine, saveMeeting, delMeeting, loadMyRooms, inviteRoom,
-  loadTargets, startShare, stopShare,
+  loadTargets, startShare, switchShare, stopShare,
   toggleRecord, loadRecordings, setRecordingKeep, delRecording, retryRecording, shareRecording, recordingUrl, shareLink, meetLink,
   addCamLayer, addImgLayer, replaceImgLayer, addTextLayer, updateTextLayer, addVideoLayer, toggleVideoLayer, setVideoLoop, addScreenLayer, addExtCamLayer, setLayerCamSource,
   setLayer, delLayer, topLayer, moveLayer, toggleLayerVis, previewOwn,
   showPhoneQr, hidePhoneQr, phoneOff,
   refreshDevices, selectMic, selectCam, selectSpk, selectExtCam, selectExtMic, requestScreenKeyframe,
+  setWbMode, wbAdd, wbUndo, wbClear, wbLaser,
 } from './room';
 import { STICKERS, sticker, EMOJI } from './stickers';
 import qrcode from 'qrcode-generator';
@@ -51,6 +52,8 @@ const IC = {
   chev: '<path d="M6 15l6-6 6 6"/>',
   full: '<path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/>',
   unfull: '<path d="M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5"/>',
+  panel: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M15 4v16"/>',
+  pen: '<path d="M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"/>',
 };
 const isMac = !!(EMB && EMB.tb === 'mac');
 const closeWin = () => { try { window.__TAURI__.window.getCurrentWindow().close(); } catch (e) { window.close(); } };
@@ -123,11 +126,24 @@ const again = () => { st.ended = ''; st.err = ''; onHash(); };
 const loginUrl = './';
 
 // ---------- 会议中 ----------
-const panel = ref(''); // '' / people / chat
+// 右侧统一侧栏（参会者 + 聊天 + 表情 + 举手），右上角小图标折叠/展开
+const sideOpen = ref(false), sideTab = ref('chat'); // chat | people
+const sideBadge = computed(() => st.unread + (iAmMod.value ? st.waiting.length : 0) + hands.value);
 const copied = ref(false), pinned = ref(''), page = ref(0);
 const view = ref((() => { try { return localStorage.getItem('sd_meet_view') === 'speaker' ? 'speaker' : 'gallery'; } catch (e) { return 'gallery'; } })());
 function setView(v) { view.value = v; pinned.value = ''; try { localStorage.setItem('sd_meet_view', v); } catch (e) {} }
-function togglePanel(p) { panel.value = panel.value === p ? '' : p; openChat(panel.value === 'chat'); }
+function toggleSide(tab) {
+  if (tab) {
+    if (sideOpen.value && sideTab.value === tab) sideOpen.value = false;
+    else { sideTab.value = tab; sideOpen.value = true; }
+  } else {
+    sideOpen.value = !sideOpen.value;
+  }
+  openChat(sideOpen.value && sideTab.value === 'chat');
+}
+function setSideTab(tab) { sideTab.value = tab; openChat(sideOpen.value && tab === 'chat'); }
+const panel = computed(() => (sideOpen.value ? sideTab.value : ''));
+const togglePanel = (p) => toggleSide(p);
 async function copyLink() {
   const u = meetLink(st.room);
   const text = `${st.title}\n会议号：${fmtNo(st.room)}\n${u}`;
@@ -153,13 +169,16 @@ const hands = computed(() => all.value.filter((t) => t.hand).length);
 const vw = ref(window.innerWidth), vh = ref(window.innerHeight);
 const onResize = () => { vw.value = window.innerWidth; vh.value = window.innerHeight; };
 const narrow = computed(() => vw.value < 760);
-const panelW = computed(() => (panel.value && !narrow.value ? 340 : 0));
+const panelW = computed(() => (sideOpen.value && !narrow.value ? 340 : 0));
 
-// 主区域放什么：别人共享的屏幕 > 自己共享时的预览 / 状态 > 固定的人 / 演讲者视图里正在（或刚才）说话的人
+// 主区域放什么：纯白板 > 别人共享的屏幕 > 自己共享的实时预览 > 固定的人 / 演讲者视图里正在（或刚才）说话的人
+const wbBoard = computed(() => st.wb.mode === 'board');
+const wbAnnotate = computed(() => st.wb.mode === 'annotate' && (!!screenStream.value || sharingSelf.value));
+const wbActive = computed(() => wbBoard.value || wbAnnotate.value);
 const sharingSelf = computed(() => st.viaClient && !sharer.value);
-const staged = computed(() => !!screenStream.value || sharingSelf.value || view.value === 'speaker');
+const staged = computed(() => wbBoard.value || !!screenStream.value || sharingSelf.value || view.value === 'speaker');
 const mainTile = computed(() => {
-  if (screenStream.value || sharingSelf.value || view.value !== 'speaker') return null;
+  if (wbBoard.value || screenStream.value || sharingSelf.value || view.value !== 'speaker') return null;
   const others = all.value.filter((t) => !t.me);
   return others.find((t) => t.id === pinned.value) || others.find((t) => t.id === st.lastSpeaker) || others[0] || meTile.value;
 });
@@ -188,12 +207,11 @@ const cols = computed(() => {
 const gridStyle = computed(() => ({ gridTemplateColumns: `repeat(${cols.value}, minmax(0, 1fr))`, gridTemplateRows: `repeat(${Math.ceil(gallery.value.length / cols.value)}, minmax(0, 1fr))` }));
 const hidden = computed(() => (staged.value ? all.value.length - strip.value.length - (mainTile.value ? 1 : 0) : 0));
 
-// ---------- 共享屏幕（只在客户端里） ----------
-// 先弹出选择面板：一块屏幕，或者勾几个应用（只共享这几个应用的窗口，别的窗口和桌面别人看不到）
+// ---------- 共享屏幕 / 应用 / 白板切换 ----------
 const picker = ref(false), pickTab = ref('screen'), pickScreen = ref(''), pickApps = ref([]), pickAudio = ref(true), pickLoading = ref(false);
-async function openPicker() {
+async function openPicker(tab) {
   closeMenus();
-  if (st.viaClient) return;
+  if (tab) pickTab.value = tab;
   picker.value = true; pickLoading.value = true;
   const t = await loadTargets();
   pickLoading.value = false;
@@ -210,13 +228,124 @@ const pickReady = computed(() => (pickTab.value === 'screen' ? !!pickScreen.valu
 function doShare() {
   if (!pickReady.value || !st.targets) return;
   picker.value = false;
+  const fn = st.viaClient || st.wb.mode === 'board' ? switchShare : startShare;
   if (pickTab.value === 'screen') {
     const s = st.targets.screens.find((x) => x.id === pickScreen.value);
-    startShare({ screen: pickScreen.value, apps: [], audio: pickAudio.value }, s ? s.name : '屏幕');
+    fn({ screen: pickScreen.value, apps: [], audio: pickAudio.value }, s ? s.name : '屏幕');
   } else {
     const names = st.targets.apps.filter((a) => pickApps.value.includes(a.pid)).map((a) => a.name);
-    startShare({ screen: '', apps: [...pickApps.value], audio: pickAudio.value }, names.join('、'));
+    fn({ screen: '', apps: [...pickApps.value], audio: pickAudio.value }, names.join('、'));
   }
+}
+function openWhiteboard() {
+  closeMenus();
+  if (st.viaClient) stopShare();
+  setWbMode(st.wb.mode === 'board' ? 'off' : 'board');
+}
+function toggleAnnotate() {
+  closeMenus();
+  setWbMode(st.wb.mode === 'annotate' ? 'off' : 'annotate');
+}
+function onMainShareClick() {
+  closeMenus();
+  if (st.wb.mode === 'board') { setWbMode('off'); return; }
+  if (st.viaClient) { stopShare(); return; }
+  if (canShare) openPicker(); else openWhiteboard();
+}
+
+// ---------- 白板与画面批注绘制 ----------
+const wbEl = ref(null);
+const wbTool = ref('pen'); // pen | hl | line | arrow | rect | laser
+const wbColor = ref('#f0525a');
+const wbColors = ['#f0525a', '#f5c46a', '#3b82f6', '#35c46a', '#14171c', '#ffffff'];
+const wbCanDraw = computed(() => wbActive.value && (st.wb.allowAll || iAmMod.value || st.wb.by === st.me));
+const wbCanManage = computed(() => iAmMod.value || st.wb.by === st.me);
+let wbCur = null;
+function wbNorm(e) {
+  const el = wbEl.value;
+  if (!el) return null;
+  const r = el.getBoundingClientRect();
+  if (!r.width || !r.height) return null;
+  return [clamp((e.clientX - r.left) / r.width, 0, 1), clamp((e.clientY - r.top) / r.height, 0, 1)];
+}
+function drawStroke(ctx, W, H, s) {
+  if (!s || !s.pts || s.pts.length < 2) return;
+  ctx.save();
+  ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+  ctx.strokeStyle = s.color || '#f0525a';
+  ctx.lineWidth = (s.tool === 'hl' ? (s.w || 3) * 4 : (s.w || 3)) * (W / 960);
+  if (s.tool === 'hl') ctx.globalAlpha = 0.35;
+  const [x0, y0] = [s.pts[0][0] * W, s.pts[0][1] * H];
+  const last = s.pts[s.pts.length - 1];
+  const [x1, y1] = [last[0] * W, last[1] * H];
+  ctx.beginPath();
+  if (s.tool === 'line' || s.tool === 'arrow') {
+    ctx.moveTo(x0, y0); ctx.lineTo(x1, y1); ctx.stroke();
+    if (s.tool === 'arrow') {
+      const ang = Math.atan2(y1 - y0, x1 - x0), len = Math.max(10, ctx.lineWidth * 4);
+      ctx.beginPath();
+      ctx.moveTo(x1, y1); ctx.lineTo(x1 - len * Math.cos(ang - 0.5), y1 - len * Math.sin(ang - 0.5));
+      ctx.moveTo(x1, y1); ctx.lineTo(x1 - len * Math.cos(ang + 0.5), y1 - len * Math.sin(ang + 0.5));
+      ctx.stroke();
+    }
+  } else if (s.tool === 'rect') {
+    ctx.strokeRect(x0, y0, x1 - x0, y1 - y0);
+  } else {
+    ctx.moveTo(x0, y0);
+    for (let i = 1; i < s.pts.length; i++) ctx.lineTo(s.pts[i][0] * W, s.pts[i][1] * H);
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+function redrawWb() {
+  const cv = wbEl.value;
+  if (!cv) return;
+  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  const W = Math.max(1, Math.round(cv.clientWidth * dpr)), H = Math.max(1, Math.round(cv.clientHeight * dpr));
+  if (cv.width !== W || cv.height !== H) { cv.width = W; cv.height = H; }
+  const ctx = cv.getContext('2d');
+  ctx.clearRect(0, 0, W, H);
+  for (const it of st.wb.items) drawStroke(ctx, W, H, it);
+  if (wbCur) drawStroke(ctx, W, H, wbCur);
+}
+watch(() => [st.wb.mode, st.wb.items.length, box.value.w, box.value.h], () => nextTick(redrawWb));
+function onWbDown(e) {
+  if (!wbCanDraw.value) return;
+  const pt = wbNorm(e);
+  if (!pt) return;
+  if (wbTool.value === 'laser') { wbLaser(pt[0], pt[1]); wbCur = { laser: true }; return; }
+  e.target.setPointerCapture && e.target.setPointerCapture(e.pointerId);
+  wbCur = { tool: wbTool.value, color: wbColor.value, w: wbTool.value === 'hl' ? 5 : 3, pts: [pt, pt] };
+  redrawWb();
+}
+function onWbMove(e) {
+  if (!wbCur) return;
+  const pt = wbNorm(e);
+  if (!pt) return;
+  if (wbCur.laser) { wbLaser(pt[0], pt[1]); return; }
+  if (wbCur.tool === 'pen' || wbCur.tool === 'hl') wbCur.pts.push(pt);
+  else wbCur.pts = [wbCur.pts[0], pt];
+  redrawWb();
+}
+function onWbUp() {
+  if (!wbCur) return;
+  const s = wbCur; wbCur = null;
+  if (!s.laser && s.pts && s.pts.length >= 2) wbAdd(s);
+  redrawWb();
+}
+function saveWbPng() {
+  const cv = wbEl.value;
+  if (!cv) return;
+  const out = document.createElement('canvas');
+  out.width = cv.width; out.height = cv.height;
+  const ctx = out.getContext('2d');
+  if (wbBoard.value) { ctx.fillStyle = '#ffffff'; ctx.fillRect(0, 0, out.width, out.height); }
+  else if (screenVid.value && screenVid.value.videoWidth) { ctx.drawImage(screenVid.value, 0, 0, out.width, out.height); }
+  ctx.drawImage(cv, 0, 0);
+  const a = document.createElement('a');
+  a.download = `superdesk-board-${Date.now()}.png`;
+  a.href = out.toDataURL('image/png');
+  a.click();
 }
 const shareLabel = computed(() => {
   const s = st.shareSel;
@@ -224,13 +353,10 @@ const shareLabel = computed(() => {
   return s.apps && s.apps.length ? (s.apps.length === 1 ? s.label : `${s.apps.length} 个应用（${s.label}）`) : s.label || '屏幕';
 });
 
-// ---------- 图层：共享屏幕的人摆在共享画面上的摄像头小窗、图片 ----------
-// 合成在共享的这台电脑上：客户端把图层真的显示在屏幕上，采集到的屏幕自然带着，别人收到的就是合好的那一路。
-// 这里只管摆：预览里看到的是推出去的真实画面，上面再盖一层透明的框用来拖动、改大小
-const board = ref(false); // 摆图层期间订阅自己推出去的屏幕当预览
+// ---------- 图层：共享屏幕默认即显示实时预览，点「场景图层」展开 OBS 编排面板 ----------
+const board = ref(false);
 watch(() => st.viaClient, (v) => { if (!v) board.value = false; });
 const showBoard = computed(() => sharingSelf.value && st.layerOk && board.value);
-watch(showBoard, (v) => { previewOwn(v); });
 const phText = (l) => (st.ownScreen ? '' : l.kind === 'cam' ? '摄像头' : '图片');
 const CAM_WHY = {
   unsupported: '客户端用不了摄像头（程序没有申请摄像头权限，请用正式安装包）',
@@ -426,7 +552,7 @@ watch([vw, vh], () => {
 const screenVid = ref(null);
 let stallTimer = null, lastFrames = -1, stallHits = 0;
 function stopStallWatch() { clearInterval(stallTimer); stallTimer = null; lastFrames = -1; stallHits = 0; }
-watch(() => !!(screenStream.value || (showBoard.value && st.ownScreen)), (on) => {
+watch(() => !!(screenStream.value || (sharingSelf.value && st.ownScreen)), (on) => {
   stopStallWatch();
   if (!on) return;
   stallTimer = setInterval(() => {
@@ -721,10 +847,14 @@ onBeforeUnmount(() => {
         </div>
         <div class="t-r">
           <button class="icon-btn" :class="{ on: st.danmakuOn }" :aria-pressed="st.danmakuOn" :title="st.danmakuOn ? '关闭弹幕' : '打开弹幕'" @click.stop="setDanmaku(!st.danmakuOn)"><svg class="ic" viewBox="0 0 24 24" v-html="IC.dm"></svg></button>
-          <div v-if="!screenStream && !sharingSelf" class="seg" role="group" aria-label="视图">
+          <div v-if="!wbBoard && !screenStream && !sharingSelf" class="seg" role="group" aria-label="视图">
             <button :class="{ on: view === 'gallery' }" :aria-pressed="view === 'gallery'" title="画廊视图" @click.stop="setView('gallery')"><svg class="ic" viewBox="0 0 24 24" v-html="IC.grid"></svg></button>
             <button :class="{ on: view === 'speaker' }" :aria-pressed="view === 'speaker'" title="演讲者视图" @click.stop="setView('speaker')"><svg class="ic" viewBox="0 0 24 24" v-html="IC.speaker"></svg></button>
           </div>
+          <button class="icon-btn side-tgl" :class="{ on: sideOpen }" :aria-expanded="sideOpen" :title="sideOpen ? '收起侧边栏' : '展开参会者与聊天'" @click.stop="toggleSide()">
+            <svg class="ic" viewBox="0 0 24 24" v-html="IC.panel"></svg>
+            <b v-if="!sideOpen && sideBadge" class="s-dot">{{ sideBadge > 99 ? '99+' : sideBadge }}</b>
+          </button>
         </div>
       </header>
 
@@ -740,20 +870,30 @@ onBeforeUnmount(() => {
 
       <div class="body">
         <section class="stage" :class="{ staged }">
-          <!-- 主区域：别人共享的屏幕 / 自己共享时的预览和状态 / 演讲者视图里放大的那个人 -->
-          <div v-if="screenStream || sharingSelf" ref="mainEl" class="main" :class="{ 'scr-full': scrFull, 'scr-rot': scrRot, zoomed: scrScale > 1 }" @pointerdown="selLayer = ''" @touchstart="onScrTouchStart" @touchmove="onScrTouchMove" @touchend="onScrTouchEnd" @wheel="onScrWheel">
-            <video v-if="screenStream" ref="screenVid" v-stream="screenStream" class="fit" :style="scrStyle" autoplay playsinline muted @loadedmetadata="onVidSize" @resize="onVidSize"></video>
-            <video v-else-if="showBoard && st.ownScreen" ref="screenVid" v-stream="st.ownScreen" class="fit" autoplay playsinline muted @loadedmetadata="onVidSize" @resize="onVidSize"></video>
-            <div v-else-if="showBoard" class="board" :style="boxStyle"><span>正在取推出去的画面…</span></div>
-            <div v-else class="sharing">
-              <div class="sh-ic"><svg class="ic" viewBox="0 0 24 24" v-html="IC.screen"></svg></div>
-              <h3>正在共享：{{ shareLabel }}</h3>
-              <p>{{ st.shareSel && st.shareSel.apps && st.shareSel.apps.length ? '仅共享所选应用窗口' : '正在共享屏幕' }}{{ st.shareSel && st.shareSel.audio ? '（含系统声音）' : '' }}</p>
-              <div class="sh-acts">
-                <button v-if="st.layerOk" class="btn" @click.stop="board = true"><svg class="ic" viewBox="0 0 24 24" v-html="IC.layers"></svg>场景图层</button>
-                <button class="btn danger-fill" @click.stop="stopShare"><svg class="ic" viewBox="0 0 24 24" v-html="IC.stop"></svg>停止共享</button>
-              </div>
-              <label class="chk"><input type="checkbox" :checked="st.shareCtl" @change="setShareControl($event.target.checked)"> 允许别人请求控制这台电脑（要你在这台电脑上点接受）</label>
+          <!-- 主区域：白板 / 别人共享的屏幕 / 自己共享的实时预览 / 演讲者视图 -->
+          <div v-if="wbBoard || screenStream || sharingSelf" ref="mainEl" class="main" :class="{ 'scr-full': scrFull, 'scr-rot': scrRot, zoomed: scrScale > 1, 'wb-bg': wbBoard }" @pointerdown="selLayer = ''" @touchstart="onScrTouchStart" @touchmove="onScrTouchMove" @touchend="onScrTouchEnd" @wheel="onScrWheel">
+            <div v-if="wbBoard" class="wb-sheet"></div>
+            <video v-else-if="screenStream" ref="screenVid" v-stream="screenStream" class="fit" :style="scrStyle" autoplay playsinline muted @loadedmetadata="onVidSize" @resize="onVidSize"></video>
+            <video v-else-if="st.ownScreen" ref="screenVid" v-stream="st.ownScreen" class="fit" autoplay playsinline muted @loadedmetadata="onVidSize" @resize="onVidSize"></video>
+            <div v-else class="board" :style="boxStyle"><span>正在加载共享画面实时预览…</span></div>
+            <!-- 协作白板 / 画面批注画布 -->
+            <canvas v-if="wbActive" ref="wbEl" class="wb-cv" :class="{ draw: wbCanDraw }" :style="wbBoard ? {} : boxStyle" @pointerdown.stop="onWbDown" @pointermove="onWbMove" @pointerup="onWbUp" @pointercancel="onWbUp"></canvas>
+            <div v-if="wbActive && st.lasers.length" class="wb-lasers" :style="wbBoard ? {} : boxStyle">
+              <span v-for="ls in st.lasers" :key="ls.by" class="laser" :style="{ left: ls.x * 100 + '%', top: ls.y * 100 + '%' }"><i>{{ ls.name }}</i></span>
+            </div>
+            <!-- 白板工具条 -->
+            <div v-if="wbActive" class="wb-bar" @pointerdown.stop @click.stop>
+              <template v-if="wbCanDraw">
+                <button v-for="[k, lb] in [['pen','画笔'],['hl','荧光'],['line','直线'],['arrow','箭头'],['rect','矩形'],['laser','激光']]" :key="k" class="btn sm" :class="{ pri: wbTool === k }" @click="wbTool = k">{{ lb }}</button>
+                <span class="wb-sep"></span>
+                <button v-for="c in wbColors" :key="c" class="wb-dot" :class="{ on: wbColor === c }" :style="{ background: c }" @click="wbColor = c"></button>
+                <span class="wb-sep"></span>
+                <button class="btn sm" @click="wbUndo">撤销</button>
+                <button class="btn sm" @click="wbClear">清屏</button>
+              </template>
+              <button class="btn sm" @click="saveWbPng">存图</button>
+              <label v-if="wbCanManage" class="chk mini"><input type="checkbox" :checked="st.wb.allowAll" @change="setWbMode(undefined, $event.target.checked)">全员可画</label>
+              <button v-if="wbCanManage" class="btn sm danger-fill" @click="setWbMode('off')">关闭</button>
             </div>
             <!-- 图层的操作框：画面本身已经合成在推出去的那一路里，这里只是透明的框，用来拖动、改大小、去掉 -->
             <div v-if="showBoard && layers.length" class="layers" :style="boxStyle">
@@ -840,12 +980,15 @@ onBeforeUnmount(() => {
                 </template>
               </div>
             </div>
-            <span v-if="screenStream" class="tag">{{ sharer.name }} 的共享</span>
-            <span v-else-if="showBoard" class="tag">推出去的画面（大家看到的就是这样）</span>
-            <div v-if="screenStream" class="scr-ctls" @click.stop @touchstart.stop>
-              <button v-if="scrScale > 1.05" class="btn sm" title="还原缩放" @click="resetScrZoom">{{ scrScale.toFixed(1) }}×</button>
+            <span v-if="wbBoard" class="tag">协作白板</span>
+            <span v-else-if="screenStream" class="tag">{{ sharer.name }} 的共享</span>
+            <span v-else-if="sharingSelf" class="tag">正在共享：{{ shareLabel }}</span>
+            <div v-if="!wbBoard && (screenStream || sharingSelf)" class="scr-ctls" @click.stop @touchstart.stop>
+              <button v-if="sharingSelf && st.layerOk" class="btn sm" :class="{ pri: board }" @click="board = !board"><svg class="ic" viewBox="0 0 24 24" v-html="IC.layers"></svg><span>场景图层</span></button>
+              <button class="btn sm" :class="{ pri: wbAnnotate }" @click="toggleAnnotate"><svg class="ic" viewBox="0 0 24 24" v-html="IC.pen"></svg><span>{{ wbAnnotate ? '退出批注' : '批注' }}</span></button>
+              <button v-if="screenStream && scrScale > 1.05" class="btn sm" title="还原缩放" @click="resetScrZoom">{{ scrScale.toFixed(1) }}×</button>
               <button v-if="sharer && sharer.ctl" class="btn sm" title="对方在电脑上点了接受后，你就能操作那台电脑" @click="requestControl(sharer)">请求控制</button>
-              <button class="btn sm" :title="scrFull ? '退出全屏' : '横屏全屏'" @click="toggleScreenFull"><svg class="ic" viewBox="0 0 24 24" v-html="scrFull ? IC.unfull : IC.full"></svg><span>{{ scrFull ? '退出' : '横屏' }}</span></button>
+              <button v-if="screenStream" class="btn sm" :title="scrFull ? '退出全屏' : '横屏全屏'" @click="toggleScreenFull"><svg class="ic" viewBox="0 0 24 24" v-html="scrFull ? IC.unfull : IC.full"></svg><span>{{ scrFull ? '退出' : '横屏' }}</span></button>
             </div>
           </div>
           <div v-else-if="mainTile" class="main tile" :class="{ speaking: st.speaker === mainTile.id && !mainTile.muted }">
@@ -899,82 +1042,92 @@ onBeforeUnmount(() => {
           </div>
         </section>
 
-        <!-- 成员 -->
-        <aside v-if="panel === 'people'" class="side" aria-label="参会者" @click.stop>
-          <div class="sh"><strong>参会者 · {{ all.length }}</strong><button class="x" aria-label="关闭" @click="togglePanel('people')"><svg class="ic" viewBox="0 0 24 24" v-html="IC.close"></svg></button></div>
-          <div class="scroll">
-            <template v-if="iAmMod && st.waiting.length">
-              <div class="sub">等候中 · {{ st.waiting.length }}<button v-if="st.waiting.length > 1" class="btn sm" @click="admit()">全部准入</button></div>
+        <!-- 统一右侧侧边栏：聊天 + 参会者 + 举手 + 表情 -->
+        <aside v-if="sideOpen" class="side" aria-label="互动与参会者" @click.stop>
+          <div class="sh">
+            <div class="side-tabs" role="tablist">
+              <button role="tab" :aria-selected="sideTab === 'chat'" :class="{ on: sideTab === 'chat' }" @click="setSideTab('chat')">聊天<b v-if="st.unread" class="t-bdg">{{ st.unread > 99 ? '99+' : st.unread }}</b></button>
+              <button role="tab" :aria-selected="sideTab === 'people'" :class="{ on: sideTab === 'people' }" @click="setSideTab('people')">参会者 {{ all.length }}<b v-if="(iAmMod && st.waiting.length) || hands" class="t-bdg">{{ (iAmMod ? st.waiting.length : 0) + hands }}</b></button>
+            </div>
+            <button class="x" aria-label="收起侧边栏" @click="sideOpen = false"><svg class="ic" viewBox="0 0 24 24" v-html="IC.close"></svg></button>
+          </div>
+          <!-- 快捷互动条：举手 + 一键发表情 -->
+          <div class="side-quick">
+            <button class="btn sm" :class="{ pri: st.hand }" @click="toggleHand"><svg class="ic" viewBox="0 0 24 24" v-html="IC.hand"></svg><span>{{ st.hand ? '放下手' : '举手' }}</span></button>
+            <div class="sq-stks">
+              <button v-for="s in STICKERS.slice(0, 6)" :key="s.id" class="sq-stk" :title="s.name" @click="sendStk(s.id)"><img :src="s.src" alt=""></button>
+            </div>
+          </div>
+
+          <template v-if="sideTab === 'people'">
+            <div class="scroll">
+              <template v-if="iAmMod && st.waiting.length">
+                <div class="sub">等候中 · {{ st.waiting.length }}<button v-if="st.waiting.length > 1" class="btn sm" @click="admit()">全部准入</button></div>
+                <ul>
+                  <li v-for="w in st.waiting" :key="w.id">
+                    <span class="av">{{ initial(w.name) }}</span>
+                    <span class="nm">{{ w.name }}</span>
+                    <button class="btn sm pri" @click="admit(w.id)">准入</button>
+                    <button class="btn sm" @click="deny(w.id)">拒绝</button>
+                  </li>
+                </ul>
+                <div class="sub">会议中</div>
+              </template>
               <ul>
-                <li v-for="w in st.waiting" :key="w.id">
-                  <span class="av">{{ initial(w.name) }}</span>
-                  <span class="nm">{{ w.name }}</span>
-                  <button class="btn sm pri" @click="admit(w.id)">准入</button>
-                  <button class="btn sm" @click="deny(w.id)">拒绝</button>
+                <li v-for="t in all" :key="t.id" :class="{ wrap: openRow === t.id }">
+                  <span class="av">{{ initial(t.name) }}</span>
+                  <span class="nm">{{ t.name }}{{ t.me ? '（我）' : '' }}<small v-if="t.host">主持人</small><small v-else-if="t.cohost">联席主持人</small></span>
+                  <button v-if="t.hand && iAmMod && !t.me" class="x" title="放下他的手" aria-label="放下他的手" @click="lowerHand(t.id)"><svg class="ic hand" viewBox="0 0 24 24" v-html="IC.hand"></svg></button>
+                  <svg v-else-if="t.hand" class="ic hand" viewBox="0 0 24 24" aria-label="举着手" v-html="IC.hand"></svg>
+                  <svg class="ic" :class="{ off: t.muted }" viewBox="0 0 24 24" :aria-label="t.muted ? '静音中' : '开着麦'" v-html="t.muted ? IC.micOff : IC.mic"></svg>
+                  <button v-if="iAmMod && !t.me && (iAmHost || !t.muted || (!t.host && !t.cohost))" class="btn sm" :aria-expanded="openRow === t.id" @click="openRow = openRow === t.id ? '' : t.id">管理</button>
+                  <div v-if="openRow === t.id && iAmMod && !t.me" class="acts">
+                    <button v-if="!t.muted" class="btn sm" @click="mutePeer(t.id)">静音</button>
+                    <button v-if="iAmHost || (!t.host && !t.cohost)" class="btn sm" @click="onKick(t)">请出</button>
+                    <button v-if="iAmHost" class="btn sm" @click="setCohost(t.id, !t.cohost)">{{ t.cohost ? '取消联席主持人' : '设为联席主持人' }}</button>
+                    <button v-if="iAmHost" class="btn sm" @click="onGive(t)">转让主持人</button>
+                  </div>
                 </li>
               </ul>
-              <div class="sub">会议中</div>
-            </template>
-            <ul>
-              <li v-for="t in all" :key="t.id" :class="{ wrap: openRow === t.id }">
-                <span class="av">{{ initial(t.name) }}</span>
-                <span class="nm">{{ t.name }}{{ t.me ? '（我）' : '' }}<small v-if="t.host">主持人</small><small v-else-if="t.cohost">联席主持人</small></span>
-                <button v-if="t.hand && iAmMod && !t.me" class="x" title="放下他的手" aria-label="放下他的手" @click="lowerHand(t.id)"><svg class="ic hand" viewBox="0 0 24 24" v-html="IC.hand"></svg></button>
-                <svg v-else-if="t.hand" class="ic hand" viewBox="0 0 24 24" aria-label="举着手" v-html="IC.hand"></svg>
-                <svg class="ic" :class="{ off: t.muted }" viewBox="0 0 24 24" :aria-label="t.muted ? '静音中' : '开着麦'" v-html="t.muted ? IC.micOff : IC.mic"></svg>
-                <button v-if="iAmMod && !t.me && (iAmHost || !t.muted || (!t.host && !t.cohost))" class="btn sm" :aria-expanded="openRow === t.id" @click="openRow = openRow === t.id ? '' : t.id">管理</button>
-                <div v-if="openRow === t.id && iAmMod && !t.me" class="acts">
-                  <button v-if="!t.muted" class="btn sm" @click="mutePeer(t.id)">静音</button>
-                  <button v-if="iAmHost || (!t.host && !t.cohost)" class="btn sm" @click="onKick(t)">请出</button>
-                  <button v-if="iAmHost" class="btn sm" @click="setCohost(t.id, !t.cohost)">{{ t.cohost ? '取消联席主持人' : '设为联席主持人' }}</button>
-                  <button v-if="iAmHost" class="btn sm" @click="onGive(t)">转让主持人</button>
-                </div>
-              </li>
-            </ul>
-          </div>
-          <div v-if="iAmMod" class="host">
-            <button class="btn sm" @click="onMuteAll">全员静音</button>
-            <label><input type="checkbox" :checked="st.settings.allowUnmute" @change="setSetting('allowUnmute', $event.target.checked)"> 允许成员自己解除静音</label>
-            <label><input type="checkbox" :checked="st.settings.muteOnJoin" @change="setSetting('muteOnJoin', $event.target.checked)"> 进入会议时静音</label>
-            <label><input type="checkbox" :checked="st.settings.waiting" @change="setSetting('waiting', $event.target.checked)"> 等候室（放行后才能进）</label>
-            <label><input type="checkbox" :checked="st.settings.lock" @change="setSetting('lock', $event.target.checked)"> 锁定会议（不再进人）</label>
-          </div>
-        </aside>
+            </div>
+            <div v-if="iAmMod" class="host">
+              <button class="btn sm" @click="onMuteAll">全员静音</button>
+              <label><input type="checkbox" :checked="st.settings.allowUnmute" @change="setSetting('allowUnmute', $event.target.checked)"> 允许成员自己解除静音</label>
+              <label><input type="checkbox" :checked="st.settings.muteOnJoin" @change="setSetting('muteOnJoin', $event.target.checked)"> 进入会议时静音</label>
+              <label><input type="checkbox" :checked="st.settings.waiting" @change="setSetting('waiting', $event.target.checked)"> 等候室（放行后才能进）</label>
+              <label><input type="checkbox" :checked="st.settings.lock" @change="setSetting('lock', $event.target.checked)"> 锁定会议（不再进人）</label>
+            </div>
+          </template>
 
-        <!-- 聊天 -->
-        <aside v-else-if="panel === 'chat'" class="side" aria-label="聊天" @click.stop>
-          <div class="sh">
-            <strong>聊天</strong>
-            <label class="chk mini"><input type="checkbox" :checked="st.danmakuOn" @change="setDanmaku($event.target.checked)"> 弹幕</label>
-            <button class="x" aria-label="关闭" @click="togglePanel('chat')"><svg class="ic" viewBox="0 0 24 24" v-html="IC.close"></svg></button>
-          </div>
-          <div ref="chatBox" class="scroll msgs" aria-live="polite">
-            <p v-if="!st.chat.length" class="empty">还没有消息。<br>消息只发给现在在场的人，服务器不保存。</p>
-            <div v-for="(m, i) in st.chat" :key="i" class="msg" :class="{ mine: m.me }">
-              <div class="mh">{{ m.me ? '我' : m.name }} <time>{{ hhmm(m.t) }}</time></div>
-              <img v-if="m.sticker && sticker(m.sticker)" class="stk" :src="sticker(m.sticker).src" :alt="sticker(m.sticker).name">
-              <div v-else class="mt sel-text">{{ m.text || '[表情]' }}</div>
-            </div>
-          </div>
-          <div class="composer">
-            <div v-if="emo" class="emo" role="dialog" aria-label="表情">
-              <div class="emo-tabs" role="tablist">
-                <button role="tab" :aria-selected="emoTab === 'sticker'" :class="{ on: emoTab === 'sticker' }" @click="emoTab = 'sticker'">动态表情</button>
-                <button role="tab" :aria-selected="emoTab === 'emoji'" :class="{ on: emoTab === 'emoji' }" @click="emoTab = 'emoji'">表情符号</button>
-              </div>
-              <div v-if="emoTab === 'sticker'" class="stk-grid">
-                <button v-for="s in STICKERS" :key="s.id" :title="s.name" :aria-label="'发送表情：' + s.name" @click="sendStk(s.id)"><img :src="s.src" alt=""></button>
-              </div>
-              <div v-else class="emoji-grid">
-                <button v-for="e in EMOJI" :key="e" :aria-label="e" @click="putEmoji(e)">{{ e }}</button>
+          <template v-else>
+            <div ref="chatBox" class="scroll msgs" aria-live="polite">
+              <p v-if="!st.chat.length" class="empty">暂无消息</p>
+              <div v-for="(m, i) in st.chat" :key="i" class="msg" :class="{ mine: m.me }">
+                <div class="mh">{{ m.me ? '我' : m.name }} <time>{{ hhmm(m.t) }}</time></div>
+                <img v-if="m.sticker && sticker(m.sticker)" class="stk" :src="sticker(m.sticker).src" :alt="sticker(m.sticker).name">
+                <div v-else class="mt sel-text">{{ m.text || '[表情]' }}</div>
               </div>
             </div>
-            <form class="send" @submit.prevent="doSend">
-              <button type="button" class="x" :class="{ on: emo }" aria-label="表情" :aria-expanded="emo" @click="emo = !emo"><svg class="ic" viewBox="0 0 24 24" v-html="IC.smile"></svg></button>
-              <input ref="draftEl" v-model="draft" placeholder="发给所有人" maxlength="500" autocomplete="off" aria-label="消息">
-              <button class="x pri" aria-label="发送" :disabled="!draft.trim()"><svg class="ic" viewBox="0 0 24 24" v-html="IC.send"></svg></button>
-            </form>
-          </div>
+            <div class="composer">
+              <div v-if="emo" class="emo" role="dialog" aria-label="表情">
+                <div class="emo-tabs" role="tablist">
+                  <button role="tab" :aria-selected="emoTab === 'sticker'" :class="{ on: emoTab === 'sticker' }" @click="emoTab = 'sticker'">动态表情</button>
+                  <button role="tab" :aria-selected="emoTab === 'emoji'" :class="{ on: emoTab === 'emoji' }" @click="emoTab = 'emoji'">表情符号</button>
+                </div>
+                <div v-if="emoTab === 'sticker'" class="stk-grid">
+                  <button v-for="s in STICKERS" :key="s.id" :title="s.name" :aria-label="'发送表情：' + s.name" @click="sendStk(s.id)"><img :src="s.src" alt=""></button>
+                </div>
+                <div v-else class="emoji-grid">
+                  <button v-for="e in EMOJI" :key="e" :aria-label="e" @click="putEmoji(e)">{{ e }}</button>
+                </div>
+              </div>
+              <form class="send" @submit.prevent="doSend">
+                <button type="button" class="x" :class="{ on: emo }" aria-label="表情" :aria-expanded="emo" @click="emo = !emo"><svg class="ic" viewBox="0 0 24 24" v-html="IC.smile"></svg></button>
+                <input ref="draftEl" v-model="draft" placeholder="发给所有人" maxlength="500" autocomplete="off" aria-label="消息">
+                <button class="x pri" aria-label="发送" :disabled="!draft.trim()"><svg class="ic" viewBox="0 0 24 24" v-html="IC.send"></svg></button>
+              </form>
+            </div>
+          </template>
         </aside>
       </div>
 
@@ -1104,9 +1257,24 @@ onBeforeUnmount(() => {
           </div>
         </div>
         <div class="bar-c">
-          <button v-if="canShare" class="ctl share" :class="{ on: st.viaClient }" :disabled="st.screenBusy" @click.stop="st.viaClient ? stopShare() : openPicker()">
-            <svg class="ic" viewBox="0 0 24 24" v-html="st.viaClient ? IC.stop : IC.screen"></svg><span>{{ st.screenBusy ? '正在共享…' : st.viaClient ? '停止共享' : '共享屏幕' }}</span>
-          </button>
+          <div class="ctl-wrap split">
+            <button class="ctl share" :class="{ on: st.viaClient || wbBoard }" :disabled="st.screenBusy" @click.stop="onMainShareClick">
+              <svg class="ic" viewBox="0 0 24 24" v-html="st.viaClient || wbBoard ? IC.stop : IC.screen"></svg>
+              <span>{{ st.screenBusy ? '正在共享…' : wbBoard ? '关闭白板' : st.viaClient ? '停止共享' : canShare ? '共享屏幕' : '白板' }}</span>
+            </button>
+            <button class="ctl-up" :class="{ on: menu === 'share' }" :aria-expanded="menu === 'share'" aria-label="切换共享方式" title="切换共享屏幕 / 应用 / 白板" @click.stop="toggleMenu('share')">
+              <svg class="ic" viewBox="0 0 24 24" v-html="IC.chev"></svg>
+            </button>
+            <div v-if="menu === 'share'" class="menu" role="menu" @click.stop>
+              <button v-if="canShare" role="menuitem" @click="openPicker('screen')"><b>{{ st.viaClient ? '切换共享屏幕' : '共享屏幕' }}</b><span>选择整块显示器</span></button>
+              <button v-if="canShare" role="menuitem" @click="openPicker('apps')"><b>{{ st.viaClient ? '切换为共享应用' : '共享应用窗口' }}</b><span>只共享选中的单个或多个应用</span></button>
+              <button role="menuitem" @click="openWhiteboard"><b>{{ wbBoard ? '退出白板模式' : '切换到白板模式' }}</b><span>全员实时协作画板</span></button>
+              <button v-if="screenStream || sharingSelf" role="menuitem" @click="toggleAnnotate"><b>{{ wbAnnotate ? '关闭画面批注' : '开启画面批注' }}</b><span>在共享画面上直接画图标记</span></button>
+              <button v-if="sharingSelf && st.layerOk" role="menuitem" @click="board = !board; closeMenus()"><b>{{ board ? '隐藏场景图层面板' : '场景图层（OBS）' }}</b><span>叠加文字、图片、视频、多机位、虚拟屏</span></button>
+              <button v-if="sharingSelf" role="menuitem" @click="setShareControl(!st.shareCtl); closeMenus()"><b>{{ st.shareCtl ? '已允许请求控制 ✓' : '允许别人请求控制' }}</b><span>需在本机点接受后才可控制</span></button>
+              <button v-if="st.viaClient" role="menuitem" class="danger" @click="stopShare(); closeMenus()"><b>停止共享</b></button>
+            </div>
+          </div>
           <div class="ctl-wrap">
             <button class="ctl" :class="{ on: st.phones.length > 0, warn: st.phones.some((d) => d.lost || d.bg) }" :aria-expanded="menu === 'phone'" title="连接多个机位设备（手机/平板/摄像头）" @click.stop="onPhone">
               <svg class="ic" viewBox="0 0 24 24" v-html="IC.phone"></svg><span>多机位</span>
@@ -1128,26 +1296,6 @@ onBeforeUnmount(() => {
           </div>
           <button class="ctl" title="输会议室大屏上的投屏码，把会议室拉进这场会" @click.stop="roomInviteOpen = true">
             <svg class="ic" viewBox="0 0 24 24" v-html="IC.room"></svg><span>会议室</span>
-          </button>
-          <button class="ctl" :class="{ on: st.hand }" :aria-pressed="st.hand" @click.stop="toggleHand">
-            <svg class="ic" viewBox="0 0 24 24" v-html="IC.hand"></svg><span>{{ st.hand ? '放下手' : '举手' }}</span>
-          </button>
-          <div class="ctl-wrap">
-            <button class="ctl" :aria-expanded="menu === 'react'" @click.stop="toggleMenu('react')">
-              <svg class="ic" viewBox="0 0 24 24" v-html="IC.smile"></svg><span>表情</span>
-            </button>
-            <div v-if="menu === 'react'" class="menu react" role="menu" aria-label="发一个表情" @click.stop>
-              <button v-for="s in STICKERS" :key="s.id" role="menuitem" :title="s.name" :aria-label="s.name" @click="sendStk(s.id)"><img :src="s.src" alt=""></button>
-            </div>
-          </div>
-          <button class="ctl" :class="{ on: panel === 'people' }" @click.stop="togglePanel('people')">
-            <svg class="ic" viewBox="0 0 24 24" v-html="IC.people"></svg><span>参会者</span>
-            <b v-if="(iAmMod && st.waiting.length) || hands" class="badge">{{ (iAmMod ? st.waiting.length : 0) + hands }}</b>
-            <i v-else class="num">{{ all.length }}</i>
-          </button>
-          <button class="ctl" :class="{ on: panel === 'chat' }" @click.stop="togglePanel('chat')">
-            <svg class="ic" viewBox="0 0 24 24" v-html="IC.chat"></svg><span>聊天</span>
-            <b v-if="st.unread" class="badge">{{ st.unread > 99 ? '99+' : st.unread }}</b>
           </button>
           <button v-if="iAmHost && (st.canRecord || st.rec.on)" class="ctl" :class="{ rec: st.rec.on }" :disabled="st.recBusy" @click.stop="onRecord">
             <svg class="ic" viewBox="0 0 24 24" v-html="IC.rec"></svg><span>{{ st.rec.on ? '停止录制' : '录制' }}</span>
@@ -1265,6 +1413,29 @@ onBeforeUnmount(() => {
 @keyframes recblink{50%{opacity:.25}}
 .icon-btn{display:inline-flex;align-items:center;justify-content:center;width:32px;height:30px;border-radius:8px;border:1px solid var(--m-line);background:transparent;color:var(--m-muted);cursor:pointer}
 .icon-btn.on{color:var(--m-fg);background:var(--m-raise)}
+.side-tgl{position:relative}
+.s-dot{position:absolute;top:-5px;right:-6px;min-width:16px;height:16px;padding:0 4px;border-radius:999px;background:#f0525a;color:#fff;font-size:10px;line-height:16px;text-align:center}
+.side-tabs{flex:1;display:flex;gap:4px}
+.side-tabs button{display:inline-flex;align-items:center;gap:5px;height:28px;padding:0 10px;border:0;border-radius:8px;background:transparent;color:var(--m-muted);font:inherit;font-size:13px;font-weight:500;cursor:pointer}
+.side-tabs button.on{background:var(--m-raise);color:var(--m-fg);font-weight:600}
+.t-bdg{min-width:16px;height:16px;padding:0 5px;border-radius:999px;background:#f0525a;color:#fff;font-size:10.5px;line-height:16px;text-align:center}
+.side-quick{display:flex;align-items:center;gap:8px;padding:8px 10px;border-bottom:1px solid var(--m-line);background:rgba(255,255,255,.02)}
+.sq-stks{flex:1;display:flex;align-items:center;justify-content:flex-end;gap:2px;overflow:hidden}
+.sq-stk{border:0;background:transparent;padding:3px;border-radius:7px;cursor:pointer;display:flex;align-items:center;justify-content:center}
+.sq-stk:hover{background:rgba(255,255,255,.09)}
+.sq-stk img{width:26px;height:26px;display:block}
+/* 白板与画面批注 */
+.main.wb-bg{background:#f8fafc}
+.wb-sheet{position:absolute;inset:0;background:#fff}
+.wb-cv{position:absolute;inset:0;width:100%;height:100%;z-index:3;pointer-events:none}
+.wb-cv.draw{pointer-events:auto;cursor:crosshair;touch-action:none}
+.wb-lasers{position:absolute;inset:0;pointer-events:none;z-index:4}
+.laser{position:absolute;width:12px;height:12px;margin:-6px 0 0 -6px;border-radius:50%;background:#ff3b30;box-shadow:0 0 10px 4px rgba(255,59,48,.65)}
+.laser i{position:absolute;left:14px;top:-4px;padding:1px 6px;border-radius:4px;background:rgba(0,0,0,.7);color:#fff;font-style:normal;font-size:11px;white-space:nowrap}
+.wb-bar{position:absolute;left:50%;bottom:12px;transform:translateX(-50%);z-index:6;display:flex;align-items:center;gap:5px;flex-wrap:wrap;justify-content:center;max-width:calc(100% - 24px);padding:6px 10px;border-radius:12px;background:rgba(20,23,29,.9);border:1px solid var(--m-line);backdrop-filter:blur(8px);box-shadow:0 8px 24px rgba(0,0,0,.45)}
+.wb-sep{width:1px;height:18px;background:var(--m-line);margin:0 2px}
+.wb-dot{width:18px;height:18px;border-radius:50%;border:2px solid rgba(255,255,255,.25);cursor:pointer;padding:0;flex:none}
+.wb-dot.on{border-color:#fff;transform:scale(1.18)}
 .seg{display:flex;border:1px solid var(--m-line);border-radius:9px;overflow:hidden;flex:none;padding:2px;gap:2px;background:#12151a}
 .seg button{display:flex;align-items:center;gap:6px;height:26px;padding:0 9px;border:0;border-radius:7px;background:transparent;color:var(--m-muted);font:inherit;font-size:12.5px;cursor:pointer}
 .seg button.on{background:#2a2f38;color:#fff}

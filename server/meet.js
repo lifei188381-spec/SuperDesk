@@ -212,7 +212,7 @@ function createMeet(o) {
     if (takes) { if (room.peers.size > 1) cast(room, { ev: 'host', peer: p.id }, p); sendWaiting(room); }
     note('meet.join', { room: room.id, n: room.peers.size, acct: !!p.user });
     if (p.roomDev) roomPeerEntered(p, room);
-    return { me: p.id, key: p.key, name: p.name, title: room.title, host: room.host, cohost: room.cohosts.has(p.id), speaker: room.speaker, settings: room.settings, quiet, caps: room.router.rtpCapabilities, peers: others(room, p).map((x) => peerInfo(room, x)), rec: recInfo(room), canRecord: !!(rec && rec.available) };
+    return { me: p.id, key: p.key, name: p.name, title: room.title, host: room.host, cohost: room.cohosts.has(p.id), speaker: room.speaker, settings: room.settings, quiet, caps: room.router.rtpCapabilities, peers: others(room, p).map((x) => peerInfo(room, x)), rec: recInfo(room), canRecord: !!(rec && rec.available), wb: room.wb };
   }
 
   // 原生客户端替某个参会者推屏幕的那条连接（伴随连接，不算参会者）收掉：它发的几路跟着停，告诉本人和其他人
@@ -498,7 +498,8 @@ function createMeet(o) {
     let router;
     try { router = await slot.worker.createRouter({ mediaCodecs: CODECS }); } catch (e) { slot.n--; throw e; }
     const room = { id, slot, router, peers: new Map(), host: '', cohosts: new Set(), owner, title, pass, created: Date.now(), speaker: '', emptyTimer: null, ageTimer: null,
-      settings: { lock: false, waiting: false, allowUnmute: true, muteOnJoin: false, ...settings }, waiting: new Map(), rejoin: new Map(), micCons: new Map(), audible: new Map(), gateTimer: null };
+      settings: { lock: false, waiting: false, allowUnmute: true, muteOnJoin: false, ...settings }, waiting: new Map(), rejoin: new Map(), micCons: new Map(), audible: new Map(), gateTimer: null,
+      wb: { mode: 'off', by: '', allowAll: true, items: [] } };
     // 谁在说话：挑音量最大的几个，最响的那个变了才通知
     room.levels = await router.createAudioLevelObserver({ maxEntries: LOUDEST, threshold: -55, interval: 300 });
     const speak = (who) => { if (room.speaker !== who) { room.speaker = who; cast(room, { ev: 'speaker', peer: who }); } };
@@ -691,6 +692,67 @@ function createMeet(o) {
         if (t.phone) phoneSync(t.phone);
       }
       regate(room);
+      return null;
+    },
+    // ---------- 白板与画面批注 ----------
+    'wb-mode'(p, m) {
+      const room = p.room; need(room, '还没进会议');
+      const mode = m && ['off', 'annotate', 'board'].includes(m.mode) ? m.mode : room.wb.mode;
+      if (typeof (m && m.allowAll) === 'boolean') {
+        need(mod(room, p) || room.wb.by === p.id || !room.wb.by, '只有主持人或白板发起人能改权限');
+        room.wb.allowAll = m.allowAll;
+      }
+      if (m && m.mode !== undefined) {
+        if (mode === 'off') {
+          need(mod(room, p) || room.wb.by === p.id || !room.wb.by, '只有主持人或白板发起人能关闭白板');
+          room.wb.mode = 'off'; room.wb.by = ''; room.wb.items = [];
+        } else {
+          room.wb.mode = mode; room.wb.by = p.id;
+        }
+      }
+      cast(room, { ev: 'wb-state', wb: room.wb });
+      return room.wb;
+    },
+    'wb-add'(p, m) {
+      const room = p.room; need(room, '还没进会议');
+      need(room.wb.mode !== 'off', '白板未开启');
+      need(room.wb.allowAll || mod(room, p) || room.wb.by === p.id, '主持人关闭了全员批注');
+      const tool = ['pen', 'hl', 'line', 'rect', 'arrow'].includes(m && m.tool) ? m.tool : 'pen';
+      const color = typeof (m && m.color) === 'string' && /^#[0-9a-fA-F]{3,8}$/.test(m.color) ? m.color : '#f0525a';
+      const w = Math.max(1, Math.min(24, Number(m && m.w) || 3));
+      const raw = Array.isArray(m && m.pts) ? m.pts : [];
+      const pts = raw.slice(0, 600).filter((pt) => Array.isArray(pt) && pt.length >= 2 && isFinite(pt[0]) && isFinite(pt[1]))
+        .map(([x, y]) => [Math.round(Math.min(1, Math.max(0, x)) * 10000) / 10000, Math.round(Math.min(1, Math.max(0, y)) * 10000) / 10000]);
+      need(pts.length >= 2, '笔画无效');
+      const item = { id: crypto.randomBytes(4).toString('hex'), by: p.id, name: p.name, tool, color, w, pts };
+      room.wb.items.push(item);
+      if (room.wb.items.length > 400) room.wb.items.splice(0, room.wb.items.length - 400);
+      cast(room, { ev: 'wb-add', item });
+      return { id: item.id };
+    },
+    'wb-undo'(p) {
+      const room = p.room; need(room, '还没进会议');
+      for (let i = room.wb.items.length - 1; i >= 0; i--) {
+        if (room.wb.items[i].by === p.id) {
+          const [gone] = room.wb.items.splice(i, 1);
+          cast(room, { ev: 'wb-del', id: gone.id });
+          break;
+        }
+      }
+      return null;
+    },
+    'wb-clear'(p) {
+      const room = p.room; need(room, '还没进会议');
+      if (mod(room, p) || room.wb.by === p.id) room.wb.items = [];
+      else room.wb.items = room.wb.items.filter((x) => x.by !== p.id);
+      cast(room, { ev: 'wb-state', wb: room.wb });
+      return null;
+    },
+    'wb-laser'(p, m) {
+      const room = p.room; if (!room || room.wb.mode === 'off') return null;
+      const x = Number(m && m.x), y = Number(m && m.y);
+      if (!isFinite(x) || !isFinite(y)) return null;
+      cast(room, { ev: 'wb-laser', by: p.id, name: p.name, x: Math.min(1, Math.max(0, x)), y: Math.min(1, Math.max(0, y)) }, p);
       return null;
     },
     // 举手 / 放下。主持人可以替别人放下
