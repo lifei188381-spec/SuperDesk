@@ -130,7 +130,7 @@ onBeforeUnmount(() => {
   display: flex;
   flex-direction: column;
   justify-content: flex-end;
-  padding: 6px;
+  padding: 0;
   box-sizing: border-box;
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
   font-size: 12px;
@@ -138,23 +138,23 @@ onBeforeUnmount(() => {
 }
 .chat-wrap.idle { opacity: 0.8; }
 .chat-wrap.dark {
-  --bg: rgba(14, 17, 23, 0.88);
-  --mine: rgba(30, 64, 175, 0.88);
-  --bd: rgba(255, 255, 255, 0.2);
+  --bg: rgba(20, 23, 30, 0.94);
+  --mine: rgba(30, 64, 175, 0.94);
+  --bd: rgba(255, 255, 255, 0.18);
   --fg: #ffffff;
   --name: #93c5fd;
-  --inp: rgba(16, 20, 28, 0.95);
-  --sh: 0 4px 14px rgba(0, 0, 0, 0.42);
-  --ts: 0 1px 2px rgba(0, 0, 0, 0.45);
+  --inp: rgba(20, 23, 30, 0.97);
+  --sh: 0 2px 8px rgba(0, 0, 0, 0.34);
+  --ts: none;
 }
 .chat-wrap.light {
-  --bg: rgba(255, 255, 255, 0.94);
-  --mine: rgba(219, 234, 254, 0.96);
+  --bg: rgba(255, 255, 255, 0.96);
+  --mine: rgba(232, 241, 254, 0.98);
   --bd: rgba(15, 23, 42, 0.16);
   --fg: #111827;
   --name: #1d4ed8;
   --inp: rgba(255, 255, 255, 0.98);
-  --sh: 0 4px 14px rgba(15, 23, 42, 0.2);
+  --sh: 0 2px 8px rgba(15, 23, 42, 0.14);
   --ts: none;
 }
 
@@ -164,11 +164,9 @@ onBeforeUnmount(() => {
   display: flex;
   flex-direction: column;
   justify-content: flex-end;
-  gap: 5px;
-  padding-top: 28px;
+  gap: 6px;
+  padding: 16px 12px 12px 12px;
   scrollbar-width: none;
-  -webkit-mask-image: linear-gradient(to bottom, transparent 0%, #000 22%, #000 100%);
-  mask-image: linear-gradient(to bottom, transparent 0%, #000 22%, #000 100%);
 }
 .msgs::-webkit-scrollbar { display: none; }
 
@@ -181,12 +179,9 @@ onBeforeUnmount(() => {
   border: 1px solid var(--bd);
   color: var(--fg);
   box-shadow: var(--sh);
-  text-shadow: var(--ts);
   line-height: 1.45;
   word-break: break-word;
-  backdrop-filter: blur(16px) saturate(150%);
-  -webkit-backdrop-filter: blur(16px) saturate(150%);
-  animation: slideIn 0.22s cubic-bezier(0.22, 1, 0.36, 1);
+  animation: slideIn 0.2s ease-out;
 }
 .bubble.mine { background: var(--mine); }
 .name {
@@ -202,14 +197,14 @@ onBeforeUnmount(() => {
 }
 
 .reply-bar {
-  margin-top: 6px;
+  margin: 0 12px 10px;
   display: flex;
   gap: 5px;
   padding: 5px;
   border-radius: 12px;
   background: var(--inp);
   border: 1px solid var(--bd);
-  backdrop-filter: blur(14px);
+  box-shadow: var(--sh);
 }
 .inp {
   flex: 1;

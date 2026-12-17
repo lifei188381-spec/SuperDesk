@@ -289,24 +289,24 @@ onBeforeUnmount(() => {
 .wrap.anchor-l { align-items: flex-start; }
 
 .wrap.dark {
-  --bg: rgba(18, 20, 26, 0.86);
-  --bd: rgba(255, 255, 255, 0.14);
-  --hl: inset 0 0.5px 0 rgba(255, 255, 255, 0.18);
+  --bg: rgba(24, 27, 34, 0.95);
+  --bd: rgba(255, 255, 255, 0.16);
+  --hl: inset 0 0.5px 0 rgba(255, 255, 255, 0.14);
   --fg: #f4f6fa;
-  --muted: rgba(244, 246, 250, 0.62);
-  --hover: rgba(255, 255, 255, 0.11);
-  --shadow: 0 6px 18px rgba(0, 0, 0, 0.34), 0 1px 3px rgba(0, 0, 0, 0.22);
-  --pop-bg: rgba(22, 25, 33, 0.94);
+  --muted: rgba(244, 246, 250, 0.66);
+  --hover: rgba(255, 255, 255, 0.12);
+  --shadow: 0 4px 12px rgba(0, 0, 0, 0.36);
+  --pop-bg: rgba(24, 27, 34, 0.97);
 }
 .wrap.light {
-  --bg: rgba(255, 255, 255, 0.9);
-  --bd: rgba(15, 23, 42, 0.1);
-  --hl: inset 0 0.5px 0 rgba(255, 255, 255, 0.9);
+  --bg: rgba(255, 255, 255, 0.97);
+  --bd: rgba(15, 23, 42, 0.14);
+  --hl: inset 0 0.5px 0 rgba(255, 255, 255, 1);
   --fg: #141820;
-  --muted: rgba(20, 24, 32, 0.54);
+  --muted: rgba(20, 24, 32, 0.58);
   --hover: rgba(15, 23, 42, 0.07);
-  --shadow: 0 6px 18px rgba(15, 23, 42, 0.14), 0 1px 3px rgba(15, 23, 42, 0.08);
-  --pop-bg: rgba(255, 255, 255, 0.96);
+  --shadow: 0 4px 12px rgba(15, 23, 42, 0.16);
+  --pop-bg: rgba(255, 255, 255, 0.98);
 }
 
 .pill {
@@ -321,8 +321,6 @@ onBeforeUnmount(() => {
   color: var(--fg);
   border: 1px solid var(--bd);
   box-shadow: var(--shadow), var(--hl);
-  backdrop-filter: blur(22px) saturate(160%);
-  -webkit-backdrop-filter: blur(22px) saturate(160%);
   overflow: hidden;
   cursor: grab;
   transition:
@@ -433,19 +431,16 @@ onBeforeUnmount(() => {
   max-width: 0;
   overflow: hidden;
   opacity: 0;
-  transform: translateX(6px);
   pointer-events: none;
   margin-left: 0;
   transition:
-    max-width 0.26s cubic-bezier(0.22, 1, 0.36, 1),
+    max-width 0.24s cubic-bezier(0.22, 1, 0.36, 1),
     opacity 0.18s ease,
-    transform 0.24s cubic-bezier(0.22, 1, 0.36, 1),
     margin-left 0.22s ease;
 }
 .tools.show {
   max-width: 420px;
   opacity: 1;
-  transform: translateX(0);
   pointer-events: auto;
   margin-left: 4px;
 }
@@ -515,8 +510,6 @@ onBeforeUnmount(() => {
   color: var(--fg);
   border: 1px solid var(--bd);
   box-shadow: var(--shadow), var(--hl);
-  backdrop-filter: blur(22px) saturate(160%);
-  -webkit-backdrop-filter: blur(22px) saturate(160%);
   display: flex;
   flex-direction: column;
   gap: 8px;
