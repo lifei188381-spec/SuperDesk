@@ -24,7 +24,7 @@ const DEFAULTS = {
   maxPeers: 16, // 一个房间最多几个人
   maxRooms: 50, // 同时最多几个房间
   // 每个人上行的总码率上限（kbps）：摄像头几层 + 共享的屏幕加起来
-  maxUpKbps: 6000,
+  maxUpKbps: 10000,
   // 转发进程数：一个进程只用一个 CPU 核，房间分到最空的那个进程上（一个房间仍在一个进程里）。
   // 第 i 个进程用端口 port + 2i（内网候选 port + 2i + 1），都要从路由器转发进来
   workers: 1,
@@ -33,9 +33,9 @@ const DEFAULTS = {
 const SOURCES = { mic: 'audio', cam: 'video', screen: 'video', 'screen-audio': 'audio' };
 const CODECS = [
   { kind: 'audio', mimeType: 'audio/opus', clockRate: 48000, channels: 2 },
-  { kind: 'video', mimeType: 'video/VP8', clockRate: 90000 },
-  // 约束基线档 H.264：各家浏览器的硬件编解码都认；原生客户端推屏幕也用它
+  // 约束基线档 H.264 放前面：浏览器优先走硬件编解码，原生客户端推屏幕也用它
   { kind: 'video', mimeType: 'video/H264', clockRate: 90000, parameters: { 'packetization-mode': 1, 'profile-level-id': '42e01f', 'level-asymmetry-allowed': 1 } },
+  { kind: 'video', mimeType: 'video/VP8', clockRate: 90000 },
 ];
 const ROOM_CHARS = 'abcdefghjkmnpqrstuvwxyz23456789';
 const EMPTY_GRACE = 60e3; // 人走光后房间再留这么久（刷新页面、断线重连不至于房间没了）
@@ -711,7 +711,7 @@ function createMeet(o) {
       const room = p.room; need(room, '还没进会议');
       const dir = m.dir === 'recv' ? 'recv' : 'send';
       need(![...p.transports.values()].some((t) => t.appData.dir === dir), '这个方向的通道已经有了');
-      const t = await room.router.createWebRtcTransport({ webRtcServer: room.slot.server, enableUdp: true, enableTcp: true, preferUdp: true, initialAvailableOutgoingBitrate: 1_500_000, appData: { dir } });
+      const t = await room.router.createWebRtcTransport({ webRtcServer: room.slot.server, enableUdp: true, enableTcp: true, preferUdp: true, initialAvailableOutgoingBitrate: 4_000_000, appData: { dir } });
       if (dir === 'send') await t.setMaxIncomingBitrate(cfg.maxUpKbps * 1000).catch(() => {});
       p.transports.set(t.id, t);
       return { id: t.id, iceParameters: t.iceParameters, iceCandidates: t.iceCandidates, dtlsParameters: t.dtlsParameters };
@@ -786,6 +786,12 @@ function createMeet(o) {
     async layers(p, m) {
       const c = p.consumers.get(m.id);
       if (c && c.type !== 'simple') await c.setPreferredLayers({ spatialLayer: Math.max(0, Math.min(2, m.spatial | 0)) }).catch(() => {});
+      return null;
+    },
+    // 观看端画面卡住或切回前台时主动要一个关键帧
+    async keyframe(p, m) {
+      const c = p.consumers.get(m.id);
+      if (c && c.kind === 'video') await c.requestKeyFrame().catch(() => {});
       return null;
     },
     unconsume(p, m) {

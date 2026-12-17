@@ -54,6 +54,9 @@ export const st = reactive({
   danmaku: [], danmakuOn: lsGet('sd_meet_dm') !== '0',
   hand: false,
   mic: false, micBusy: false, cam: null, camBusy: false, screenBusy: false,
+  mics: [], cams: [], spks: [],
+  micId: lsGet('sd_meet_mic'), camId: lsGet('sd_meet_cam'), spkId: lsGet('sd_meet_spk'),
+  canSink: typeof HTMLMediaElement !== 'undefined' && typeof HTMLMediaElement.prototype.setSinkId === 'function',
   viaClient: false, // 正在用本机客户端共享屏幕（服务器确认推上来了）
   shareCtl: false, // 共享时：允许别人请求控制这台电脑
   targets: null, // 共享选择面板的内容：{ screens: [{id, name, primary, w, h}], apps: [{pid, name, icon, n}] }
@@ -193,6 +196,7 @@ async function subscribe(peer, source) {
     if (c.kind === 'audio') {
       const a = document.createElement('audio');
       a.autoplay = true; a.srcObject = stream;
+      if (st.canSink && st.spkId) a.setSinkId(st.spkId).catch(() => {});
       audioBox().appendChild(a);
       a.play().catch(() => { st.tip = '浏览器拦住了声音，点一下页面任意位置就能听到'; });
       item.el = a;
@@ -404,11 +408,96 @@ const mediaErr = (e, what) => {
 };
 const ENC = {
   mic: { codecOptions: { opusStereo: false, opusDtx: true } },
-  // 三层：小窗只收最低那层，放大了再收高的（服务器按每个接收者要的层转发）
-  cam: { encodings: [{ scaleResolutionDownBy: 4, maxBitrate: 150_000 }, { scaleResolutionDownBy: 2, maxBitrate: 500_000 }, { scaleResolutionDownBy: 1, maxBitrate: 1_500_000 }], codecOptions: { videoGoogleStartBitrate: 600 } },
-  screen: { encodings: [{ maxBitrate: 3_000_000 }], codecOptions: { videoGoogleStartBitrate: 1500 } },
+  // 三层：小窗收低层、中格收中层、大画面收原画（服务器按每个接收者要的层转发）
+  cam: { encodings: [{ scaleResolutionDownBy: 3, maxBitrate: 300_000 }, { scaleResolutionDownBy: 1.5, maxBitrate: 1_000_000 }, { scaleResolutionDownBy: 1, maxBitrate: 2_500_000 }], codecOptions: { videoGoogleStartBitrate: 1500 } },
+  screen: { encodings: [{ maxBitrate: 6_000_000 }], codecOptions: { videoGoogleStartBitrate: 2500 } },
   'screen-audio': { codecOptions: { opusStereo: true } },
 };
+// 音视频设备枚举与热切换
+let devBound = false;
+export async function refreshDevices() {
+  if (!navigator.mediaDevices || !navigator.mediaDevices.enumerateDevices) return;
+  if (!devBound) {
+    devBound = true;
+    try { navigator.mediaDevices.addEventListener('devicechange', refreshDevices); } catch (e) {}
+  }
+  try {
+    const list = await navigator.mediaDevices.enumerateDevices();
+    const pack = (kind, fallback) => {
+      const out = [];
+      let n = 0;
+      for (const d of list) {
+        if (d.kind !== kind || !d.deviceId) continue;
+        n++;
+        out.push({ id: d.deviceId, label: d.label || `${fallback} ${n}` });
+      }
+      return out;
+    };
+    st.mics = pack('audioinput', '麦克风');
+    st.cams = pack('videoinput', '摄像头');
+    st.spks = pack('audiooutput', '扬声器');
+    if (st.micId && st.mics.length && !st.mics.some((d) => d.id === st.micId)) { st.micId = ''; lsPut('sd_meet_mic', ''); }
+    if (st.camId && st.cams.length && !st.cams.some((d) => d.id === st.camId)) { st.camId = ''; lsPut('sd_meet_cam', ''); }
+    if (st.spkId && st.spks.length && !st.spks.some((d) => d.id === st.spkId)) { st.spkId = ''; lsPut('sd_meet_spk', ''); }
+  } catch (e) {}
+}
+const micConstraints = (id) => ({ audio: { ...(id ? { deviceId: { exact: id } } : st.micId ? { deviceId: { ideal: st.micId } } : {}), echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+const camConstraints = (id) => ({ video: { ...(id ? { deviceId: { exact: id } } : st.camId ? { deviceId: { ideal: st.camId } } : {}), width: { ideal: 1920 }, height: { ideal: 1080 }, frameRate: { ideal: 30 } } });
+
+export async function selectMic(id) {
+  id = id || '';
+  st.micId = id; lsPut('sd_meet_mic', id);
+  if (!producers.mic || st.micBusy || st.reconnecting) return;
+  st.micBusy = true;
+  try {
+    const s = await navigator.mediaDevices.getUserMedia(micConstraints(id));
+    const track = s.getAudioTracks()[0];
+    try { await producers.mic.replaceTrack({ track }); } catch (e) { track.stop(); throw e; }
+    try { local.mic && local.mic.stop(); } catch (e) {}
+    local.mic = track;
+    if (track.getSettings && track.getSettings().deviceId) { st.micId = track.getSettings().deviceId; lsPut('sd_meet_mic', st.micId); }
+    refreshDevices();
+  } catch (e) { st.tip = e && e.name && e.name !== 'Error' ? mediaErr(e, '麦克风') : e.message; }
+  finally { st.micBusy = false; }
+}
+export async function selectCam(id) {
+  id = id || '';
+  st.camId = id; lsPut('sd_meet_cam', id);
+  if (!producers.cam || st.camBusy || st.reconnecting) return;
+  st.camBusy = true;
+  try {
+    const s = await navigator.mediaDevices.getUserMedia(camConstraints(id));
+    const track = s.getVideoTracks()[0];
+    try { await producers.cam.replaceTrack({ track }); } catch (e) { track.stop(); throw e; }
+    try { local.cam && local.cam.stop(); } catch (e) {}
+    local.cam = track;
+    track.addEventListener('ended', () => { if (local.cam === track) toggleCam(); });
+    st.cam = markRaw(s);
+    if (track.getSettings && track.getSettings().deviceId) { st.camId = track.getSettings().deviceId; lsPut('sd_meet_cam', st.camId); }
+    syncComposer();
+    refreshDevices();
+  } catch (e) { st.tip = e && e.name && e.name !== 'Error' ? mediaErr(e, '摄像头') : e.message; }
+  finally { st.camBusy = false; }
+}
+export async function selectSpk(id) {
+  id = id || '';
+  st.spkId = id; lsPut('sd_meet_spk', id);
+  if (!st.canSink) return;
+  document.querySelectorAll('#meet-audio audio').forEach((a) => { a.setSinkId(id).catch(() => {}); });
+}
+let lastKfAt = 0;
+export function requestScreenKeyframe() {
+  const now = Date.now();
+  if (now - lastKfAt < 2000) return;
+  let id = ownCons ? ownCons.id : '';
+  if (!id) for (const [cid, x] of consumers) if (x.source === 'screen') { id = cid; break; }
+  if (!id) return;
+  lastKfAt = now;
+  call('keyframe', { id }).catch(() => {});
+}
+if (typeof document !== 'undefined') {
+  document.addEventListener('visibilitychange', () => { if (!document.hidden && st.phase === 'room') requestScreenKeyframe(); });
+}
 // 轨道自己管（stopTracks: false）：断线重连时还要拿它重新发
 async function publish(source, track) {
   producers[source] = await sendT.produce({ track, stopTracks: false, ...ENC[source], appData: { source } });
@@ -432,10 +521,12 @@ export async function toggleMic() {
     if (st.phone && st.phone.mic) { const x = st.phone.mic; await call('pause', x.paused ? { id: x.id, on: false } : { id: x.id }); return; }
     const p = producers.mic;
     if (!p) {
-      const s = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+      const s = await navigator.mediaDevices.getUserMedia(micConstraints());
       const track = s.getAudioTracks()[0];
       try { await publish('mic', track); } catch (e) { track.stop(); throw e; }
       st.mic = true;
+      if (track.getSettings && track.getSettings().deviceId) { st.micId = track.getSettings().deviceId; lsPut('sd_meet_mic', st.micId); }
+      refreshDevices();
       if (/麦克风/.test(st.tip)) st.tip = '';
     } else if (st.mic) { p.pause(); await call('pause', { id: p.id }); st.mic = false; }
     else { await call('pause', { id: p.id, on: false }); p.resume(); st.mic = true; if (/静音/.test(st.tip)) st.tip = ''; }
@@ -450,11 +541,13 @@ export async function toggleCam() {
     // 用的是手机的摄像头：关掉的是手机那一路（手机上能再打开）
     if (st.phone && st.phone.cam) { await call('phone-off', { source: 'cam' }); return; }
     if (producers.cam) { await unpublish('cam'); st.cam = null; syncComposer(); return; }
-    const s = await navigator.mediaDevices.getUserMedia({ video: { width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } } });
+    const s = await navigator.mediaDevices.getUserMedia(camConstraints());
     const track = s.getVideoTracks()[0];
     try { await publish('cam', track); } catch (e) { track.stop(); throw e; }
     track.addEventListener('ended', () => { if (local.cam === track) toggleCam(); });
     st.cam = markRaw(s);
+    if (track.getSettings && track.getSettings().deviceId) { st.camId = track.getSettings().deviceId; lsPut('sd_meet_cam', st.camId); }
+    refreshDevices();
     syncComposer();
     if (/摄像头/.test(st.tip)) st.tip = '';
   } catch (e) { st.tip = e && e.name && e.name !== 'Error' ? mediaErr(e, '摄像头') : e.message; log('cam-fail', { name: e && e.name }, 'warn'); }
@@ -592,6 +685,7 @@ async function roomCastOn(audioId) {
     if (!st.viaClient) { try { c.close(); } catch (e) {} call('unconsume', { id: c.id }).catch(() => {}); return; }
     const a = document.createElement('audio');
     a.autoplay = true; a.srcObject = markRaw(new MediaStream([c.track]));
+    if (st.canSink && st.spkId) a.setSinkId(st.spkId).catch(() => {});
     audioBox().appendChild(a);
     a.play().catch(() => {});
     ownAudio = { c, a };

@@ -30,10 +30,12 @@ use webrtc::media_stream::track_local::{TrackLocal, TrackLocalEvent};
 use webrtc::media_stream::Track;
 use webrtc::peer_connection::{PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler, RTCPeerConnectionState, SettingEngineBuilder};
 
-/// 画面：最高 1080 线、15 帧、3 兆。屏幕内容多是文字和静止画面，帧率低一点换清晰度
-const MAX_HEIGHT: u32 = 1080;
-const FPS: u32 = 15;
-const KBPS: u32 = 3000;
+/// 画面：最高 1440 线、30 帧、6 兆。兼顾高分屏文字清晰度与滚动流畅度，也和 Mac 静止补帧节奏（33ms）一致
+const MAX_HEIGHT: u32 = 1440;
+const FPS: u32 = 30;
+const KBPS: u32 = 6000;
+/// 超过这么久一直没拿到新帧（例如采集源失效、窗口关闭或编码器卡住），自动重建流水线
+const STALL_REBUILD: Duration = Duration::from_secs(5);
 
 /// 共享什么：一块屏幕（显示器编号，空 = 主屏），或者几个应用（进程号）；带不带系统声音
 #[derive(Clone, Debug, Default, serde::Deserialize)]
@@ -238,6 +240,7 @@ async fn run(url: &str, token: &str, title: &str, sel: Sel, cancel: Arc<tokio::s
                     tokio::spawn(async move {
                         while let Some(ev) = t.poll().await {
                             if let TrackLocalEvent::OnRtcpPacket(_) = ev {
+                                log::debug!("会议共享：收到关键帧请求");
                                 k.store(true, Ordering::Relaxed);
                             }
                         }
@@ -287,18 +290,30 @@ async fn run(url: &str, token: &str, title: &str, sel: Sel, cancel: Arc<tokio::s
 /// 采集 + 编码在独立线程，编好的帧交给异步任务写进 WebRTC（和远控的做法一样，见 session::start_video）
 fn start_video(track: Arc<TrackLocalStaticSample>, pt: u8, ssrc: u32, key_req: Arc<AtomicBool>, stop: Arc<AtomicBool>, sel: Sel) {
     let (tx, mut rx) = mpsc::channel::<(Vec<u8>, Duration)>(4);
+    let stop_tx = stop.clone();
     if let Err(e) = std::thread::Builder::new().name("meet-video".into()).spawn(move || video_thread(tx, key_req, stop, sel)) {
         log::error!("会议共享：启动视频线程失败：{e}");
         return;
     }
     tokio::spawn(async move {
+        let mut errs = 0u32;
         while let Some((data, duration)) = rx.recv().await {
             // 先用一个不含数据的空帧把时钟推进“距上一帧过了多久”，再以 0 时长写这一帧：每帧的时间戳等于它真实产生的时刻
             let now = Instant::now();
             if !duration.is_zero() {
                 let _ = track.sample_writer(ssrc, pt).write_sample(&Sample { data: Bytes::new(), duration, ..Sample::new(now) }).await;
             }
-            let _ = track.sample_writer(ssrc, pt).write_sample(&Sample { data: Bytes::from(data), duration: Duration::ZERO, ..Sample::new(now) }).await;
+            if let Err(e) = track.sample_writer(ssrc, pt).write_sample(&Sample { data: Bytes::from(data), duration: Duration::ZERO, ..Sample::new(now) }).await {
+                errs = errs.saturating_add(1);
+                if errs <= 3 || errs % 100 == 0 {
+                    log::warn!("会议共享：写视频帧失败（第 {errs} 次）：{e}");
+                }
+                if stop_tx.load(Ordering::Relaxed) {
+                    break;
+                }
+            } else {
+                errs = 0;
+            }
         }
     });
 }
@@ -331,6 +346,8 @@ fn video_thread(tx: mpsc::Sender<(Vec<u8>, Duration)>, key_req: Arc<AtomicBool>,
         // 主屏换了、分辨率变了都要重建
         let (screen0, mut checked) = (crate::vdisplay::screen_key(), Instant::now());
         let (mut last, mut last_key) = (Instant::now(), Instant::now() - Duration::from_secs(10));
+        let mut first = true;
+        let mut last_frame = Instant::now();
         while !stop.load(Ordering::Relaxed) {
             if checked.elapsed() > Duration::from_secs(1) {
                 checked = Instant::now();
@@ -342,8 +359,8 @@ fn video_thread(tx: mpsc::Sender<(Vec<u8>, Duration)>, key_req: Arc<AtomicBool>,
                     break;
                 }
             }
-            // 关键帧请求最多每秒应一次：人多的时候请求会扎堆
-            if last_key.elapsed() > Duration::from_secs(1) && key_req.swap(false, Ordering::Relaxed) {
+            // 关键帧请求最多每 500ms 应一次：人多的时候请求会扎堆，但卡住时也能更快恢复
+            if last_key.elapsed() > Duration::from_millis(500) && key_req.swap(false, Ordering::Relaxed) {
                 pipe.force_keyframe();
                 last_key = Instant::now();
             }
@@ -354,9 +371,16 @@ fn video_thread(tx: mpsc::Sender<(Vec<u8>, Duration)>, key_req: Arc<AtomicBool>,
                     std::thread::sleep(gap - since);
                 }
             }
-            let Some(enc) = pipe.next(Duration::from_millis(300)) else { continue };
+            let Some(enc) = pipe.next(Duration::from_millis(300)) else {
+                if last_frame.elapsed() > STALL_REBUILD {
+                    log::warn!("会议共享：超过 {} 秒未采集到画面，重建视频流水线", STALL_REBUILD.as_secs());
+                    break;
+                }
+                continue;
+            };
             let now = Instant::now();
-            let d = now.duration_since(last);
+            last_frame = now;
+            let d = if std::mem::take(&mut first) { Duration::ZERO } else { now.duration_since(last).min(Duration::from_secs(1)) };
             last = now;
             if tx.blocking_send((enc.data, d)).is_err() {
                 return;

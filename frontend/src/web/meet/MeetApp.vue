@@ -13,6 +13,7 @@ import {
   toggleRecord, loadRecordings, setRecordingKeep, delRecording, retryRecording, shareRecording, recordingUrl, shareLink, meetLink,
   addCamLayer, addImgLayer, setLayer, delLayer, topLayer, previewOwn,
   showPhoneQr, hidePhoneQr, phoneOff,
+  refreshDevices, selectMic, selectCam, selectSpk, requestScreenKeyframe,
 } from './room';
 import { STICKERS, sticker, EMOJI } from './stickers';
 import qrcode from 'qrcode-generator';
@@ -46,6 +47,7 @@ const IC = {
   img: '<rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="9" cy="10" r="2"/><path d="M21 16l-5-5-9 9"/>',
   stop: '<rect x="6" y="6" width="12" height="12" rx="2" fill="currentColor"/>',
   sound: '<path d="M4 9h4l5-4v14l-5-4H4z"/><path d="M16.5 8.5a5 5 0 0 1 0 7M19 6a8.5 8.5 0 0 1 0 12"/>',
+  chev: '<path d="M6 15l6-6 6 6"/>',
 };
 const isMac = !!(EMB && EMB.tb === 'mac');
 const closeWin = () => { try { window.__TAURI__.window.getCurrentWindow().close(); } catch (e) { window.close(); } };
@@ -302,11 +304,41 @@ function onImgPick(e) {
 watch([gallery, strip, mainTile], () => {
   const m = new Map();
   const g = gallery.value.length;
-  for (const t of gallery.value) if (!t.me) m.set(t.id, g <= 2 ? 2 : g <= 9 ? 1 : 0);
+  for (const t of gallery.value) if (!t.me) m.set(t.id, g <= 4 ? 2 : g <= 9 ? 1 : 0);
   for (const t of strip.value) if (!t.me) m.set(t.id, 0);
   if (mainTile.value && !mainTile.value.me) m.set(mainTile.value.id, 2);
   setVisible(m);
 }, { flush: 'post', immediate: true });
+
+// 共享画面卡顿自愈：画面可见时定期检查解码帧数，停住就向服务器要一个关键帧
+const screenVid = ref(null);
+let stallTimer = null, lastFrames = -1, stallHits = 0;
+function stopStallWatch() { clearInterval(stallTimer); stallTimer = null; lastFrames = -1; stallHits = 0; }
+watch(() => !!(screenStream.value || (showBoard.value && st.ownScreen)), (on) => {
+  stopStallWatch();
+  if (!on) return;
+  stallTimer = setInterval(() => {
+    if (document.hidden) return;
+    const v = screenVid.value;
+    if (!v || !v.srcObject) return;
+    if (v.videoWidth === 0) { requestScreenKeyframe(); return; }
+    const q = v.getVideoPlaybackQuality && v.getVideoPlaybackQuality();
+    if (!q) return;
+    if (q.totalVideoFrames === lastFrames) {
+      if (++stallHits >= 2) { stallHits = 0; requestScreenKeyframe(); }
+    } else {
+      lastFrames = q.totalVideoFrames;
+      stallHits = 0;
+    }
+  }, 4000);
+}, { immediate: true });
+
+// 提示条自动收起（6 秒后）
+let tipTimer = null;
+watch(() => st.tip, (v) => {
+  clearTimeout(tipTimer);
+  if (v) tipTimer = setTimeout(() => { if (st.tip === v) st.tip = ''; }, 6000);
+});
 
 function onTile(t) {
   if (t.me) return;
@@ -326,9 +358,13 @@ function unlock() {
   if (/拦住了声音/.test(st.tip)) st.tip = '';
 }
 // 弹出的小菜单：同一时间只开一个
-const menu = ref(''); // '' / phone / react / leave
+const menu = ref(''); // '' / mic / cam / phone / react / leave
 function closeMenus() { menu.value = ''; }
-function toggleMenu(m) { menu.value = menu.value === m ? '' : m; }
+function toggleMenu(m) {
+  menu.value = menu.value === m ? '' : m;
+  if (menu.value === 'mic' || menu.value === 'cam') refreshDevices();
+}
+watch(() => st.phase, (p) => { if (p === 'lobby' || p === 'room') refreshDevices(); });
 // 手机当摄像头 / 麦克风：没连时显示二维码，连着时弹出菜单（看状态、断开、再扫一部）
 const now = ref(Date.now());
 let nowTimer = null;
@@ -401,6 +437,8 @@ onBeforeUnmount(() => {
   window.removeEventListener('resize', onResize);
   window.removeEventListener('beforeunload', warnLeave);
   endDrag();
+  stopStallWatch();
+  clearTimeout(tipTimer);
   clearInterval(recTick); clearInterval(recPoll); clearInterval(nowTimer);
   if (boxWatch) boxWatch.disconnect();
 });
@@ -517,6 +555,16 @@ onBeforeUnmount(() => {
           <button type="button" class="tgl" :class="{ on: wantMic }" :aria-pressed="wantMic" @click="wantMic = !wantMic"><svg class="ic" viewBox="0 0 24 24" v-html="wantMic ? IC.mic : IC.micOff"></svg>{{ wantMic ? '麦克风开' : '麦克风关' }}</button>
           <button type="button" class="tgl" :class="{ on: wantCam }" :aria-pressed="wantCam" @click="wantCam = !wantCam"><svg class="ic" viewBox="0 0 24 24" v-html="wantCam ? IC.cam : IC.camOff"></svg>{{ wantCam ? '摄像头开' : '摄像头关' }}</button>
         </div>
+        <div v-if="st.mics.length || st.cams.length" class="dev-picks">
+          <select v-if="st.mics.length" :value="st.micId" aria-label="麦克风来源" @change="selectMic($event.target.value)">
+            <option value="">默认麦克风</option>
+            <option v-for="d in st.mics" :key="d.id" :value="d.id">{{ d.label }}</option>
+          </select>
+          <select v-if="st.cams.length" :value="st.camId" aria-label="摄像头来源" @change="selectCam($event.target.value)">
+            <option value="">默认摄像头</option>
+            <option v-for="d in st.cams" :key="d.id" :value="d.id">{{ d.label }}</option>
+          </select>
+        </div>
         <button class="btn pri big" :disabled="st.busy || (!name.trim() && !st.logged)">{{ st.busy ? '正在进入…' : '进入会议' }}</button>
       </form>
     </main>
@@ -575,8 +623,8 @@ onBeforeUnmount(() => {
         <section class="stage" :class="{ staged }">
           <!-- 主区域：别人共享的屏幕 / 自己共享时的预览和状态 / 演讲者视图里放大的那个人 -->
           <div v-if="screenStream || sharingSelf" ref="mainEl" class="main" @pointerdown="selLayer = ''">
-            <video v-if="screenStream" v-stream="screenStream" class="fit" autoplay playsinline muted @loadedmetadata="onVidSize" @resize="onVidSize"></video>
-            <video v-else-if="showBoard && st.ownScreen" v-stream="st.ownScreen" class="fit" autoplay playsinline muted @loadedmetadata="onVidSize" @resize="onVidSize"></video>
+            <video v-if="screenStream" ref="screenVid" v-stream="screenStream" class="fit" autoplay playsinline muted @loadedmetadata="onVidSize" @resize="onVidSize"></video>
+            <video v-else-if="showBoard && st.ownScreen" ref="screenVid" v-stream="st.ownScreen" class="fit" autoplay playsinline muted @loadedmetadata="onVidSize" @resize="onVidSize"></video>
             <div v-else-if="showBoard" class="board" :style="boxStyle"><span>正在取推出去的画面…</span></div>
             <div v-else class="sharing">
               <div class="sh-ic"><svg class="ic" viewBox="0 0 24 24" v-html="IC.screen"></svg></div>
@@ -813,12 +861,45 @@ onBeforeUnmount(() => {
 
       <footer class="bar">
         <div class="bar-l">
-          <button class="ctl" :class="{ off: !micOn }" :disabled="st.micBusy" :title="ph && ph.mic ? '用的是手机的麦克风' : ''" @click.stop="toggleMic">
-            <svg class="ic" viewBox="0 0 24 24" v-html="micOn ? IC.mic : IC.micOff"></svg><span>{{ micOn ? '静音' : '解除静音' }}</span>
-          </button>
-          <button class="ctl" :class="{ off: !camOn }" :disabled="st.camBusy" :title="ph && ph.cam ? '用的是手机的摄像头，关掉后在手机上能再打开' : ''" @click.stop="toggleCam">
-            <svg class="ic" viewBox="0 0 24 24" v-html="camOn ? IC.cam : IC.camOff"></svg><span>{{ camOn ? '关闭视频' : '开启视频' }}</span>
-          </button>
+          <div class="ctl-wrap split">
+            <button class="ctl" :class="{ off: !micOn }" :disabled="st.micBusy" :title="ph && ph.mic ? '用的是手机的麦克风' : ''" @click.stop="toggleMic">
+              <svg class="ic" viewBox="0 0 24 24" v-html="micOn ? IC.mic : IC.micOff"></svg><span>{{ micOn ? '静音' : '解除静音' }}</span>
+            </button>
+            <button class="ctl-up" :class="{ on: menu === 'mic' }" :aria-expanded="menu === 'mic'" aria-label="选择音频设备" title="选择麦克风和扬声器" @click.stop="toggleMenu('mic')">
+              <svg class="ic" viewBox="0 0 24 24" v-html="IC.chev"></svg>
+            </button>
+            <div v-if="menu === 'mic'" class="menu left dev-menu" role="menu" @click.stop>
+              <div class="menu-hd">麦克风</div>
+              <button v-if="!st.mics.length" role="menuitem" disabled><span>未检测到麦克风</span></button>
+              <button v-for="d in st.mics" :key="d.id" role="menuitem" class="dev-opt" :class="{ cur: st.micId === d.id }" @click="selectMic(d.id); closeMenus()">
+                <svg class="ic" viewBox="0 0 24 24" v-html="st.micId === d.id ? IC.check : ''"></svg>
+                <b>{{ d.label }}</b>
+              </button>
+              <template v-if="st.canSink && st.spks.length">
+                <div class="menu-hd">扬声器</div>
+                <button v-for="d in st.spks" :key="d.id" role="menuitem" class="dev-opt" :class="{ cur: st.spkId === d.id }" @click="selectSpk(d.id); closeMenus()">
+                  <svg class="ic" viewBox="0 0 24 24" v-html="st.spkId === d.id ? IC.check : ''"></svg>
+                  <b>{{ d.label }}</b>
+                </button>
+              </template>
+            </div>
+          </div>
+          <div class="ctl-wrap split">
+            <button class="ctl" :class="{ off: !camOn }" :disabled="st.camBusy" :title="ph && ph.cam ? '用的是手机的摄像头，关掉后在手机上能再打开' : ''" @click.stop="toggleCam">
+              <svg class="ic" viewBox="0 0 24 24" v-html="camOn ? IC.cam : IC.camOff"></svg><span>{{ camOn ? '关闭视频' : '开启视频' }}</span>
+            </button>
+            <button class="ctl-up" :class="{ on: menu === 'cam' }" :aria-expanded="menu === 'cam'" aria-label="选择摄像头" title="选择摄像头" @click.stop="toggleMenu('cam')">
+              <svg class="ic" viewBox="0 0 24 24" v-html="IC.chev"></svg>
+            </button>
+            <div v-if="menu === 'cam'" class="menu left dev-menu" role="menu" @click.stop>
+              <div class="menu-hd">摄像头</div>
+              <button v-if="!st.cams.length" role="menuitem" disabled><span>未检测到摄像头</span></button>
+              <button v-for="d in st.cams" :key="d.id" role="menuitem" class="dev-opt" :class="{ cur: st.camId === d.id }" @click="selectCam(d.id); closeMenus()">
+                <svg class="ic" viewBox="0 0 24 24" v-html="st.camId === d.id ? IC.check : ''"></svg>
+                <b>{{ d.label }}</b>
+              </button>
+            </div>
+          </div>
         </div>
         <div class="bar-c">
           <button v-if="canShare" class="ctl share" :class="{ on: st.viaClient }" :disabled="st.screenBusy" @click.stop="st.viaClient ? stopShare() : openPicker()">
@@ -936,6 +1017,8 @@ onBeforeUnmount(() => {
 .lobby-h{display:flex;flex-direction:column;gap:4px}
 .fld{display:flex;flex-direction:column;gap:6px;font-size:12.5px;color:var(--muted)}
 .toggles{display:flex;gap:10px}
+.dev-picks{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.dev-picks select{height:36px;font-size:12.5px}
 .tgl{flex:1;display:flex;align-items:center;justify-content:center;gap:8px;height:44px;border-radius:12px;border:1px solid var(--line);background:var(--card2);color:var(--muted);font:inherit;font-size:13px;cursor:pointer;transition:all .15s}
 .tgl.on{color:var(--fg);border-color:color-mix(in srgb,var(--ok) 55%,var(--line));background:color-mix(in srgb,var(--ok) 10%,var(--card2))}
 .rec-note{display:flex;align-items:center;gap:8px;margin:0;padding:9px 12px;border-radius:10px;background:rgba(229,57,53,.12);color:#e5534b;font-size:13px;line-height:1.5}
@@ -978,11 +1061,11 @@ onBeforeUnmount(() => {
 .seg button.on{background:#2a2f38;color:#fff}
 .seg .ic{width:16px;height:16px}
 
-.notes{display:flex;flex-direction:column;gap:6px;padding:8px 12px 0}
+.notes{position:absolute;top:56px;left:50%;transform:translateX(-50%);z-index:12;width:min(560px,calc(100% - 24px));display:flex;flex-direction:column;gap:6px;pointer-events:none}
 .notes:empty{display:none}
-.tip{margin:0;padding:6px 8px 6px 14px;min-height:42px;border-radius:10px;background:#33280f;color:#f5c46a;font-size:13px;display:flex;align-items:center;gap:8px}
+.tip{pointer-events:auto;margin:0;padding:8px 10px 8px 14px;min-height:40px;border-radius:10px;background:rgba(51,40,15,.94);border:1px solid rgba(245,196,106,.25);backdrop-filter:blur(8px);box-shadow:0 8px 24px rgba(0,0,0,.45);color:#f5c46a;font-size:13px;display:flex;align-items:center;gap:8px}
 .tip>span:first-child{flex:1}
-.tip.info{background:#142338;color:#9cc4ff}
+.tip.info{background:rgba(20,35,56,.94);border-color:rgba(156,196,255,.25);color:#9cc4ff}
 
 .body{flex:1;min-height:0;display:flex;gap:10px;padding:10px 12px 0}
 .stage{flex:1;min-width:0;min-height:0;display:flex;flex-direction:column;gap:10px;position:relative}
@@ -1108,6 +1191,18 @@ video.mirror{transform:scaleX(-1)}
 .ctl.warn .ic{color:#f5c46a}
 .ctl .num{position:absolute;top:5px;right:10px;font-style:normal;font-size:10.5px;color:var(--m-muted)}
 .ctl-wrap{position:relative;display:flex}
+.split{align-items:stretch}
+.split>.ctl{border-radius:12px 0 0 12px;padding-right:4px}
+.ctl-up{display:flex;align-items:center;justify-content:center;width:22px;height:56px;padding:0;border:0;border-radius:0 12px 12px 0;background:transparent;color:var(--m-muted);cursor:pointer;transition:background .15s,color .15s}
+.ctl-up .ic{width:14px;height:14px}
+.ctl-up:hover,.ctl-up.on{background:rgba(255,255,255,.09);color:var(--m-fg)}
+.menu.left{left:0;transform:none;width:280px}
+.dev-menu .menu-hd{padding:6px 10px 4px;font-size:11.5px;color:var(--m-muted);font-weight:600}
+.dev-menu .menu-hd:not(:first-child){margin-top:4px;border-top:1px solid var(--m-line);padding-top:8px}
+.dev-menu .dev-opt{flex-direction:row;align-items:center;gap:8px;padding:8px 10px}
+.dev-menu .dev-opt .ic{width:15px;height:15px;color:var(--gold);flex:none}
+.dev-menu .dev-opt b{font-weight:500;font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.dev-menu .dev-opt.cur{background:rgba(255,255,255,.06)}
 .leave{height:38px;min-width:84px;padding:0 18px;border-radius:10px;border:0;background:#d93a3a;color:#fff;font:inherit;font-weight:600;cursor:pointer}
 .leave:hover{background:#e54848}
 .badge{position:absolute;top:2px;right:12px;min-width:18px;height:18px;padding:0 5px;border-radius:9px;background:#f0525a;color:#fff;font-size:11px;font-weight:600;line-height:18px;text-align:center}
