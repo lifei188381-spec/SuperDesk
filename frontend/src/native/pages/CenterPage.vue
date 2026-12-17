@@ -289,7 +289,7 @@ const draftAdd = async () => {
           <div class="muted">本机的设备码、下面的账号、设备簿、端口隧道和组网都跟主中心走。</div>
           <div class="fl"><span>服务器地址</span><n-input v-model:value="fServer" placeholder="ws://example.com:8765" :input-props="{ spellcheck: false, autocapitalize: 'off' }" /></div>
           <div class="fl"><span>接入密钥（一般不用填）</span><n-input v-model:value="fKey" type="password" show-password-on="click" placeholder="服务器要求时才填；留空表示不修改" :input-props="{ autocomplete: 'off' }" /></div>
-          <p class="err" :class="{ 'ok-msg': svMsg.ok }">{{ svMsg.text }}</p>
+          <p v-if="svMsg.text" class="err" :class="{ 'ok-msg': svMsg.ok }">{{ svMsg.text }}</p>
           <n-button type="primary" size="small" :loading="busy === 'sv'" @click="svSave">保存并重新连接</n-button>
         </div>
         <div class="who line">
@@ -308,7 +308,7 @@ const draftAdd = async () => {
         <div v-if="pwOpen && loggedIn" class="sub">
           <div class="fl"><span>原密码</span><n-input v-model:value="pwOld" type="password" show-password-on="click" :input-props="{ autocomplete: 'current-password' }" /></div>
           <div class="fl"><span>新密码（至少 8 位）</span><n-input v-model:value="pwNew" type="password" show-password-on="click" :input-props="{ autocomplete: 'new-password' }" @keydown.enter="pwSave" /></div>
-          <p class="err" :class="{ 'ok-msg': pwMsg.ok }">{{ pwMsg.text }}</p>
+          <p v-if="pwMsg.text" class="err" :class="{ 'ok-msg': pwMsg.ok }">{{ pwMsg.text }}</p>
           <div class="row"><n-button type="primary" size="small" :loading="busy === 'pw'" @click="pwSave">修改密码</n-button><n-button size="small" text @click="pwOpen = false">收起</n-button></div>
         </div>
       </template>

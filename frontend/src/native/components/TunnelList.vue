@@ -67,18 +67,18 @@ async function add() {
   // 本机端口：不填由程序随机分配（传 0），填了就固定用它
   const p = fPort.value.trim();
   if (p && !(/^\d{1,5}$/.test(p) && +p >= 1024 && +p <= 65535)) { msg.value = '本机端口请填 1024–65535 之间的数字，或者留空随机分配'; return; }
-  busy.value = true; msg.value = '';
+  busy.value = true;
   try {
     await invoke('tunnel_add', { kind: fKind.value, device: props.d.id, localPort: p ? +p : 0, target: fTarget.value, name: fName.value });
     fTarget.value = fName.value = fPort.value = ''; form.value = false; toast(p ? '隧道已添加，本机端口 ' + p : '隧道已添加，本机端口已自动分配');
-  } catch (e) { msg.value = String(e); }
+  } catch (e) { toast(String(e)); }
   busy.value = false; refreshTunnels();
 }
 </script>
 
 <template>
   <div>
-    <div class="sec">端口隧道<small>{{ list.length ? `${list.length} 条` : '' }}</small><span class="grow"></span><n-button text type="primary" size="small" @click="form = true; msg = ''">+ 添加隧道</n-button></div>
+    <div class="sec">端口隧道<small>{{ list.length ? `${list.length} 条` : '' }}</small><span class="grow"></span><n-button text type="primary" size="small" @click="form = true">+ 添加隧道</n-button></div>
     <n-card v-if="form" size="small" style="margin-bottom:10px">
       <div class="frm">
         <label style="flex:1;min-width:130px">名称（可不填）<n-input v-model:value="fName" :maxlength="30" placeholder="例如：财务数据库" /></label>
@@ -92,7 +92,6 @@ async function add() {
         <span class="tip">{{ KIND_TIP[fKind] }}</span>
         <n-button type="primary" :loading="busy" @click="add">添加</n-button><n-button @click="form = false">取消</n-button>
       </div>
-      <p class="err">{{ msg }}</p>
     </n-card>
     <div class="tcards">
       <div v-for="x in list" :key="x.id + x.target" class="tcard">
@@ -109,7 +108,7 @@ async function add() {
         </div>
       </div>
     </div>
-    <div v-if="!list.length && !form" class="muted">还没有隧道。隧道把对方内网里的端口“搬”到本机，或开一个代理访问对方整个内网；优先点对点直连，打不通自动走中继。</div>
+    <div v-if="!list.length && !form" class="muted">暂无端口隧道</div>
   </div>
 </template>
 

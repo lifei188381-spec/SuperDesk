@@ -470,8 +470,8 @@ onBeforeUnmount(() => {
             <button class="btn pri" :disabled="st.busy">{{ st.busy ? '正在发起…' : '发起' }}</button>
           </form>
         </div>
-        <p v-if="inClient && !st.logged" class="hint">发起会议要先在客户端里登录账号；参加别人的会议不用登录。</p>
-        <p v-else-if="!inClient && !st.logged" class="hint">参加会议不用登录。登录账号后这里能看到你的个人会议室、预约和录像：<a :href="loginUrl">登录</a></p>
+        <p v-if="inClient && !st.logged" class="hint">发起会议需先登录账号。</p>
+        <p v-else-if="!inClient && !st.logged" class="hint">无需登录即可参会，<a :href="loginUrl">登录</a>后可查看个人会议室与录像。</p>
 
         <section v-if="st.logged && st.mine" class="list">
           <div class="list-h"><h2>我的会议</h2><button v-if="!schedOpen" class="btn sm" @click="schedOpen = true">预约会议</button></div>
@@ -628,8 +628,8 @@ onBeforeUnmount(() => {
             <div v-else-if="showBoard" class="board" :style="boxStyle"><span>正在取推出去的画面…</span></div>
             <div v-else class="sharing">
               <div class="sh-ic"><svg class="ic" viewBox="0 0 24 24" v-html="IC.screen"></svg></div>
-              <h3>你正在共享{{ shareLabel }}</h3>
-              <p>大家看到的是{{ st.shareSel && st.shareSel.apps && st.shareSel.apps.length ? '这几个应用的窗口，其他窗口和桌面看不到' : '这块屏幕的全部内容（会议窗口自己不会被拍进去）' }}{{ st.shareSel && st.shareSel.audio ? '，还有电脑的声音' : '' }}。</p>
+              <h3>正在共享：{{ shareLabel }}</h3>
+              <p>{{ st.shareSel && st.shareSel.apps && st.shareSel.apps.length ? '仅共享所选应用窗口' : '正在共享屏幕' }}{{ st.shareSel && st.shareSel.audio ? '（含系统声音）' : '' }}</p>
               <div class="sh-acts">
                 <button v-if="st.layerOk" class="btn" @click.stop="board = true"><svg class="ic" viewBox="0 0 24 24" v-html="IC.layers"></svg>摆图层</button>
                 <button class="btn danger-fill" @click.stop="stopShare"><svg class="ic" viewBox="0 0 24 24" v-html="IC.stop"></svg>停止共享</button>
@@ -794,13 +794,12 @@ onBeforeUnmount(() => {
       <div v-if="st.phoneQr" class="modal-wrap" @click.self="hidePhoneQr">
         <div class="modal qr-box" role="dialog" aria-label="用手机当摄像头、麦克风" @click.stop>
           <button class="x m-x" aria-label="关闭" @click="hidePhoneQr"><svg class="ic" viewBox="0 0 24 24" v-html="IC.close"></svg></button>
-          <h3>用手机当摄像头、麦克风</h3>
-          <p class="muted">用手机的相机或浏览器扫这个码，在手机上点“开始”。别人看到、听到的仍然是你（{{ st.name || '我' }}），手机不另占一个参会名额。</p>
+          <h3>用手机当摄像头 / 麦克风</h3>
+          <p class="muted">手机扫码即可作为你的摄像头或麦克风接入，不另占名额。</p>
           <div v-if="qrLeft" class="qr" v-html="qrSvg"></div>
-          <div v-else class="qr qr-old"><button class="btn" @click="showPhoneQr">二维码过期了，点这里换一个</button></div>
+          <div v-else class="qr qr-old"><button class="btn" @click="showPhoneQr">二维码已过期，点击刷新</button></div>
           <p v-if="st.phoneQr.warn" class="qr-warn">{{ st.phoneQr.warn }}</p>
-          <p class="muted small">{{ qrLeft ? `${Math.floor(qrLeft / 60)}:${String(qrLeft % 60).padStart(2, '0')} 内有效，只能扫一次` : '' }}<br>扫不了可以在手机浏览器里打开：<span class="sel-text qr-url">{{ st.phoneQr.url }}</span></p>
-          <p class="muted small">电脑开着外放时用手机的麦克风会有回声，可以只用手机的摄像头，或者戴耳机。</p>
+          <p class="muted small">{{ qrLeft ? `${Math.floor(qrLeft / 60)}:${String(qrLeft % 60).padStart(2, '0')} 内有效` : '' }} · <span class="sel-text qr-url">{{ st.phoneQr.url }}</span></p>
         </div>
       </div>
 
@@ -809,7 +808,7 @@ onBeforeUnmount(() => {
         <form class="modal qr-box" role="dialog" aria-label="邀请会议室" @click.stop @submit.prevent="doInviteRoom">
           <button type="button" class="x m-x" aria-label="关闭" @click="roomInviteOpen = false"><svg class="ic" viewBox="0 0 24 24" v-html="IC.close"></svg></button>
           <h3>邀请会议室</h3>
-          <p class="muted">输入会议室大屏上显示的 6 位投屏码，大屏会自动进入这场会议，会议室里的人就能一起参加。</p>
+          <p class="muted">输入会议室大屏上的 6 位投屏码</p>
           <input v-model="roomCode" inputmode="numeric" maxlength="7" placeholder="投屏码" autocomplete="off" aria-label="投屏码">
           <button class="btn pri" :disabled="roomCode.replace(/\D/g, '').length !== 6">邀请</button>
         </form>
@@ -838,7 +837,7 @@ onBeforeUnmount(() => {
               </button>
             </div>
             <template v-else>
-              <p class="hint">可以选几个应用：大家只看得到这几个应用的窗口，其他窗口和桌面看不到。</p>
+              <p class="hint">勾选要共享的应用，其余窗口与桌面不会显示。</p>
               <p v-if="!st.targets.apps.length" class="hint center">没有打开着窗口的应用。</p>
               <div class="pk-apps">
                 <button v-for="a in st.targets.apps" :key="a.pid" class="pk-app" :class="{ on: pickApps.includes(a.pid) }" :aria-pressed="pickApps.includes(a.pid)" @click="togglePickApp(a.pid)">

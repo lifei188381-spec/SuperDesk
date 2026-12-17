@@ -49,7 +49,7 @@ const POINTS = [
         <label class="field">账号<n-input v-model:value="user" size="large" :placeholder="reg ? '给自己起个账号名' : '管理员是 admin'" :maxlength="30" :input-props="{ autocomplete: 'username', autocapitalize: 'off', autocorrect: 'off', spellcheck: false, name: 'username' }" /></label>
         <label class="field">密码<n-input v-model:value="pw" size="large" type="password" show-password-on="click" :placeholder="reg ? '至少 8 位' : ''" :input-props="{ autocomplete: reg ? 'new-password' : 'current-password', name: 'password' }" /></label>
         <label v-if="reg" class="field">邀请码<n-input v-model:value="invite" size="large" placeholder="向管理员索取" :input-props="{ autocapitalize: 'characters', autocomplete: 'off', spellcheck: false }" /></label>
-        <p class="err" role="alert">{{ err }}</p>
+        <p v-if="err" class="err" role="alert">{{ err }}</p>
         <n-button type="primary" size="large" block attr-type="submit" :loading="busy">{{ reg ? '注册并登录' : '登录' }}</n-button>
         <button type="button" class="tlink sw" @click="reg = !reg; err = ''">{{ reg ? '已有账号，去登录' : '没有账号？用邀请码注册' }}</button>
       </form>

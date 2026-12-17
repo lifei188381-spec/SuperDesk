@@ -75,7 +75,7 @@ function stopCast() { invoke('meet_stop').catch(() => {}); cast.value = { on: fa
           <n-input v-model:value="title" placeholder="会议名称（可不填）" :maxlength="60" :disabled="!loggedIn" />
           <n-input v-model:value="pass" placeholder="会议密码（可不设）" :maxlength="40" :disabled="!loggedIn" />
           <n-button type="primary" block :disabled="!loggedIn" :loading="busy === 'start'" @click="start">发起会议</n-button>
-          <p class="hint">{{ loggedIn ? '会议开在单独的窗口里，进去后能共享这台电脑的屏幕，或者只共享几个应用的窗口。' : '发起会议要先登录账号。' }}</p>
+          <p v-if="!loggedIn" class="hint">发起会议需先登录账号</p>
         </div>
       </n-card>
       <n-card title="加入会议" size="small">
@@ -83,7 +83,6 @@ function stopCast() { invoke('meet_stop').catch(() => {}); cast.value = { on: fa
           <n-input v-model:value="code" placeholder="会议号或会议链接" @keyup.enter="doJoin" />
           <n-input v-model:value="joinPass" type="password" show-password-on="click" placeholder="会议密码（没有就不填）" :maxlength="40" @keyup.enter="doJoin" />
           <n-button block :disabled="!code.trim()" :loading="busy === 'join'" @click="doJoin">加入</n-button>
-          <p class="hint">参加别人的会议不用登录。别人用浏览器打开会议链接也能参会，但只有客户端能共享屏幕。</p>
         </div>
       </n-card>
     </div>
@@ -98,7 +97,6 @@ function stopCast() { invoke('meet_stop').catch(() => {}); cast.value = { on: fa
           <n-button type="primary" @click="startCast">投屏</n-button>
         </template>
       </div>
-      <p v-if="!cast.on && !cast.busy" class="hint">在会议室里不用登录：大屏在开会时，投上去的画面就是会议里的共享屏幕；空闲时大屏直接满屏显示。</p>
     </n-card>
     <n-card v-if="loggedIn" size="small">
       <div class="row">

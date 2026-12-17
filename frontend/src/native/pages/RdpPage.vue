@@ -2,15 +2,14 @@
 // 远程桌面插件自己的页面：自由输入地址连接；经隧道的 RDP、最近连过的地址
 import { ref, computed } from 'vue';
 import { NCard, NButton, NInput } from 'naive-ui';
-import { st, invoke } from '../store';
+import { st, invoke, toast } from '../store';
 import { ago, lsGet, lsSet } from '@/common/fmt';
 
-const addr = ref(''), name = ref(''), msg = ref('');
+const addr = ref(''), name = ref('');
 const recent = ref(lsGet('rdp_recent', []));
 // 指向 3389 的隧道：直接点开，走的是本机的隧道端口
 const viaTn = computed(() => (st.t ? st.t.tunnels : []).filter((x) => x.kind !== 'socks' && String(x.target).endsWith(':3389')));
 async function open(target, title, remember) {
-  msg.value = '';
   try {
     await invoke('plugin_open', { id: 'rdp', target, title: title || null });
     if (remember) {
@@ -18,9 +17,9 @@ async function open(target, title, remember) {
       list.unshift({ addr: target, name: title || '', at: Date.now() });
       lsSet('rdp_recent', list.slice(0, 12)); recent.value = list.slice(0, 12);
     }
-  } catch (e) { msg.value = String(e); }
+  } catch (e) { toast(String(e)); }
 }
-function go() { const a = addr.value.trim(); if (!a) { msg.value = '请输入地址'; return; } open(a, name.value.trim(), true); }
+function go() { const a = addr.value.trim(); if (!a) { toast('请输入地址'); return; } open(a, name.value.trim(), true); }
 function clear() { localStorage.removeItem('rdp_recent'); recent.value = []; }
 </script>
 
@@ -32,8 +31,7 @@ function clear() { localStorage.removeItem('rdp_recent'); recent.value = []; }
         <n-input v-model:value="name" size="large" placeholder="备注名（可不填）" :maxlength="30" style="flex:0 1 220px;min-width:140px" @keydown.enter="go" />
         <n-button type="primary" size="large" @click="go">连接</n-button>
       </div>
-      <p class="err">{{ msg }}</p>
-      <div class="muted">这一页用的是 RDP 插件，在 SuperDesk 自己的窗口里打开（“我的设备”里隧道卡片上的“打开”走的是系统的远程桌面程序）。对较老的 Windows 兼容还不完善。<br>这里填的是这台电脑自己能直接连到的地址（同一个局域网里的机器，或有公网地址的机器）。要连对方内网里的机器，在“我的设备”里给对应设备加一条指向它 3389 端口的隧道，下面会自动列出来。</div>
+      <div class="muted" style="margin-top:8px">直连局域网或公网地址；访问对方内网请在对应设备添加 3389 端口隧道。</div>
     </n-card>
     <div v-if="viaTn.length">
       <div class="sec">经隧道（对方内网里的远程桌面）</div>

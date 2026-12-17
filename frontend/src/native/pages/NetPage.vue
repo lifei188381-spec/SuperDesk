@@ -86,7 +86,7 @@ function stateOf(p) {
 <template>
   <section class="page">
     <n-card title="组网">
-      <div class="muted">打开后，这台电脑多一块 SuperDesk 的虚拟网卡和一个固定的虚拟 IP。要先登录账号：同一个账号下也打开了组网的电脑，可以直接用虚拟 IP 互相访问（ping、远程桌面、共享文件夹、自己起的服务），不用再一个个建端口隧道；别的账号的设备要互相邀请、接受后才互通。流量点对点加密传输，打不通时走中继。</div>
+      <div class="muted">为本机分配虚拟 IP，与同账号或已邀请的设备点对点加密互通。</div>
       <template v-if="m && m.supported">
         <div class="sw" style="margin-top:12px">
           <span class="grow"><b>加入组网</b><small v-if="m.ip">本机虚拟 IP：<code class="ip" @click="copy(m.ip)">{{ m.ip }}</code></small></span>
@@ -101,8 +101,8 @@ function stateOf(p) {
           <n-button v-if="!loggedIn" type="primary" @click="st.loginOpen = true">登录</n-button>
         </div>
         <p v-if="m.helper !== 'none' && m.err" class="err">{{ m.err }}</p>
-        <p v-else-if="starting" class="muted">{{ m.stale ? '被控端没有运行，或者刚启动、还没准备好…' : m.online === false ? '正在等服务器连上…' : '正在创建虚拟网卡…' }}</p>
-        <p class="err">{{ msg }}</p>
+        <p v-else-if="starting" class="muted">{{ m.stale ? '被控端准备中…' : m.online === false ? '等待连接服务器…' : '正在创建虚拟网卡…' }}</p>
+        <p v-if="msg" class="err">{{ msg }}</p>
       </template>
       <p v-else-if="m" class="muted" style="margin-top:10px">这台电脑暂时用不了：组网支持 64 位 Windows、macOS 和 Linux 服务器版（32 位 Windows 7 版不支持）。</p>
     </n-card>
@@ -118,7 +118,6 @@ function stateOf(p) {
         <code class="ip" title="点击复制" @click="copy(p.ip)">{{ p.ip }}</code>
         <n-tag size="small" :type="stateOf(p).k" :bordered="false">{{ stateOf(p).t }}</n-tag>
       </div>
-      <div class="muted" style="margin-top:10px">同一个账号下、都开了组网的电脑自动互通，别的账号的设备受邀后才互通。别的电脑能 ping 通本机；其余端口照本机的防火墙规则（Windows 上新网卡算“公用网络”）。</div>
     </n-card>
 
     <n-card v-if="m && m.supported && loggedIn" title="和别的账号互通">
@@ -126,7 +125,7 @@ function stateOf(p) {
     </n-card>
 
     <n-card v-if="m && m.supported && m.want" title="开放本机所在的网段">
-      <div class="muted">填上本机所在内网的网段（例如 192.168.3.0/24），组网里的其他设备就能直接访问这个网段里的电脑、打印机、NAS，流量经本机转进去，对方看到的来源是本机的内网地址。只能填私有网段；默认不开放，随时可以清空关掉。</div>
+      <div class="muted">填写本机内网私有网段（如 192.168.3.0/24），允许组网设备经本机访问该内网。</div>
       <div class="sw" style="margin-top:10px">
         <n-input v-model:value="offerVal" placeholder="例如 192.168.3.0/24，多个用逗号隔开" clearable />
         <n-button type="primary" :loading="offerBusy" :disabled="!offerDirty" @click="saveOffer">保存</n-button>
@@ -145,7 +144,7 @@ function stateOf(p) {
         <n-tag size="small" :type="(ROUTE_STATE[r.state] || [])[1] || 'default'" :bordered="false">{{ (ROUTE_STATE[r.state] || [r.state])[0] }}</n-tag>
         <n-switch :value="!!r.accepted" :loading="routeBusy === r.net + r.via" @update:value="(v) => setRoute(r, v)" />
       </div>
-      <div class="muted" style="margin-top:10px">默认都不用。打开的网段，本机访问时经那台设备转进去——只打开你信得过的设备开放的网段。同一网段接受了几台设备时只用一台，它连不上或下线了自动换另一台。和本机已经能到的网络（网卡所在网段、VPN、系统路由表里的路由）重叠的网段不会用，免得本机原来的网络被接管。</div>
+      <div class="muted" style="margin-top:10px">仅开启信任设备开放的网段；与本机现有路由冲突的网段会自动跳过。</div>
     </n-card>
   </section>
 </template>
